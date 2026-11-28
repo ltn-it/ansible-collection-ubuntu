@@ -731,7 +731,7 @@ class BootstrapRuntimeRPC:
         # Recheck identity at both inner reads. The final reply still requires
         # a full fresh host verification on the same socket.
         continuation = bootstrap.value.get("operating_continuation", {})
-        require_reader = (run_factory.require_bootstrap_observer_reader if continuation.get("schema") in {26, 27, 28, 29, 30, 31}
+        require_reader = (run_factory.require_bootstrap_observer_reader if continuation.get("schema") in {26, 27, 28, 29, 30, 31, 32}
                           else run_factory.require_bootstrap_native)
         _, who, remaining = require_reader(proof, connected, proof.policy, request["token"], request["api_token"])
         origin = run_factory.read_configuration_origin(configuration)
@@ -837,7 +837,7 @@ class BootstrapRuntimeRPC:
                                       bootstrap.value["runtime"]["authentication_timeout_seconds"])
             proof = run_factory.verify_bootstrap_native(connected, bootstrap, selector, request["nonce"],
                                                         request["token"], request["api_token"],
-                                                        snapshot_receipt_sha256=snapshot)
+                                                        snapshot_receipt_sha256=snapshot, split_intake=split_intake)
             if split_intake and snapshot is None:
                 staging = True
                 sealed = run_intake.stage_run_snapshot(proof, connected, proof.policy, request["token"], request["api_token"])
