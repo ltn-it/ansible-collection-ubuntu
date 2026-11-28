@@ -99,7 +99,7 @@ def _root():
     require(os.geteuid() == 0, "run-factory-root-required")
 
 
-def load_bootstrap(path, expected_sha256):
+def load_bootstrap(path, expected_sha256, *, heartbeat=False):
     from . import startup_retirement
 
     _root()
@@ -184,12 +184,19 @@ def load_bootstrap(path, expected_sha256):
             suffix = "Final quality / " + matrix["profile"] + " / " + matrix["scenario"] + " / " + matrix["target"]
         observer = template["native_observer_job_name"]
         require(observer == suffix or observer.endswith(" / " + suffix), "bootstrap-observer-name")
-    with ledger.Ledger(value["ledger_path"], clock=time.time) as store:
-        original = store.read_policy(custody)
-        rows = startup_retirement._bootstrap_custody_rows(value, original)
-        for policy_sha256, policy in rows.items():
-            if policy_sha256 != custody:
-                require(store.read_policy(policy_sha256) == policy, "bootstrap-custody-policy-archive")
+    wait = ledger._ShortLockWait() if heartbeat else None
+    while True:
+        try:
+            with ledger.Ledger(value["ledger_path"], clock=time.time) as store:
+                original = store.read_policy(custody)
+                rows = startup_retirement._bootstrap_custody_rows(value, original)
+                for policy_sha256, policy in rows.items():
+                    if policy_sha256 != custody:
+                        require(store.read_policy(policy_sha256) == policy, "bootstrap-custody-policy-archive")
+            break
+        except Denied as error:
+            if wait is None or not wait.retry(error):
+                raise
     _continuation_receipt(value)
     return RootBootstrapPolicy(path, expected_sha256, raw, collected, stamp)
 
@@ -3227,7 +3234,7 @@ def resolve_configuration(bootstrap, selector, manifest_sha256, *, heartbeat=Fal
     root = None
     try:
         require(type(bootstrap) is RootBootstrapPolicy
-                and load_bootstrap(bootstrap.path, bootstrap.sha256) == bootstrap
+                and load_bootstrap(bootstrap.path, bootstrap.sha256, heartbeat=heartbeat) == bootstrap
                 and type(selector) is str and selector in bootstrap.value["cells"], "run-config-resolver")
         engine._hash(manifest_sha256)
         root = installation._open_directory(ROOT); run_intake._directory_identity(root)

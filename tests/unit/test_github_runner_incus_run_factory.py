@@ -7,6 +7,7 @@ from copy import deepcopy
 from dataclasses import asdict, replace
 import base64
 import datetime as dt
+import fcntl
 import hashlib
 import json
 import os
@@ -861,6 +862,70 @@ class RootConfigurationTests(unittest.TestCase):
                 factory.resolve_configuration(self.bootstrap, self.selector, result.manifest_sha256, heartbeat=True)
             self.assertEqual(sequence, ["read"])
         self.assertEqual(factory._inventory(Path(result.directory)), before)
+
+    def test_derived_heartbeat_waits_for_bootstrap_lock_at_entry_and_locator(self):
+        from incus_lease_issuer import runtime_entry, runtime_rpc
+
+        configuration = self.create()
+        anchor = self.root / "runtime-anchor.json"
+        anchor.write_bytes(ledger.canonical({"schema": 2, "bootstrap_path": self.bootstrap.path,
+                                             "bootstrap_sha256": self.bootstrap.sha256}))
+        anchor.chmod(0o600)
+        state = self.helper.store_path / "state.json"
+        before = state.read_bytes()
+        flock = fcntl.flock
+        for operation, location, should_reach_runtime in (
+            ("heartbeat", "entry", True),
+            ("heartbeat", "locator", True),
+            ("status", "entry", False),
+            ("heartbeat", "persistent", False),
+            ("heartbeat", "anchor-drift", False),
+        ):
+            with self.subTest(operation=operation, location=location), \
+                    (self.helper.store_path / "lock").open("rb") as lock:
+                server, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+                with server, client:
+                    observed = []
+
+                    def release_after_collision(fd, flags):
+                        try:
+                            return flock(fd, flags)
+                        except BlockingIOError:
+                            if os.fstat(fd).st_ino == os.fstat(lock.fileno()).st_ino:
+                                if not observed:
+                                    observed.append(location)
+                                if location != "persistent":
+                                    flock(lock, fcntl.LOCK_UN)
+                                if location == "anchor-drift":
+                                    anchor.rename(anchor.with_name("old-anchor.json"))
+                                    anchor.write_bytes((anchor.with_name("old-anchor.json")).read_bytes())
+                                    anchor.chmod(0o600)
+                            raise
+
+                    resolve = factory.resolve_configuration
+
+                    def hold_at_locator(*args, **kwargs):
+                        if location == "locator":
+                            flock(lock, fcntl.LOCK_EX)
+                        return resolve(*args, **kwargs)
+
+                    if location != "locator":
+                        flock(lock, fcntl.LOCK_EX)
+                    runtime_rpc._write(client, {"schema": 2, "operation": operation, "cell": self.selector,
+                                               "configuration": configuration.manifest_sha256})
+                    with mock.patch.object(runtime_entry, "ANCHOR", str(anchor)), \
+                         mock.patch.object(runtime_entry, "_single_thread"), \
+                         mock.patch.object(runtime_entry.socket_entry, "_connected_stdin", return_value=server), \
+                         mock.patch.object(factory, "resolve_configuration", side_effect=hold_at_locator), \
+                         mock.patch.object(fcntl, "flock", side_effect=release_after_collision), \
+                         mock.patch.object(identity, "_diagnostic_failed") as diagnostic, \
+                         mock.patch.object(runtime_rpc.RuntimeRPC, "_handle_selected",
+                                           return_value={"type": "result"}) as handle:
+                        self.assertEqual(runtime_entry.serve_inherited(), 0 if should_reach_runtime else 1,
+                                         diagnostic.call_args_list)
+                    self.assertEqual(observed, [location], diagnostic.call_args_list)
+                    self.assertEqual(handle.call_count, int(should_reach_runtime))
+                    self.assertEqual(state.read_bytes(), before)
 
     def test_resolver_rejects_catalogue_root_replacement_after_complete_read(self):
         result = self.create()

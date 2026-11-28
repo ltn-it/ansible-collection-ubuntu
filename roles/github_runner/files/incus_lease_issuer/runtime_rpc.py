@@ -722,9 +722,10 @@ class BootstrapRuntimeRPC:
     No private per-run preparation is represented as a lease or running cell.
     The global base policy, signer, ledger and anchor are never republished.
     """
-    def __init__(self, bootstrap_path, bootstrap_sha256):
-        from . import run_factory
-        self._bootstrap = run_factory.load_bootstrap(bootstrap_path, bootstrap_sha256)
+    def __init__(self, bootstrap_path, bootstrap_sha256, *, check_anchor=None):
+        self._bootstrap_path = bootstrap_path
+        self._bootstrap_sha256 = bootstrap_sha256
+        self._check_anchor = check_anchor
 
     def _binding(self, configuration):
         from . import operating_watchdog
@@ -829,7 +830,13 @@ class BootstrapRuntimeRPC:
             if split_intake:
                 require(operation == "run" and (snapshot is None
                     or type(snapshot) is str and ledger.HEX.fullmatch(snapshot)), "runtime-bootstrap-snapshot")
-            bootstrap = run_factory.load_bootstrap(self._bootstrap.path, self._bootstrap.sha256)
+            heartbeat = operation == "heartbeat" and "configuration" in message
+            if heartbeat:
+                require(type(message["configuration"]) is str and ledger.HEX.fullmatch(message["configuration"]),
+                        "runtime-bootstrap-configuration")
+            bootstrap = run_factory.load_bootstrap(self._bootstrap_path, self._bootstrap_sha256, heartbeat=heartbeat)
+            if self._check_anchor is not None:
+                self._check_anchor()
             if operation in OBSERVER_OPERATIONS:
                 require("configuration" not in message, "runtime-observer-no-admission-locator")
                 staging = True  # Native terminal readback may be durably recorded.
@@ -843,9 +850,11 @@ class BootstrapRuntimeRPC:
                     require(type(worker) is ledger.Worker and worker.runner_id == base["runner_id"]
                             and worker.uid == base["service_uid"], "bootstrap-native-worker")
                     worker.validate()
-                    if operation == "heartbeat":
+                    if heartbeat:
                         configuration = run_factory.resolve_configuration(
                             bootstrap, selector, message["configuration"], heartbeat=True)
+                        if self._check_anchor is not None:
+                            self._check_anchor()
                     else:
                         configuration = run_factory.resolve_configuration(bootstrap, selector, message["configuration"])
                     g06_scope = (startup_retirement._g06_no_wait_scope(bootstrap.value)

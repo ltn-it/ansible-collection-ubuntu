@@ -1,6 +1,6 @@
 ---
 bugfixes:
   - >-
-    github_runner - retry a brief ledger lock collision when issuing a
-    heartbeat challenge or reading the original engine lease during
-    supervision, while preserving existing authorization deadlines.
+    github_runner - retry a brief ledger lock collision when loading a derived
+    heartbeat policy, issuing its challenge, or reading the original engine
+    lease during supervision. Existing authorization deadlines still apply.
