@@ -382,6 +382,10 @@ class HistoryAcquisitionTests(unittest.TestCase):
             self.assert_continuation_native_family_drift_rejected(
                 31, (*phases, "twenty_fifth", "twenty_sixth", "twenty_seventh",
                      "twenty_eighth", "twenty_ninth", "thirtieth", "thirty_first"))
+        with self.subTest(schema=32):
+            self.assert_continuation_native_family_drift_rejected(
+                32, (*phases, "twenty_fifth", "twenty_sixth", "twenty_seventh",
+                     "twenty_eighth", "twenty_ninth", "thirtieth", "thirty_first", "thirty_second"))
 
     def assert_continuation_native_family_drift_rejected(self, schema, phases):
         receipt = self.receipt
