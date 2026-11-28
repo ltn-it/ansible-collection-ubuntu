@@ -281,6 +281,7 @@ class RootRuntimeTests(unittest.TestCase):
                 errors.append(error)
 
         reader = threading.Thread(target=read_lease)
+        authenticate = runtime_rpc._authentication
 
         def observe(fd, flags):
             same = os.path.samestat(lock_identity, os.fstat(fd))
@@ -295,8 +296,16 @@ class RootRuntimeTests(unittest.TestCase):
                 self.assertTrue(blocked.wait(1))
             return acquired
 
+        def authenticate_after_contended_read(*args):
+            # Keep the induced collision at the challenge write. The next
+            # phase separately authenticates the unchanged original request.
+            reader.join(1)
+            self.assertFalse(reader.is_alive())
+            return authenticate(*args)
+
         try:
-            with self.fixture.kernel(), mock.patch.object(fcntl, "flock", side_effect=observe):
+            with self.fixture.kernel(), mock.patch.object(fcntl, "flock", side_effect=observe), \
+                 mock.patch.object(runtime_rpc, "_authentication", side_effect=authenticate_after_contended_read):
                 result, replies = self.invoke("heartbeat")
         finally:
             if reader.ident is not None:

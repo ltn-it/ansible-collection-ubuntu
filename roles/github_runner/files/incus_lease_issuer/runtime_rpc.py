@@ -843,7 +843,11 @@ class BootstrapRuntimeRPC:
                     require(type(worker) is ledger.Worker and worker.runner_id == base["runner_id"]
                             and worker.uid == base["service_uid"], "bootstrap-native-worker")
                     worker.validate()
-                    configuration = run_factory.resolve_configuration(bootstrap, selector, message["configuration"])
+                    if operation == "heartbeat":
+                        configuration = run_factory.resolve_configuration(
+                            bootstrap, selector, message["configuration"], heartbeat=True)
+                    else:
+                        configuration = run_factory.resolve_configuration(bootstrap, selector, message["configuration"])
                     g06_scope = (startup_retirement._g06_no_wait_scope(bootstrap.value)
                                  if startup_retirement.G06_NO_WAIT_POLICY_FIELD in bootstrap.value else None)
                     # The collector brackets the lookup on this socket. The

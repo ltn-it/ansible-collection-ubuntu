@@ -835,6 +835,33 @@ class RootConfigurationTests(unittest.TestCase):
         with self.assertRaises(Denied): factory.resolve_configuration(self.bootstrap, self.selector, "9" * 64)
         with self.assertRaises(Denied): factory.read_configuration_origin(replace(result, manifest_sha256="9" * 64))
 
+    def test_heartbeat_locator_must_pass_one_full_origin_check_after_read(self):
+        result = self.create()
+        before = factory._inventory(Path(result.directory))
+        qualified = ({"schema": 32}, {"catalogues": {"native_run_configuration_catalogue": {}}}, None, None)
+        read = factory._read_complete
+        sequence = []
+
+        def observed_read(path):
+            sequence.append("read")
+            return read(path)
+
+        with mock.patch.object(factory, "_continuation_receipt", return_value=qualified), \
+             mock.patch.object(factory, "_read_complete", side_effect=observed_read), \
+             mock.patch.object(factory, "_continuation_origin_absent", side_effect=lambda *_: sequence.append("origin")) as origin:
+            self.assertEqual(factory.resolve_configuration(self.bootstrap, self.selector, result.manifest_sha256,
+                                                           heartbeat=True), result)
+            self.assertEqual(sequence, ["read", "origin"])
+            sequence.clear()
+            self.assertEqual(factory.resolve_configuration(self.bootstrap, self.selector, result.manifest_sha256), result)
+            self.assertEqual(sequence, ["origin", "read", "origin"])
+            origin.side_effect = Denied("continuation-origin-drift")
+            sequence.clear()
+            with self.assertRaisesRegex(Denied, "run-configuration-resolve-held"):
+                factory.resolve_configuration(self.bootstrap, self.selector, result.manifest_sha256, heartbeat=True)
+            self.assertEqual(sequence, ["read"])
+        self.assertEqual(factory._inventory(Path(result.directory)), before)
+
     def test_resolver_rejects_catalogue_root_replacement_after_complete_read(self):
         result = self.create()
         read = factory._read_complete

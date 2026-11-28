@@ -3084,7 +3084,7 @@ def create_run_configuration(proof, connected, bootstrap, selector, token, api_t
         if root is not None: os.close(root)
 
 
-def _current_configuration_catalogue(bootstrap, root):
+def _current_configuration_catalogue(bootstrap, root, *, check_origin_before_read=True):
     """Read current complete configs, preserving authenticated retired history.
 
     Retired entries are evidence, not runnable configurations. Their exact full
@@ -3095,7 +3095,8 @@ def _current_configuration_catalogue(bootstrap, root):
     qualified = _continuation_receipt(bootstrap.value)
     retired = {}
     if qualified is not None:
-        _continuation_origin_absent(bootstrap, qualified)
+        if check_origin_before_read:
+            _continuation_origin_absent(bootstrap, qualified)
         descriptor, receipt, _, _ = qualified
         if descriptor["schema"] in {7, 8}:
             retired = receipt["failed_prefix"]["catalogues"]["native_run_configuration_catalogue"]
@@ -3199,7 +3200,7 @@ def read_configuration_origin(configuration):
         raise Denied("run-configuration-origin-held") from None
 
 
-def resolve_configuration(bootstrap, selector, manifest_sha256):
+def resolve_configuration(bootstrap, selector, manifest_sha256, *, heartbeat=False):
     """Read-only catalogue selection; caller still performs fresh native auth."""
     _root()
     root = None
@@ -3210,7 +3211,11 @@ def resolve_configuration(bootstrap, selector, manifest_sha256):
         engine._hash(manifest_sha256)
         root = installation._open_directory(ROOT); run_intake._directory_identity(root)
         found = []
-        for configuration, receipt in _current_configuration_catalogue(bootstrap, root):
+        # A heartbeat locator only reads the sealed configuration. Its full
+        # origin census after the read still precedes the new native challenge.
+        # Do not spend the pre-challenge window on an identical first census.
+        catalogue = _current_configuration_catalogue(bootstrap, root, check_origin_before_read=not heartbeat)
+        for configuration, receipt in catalogue:
             if configuration.manifest_sha256 == manifest_sha256:
                 require(receipt["invocation"]["bootstrap_sha256"] == bootstrap.sha256
                         and receipt["invocation"]["selector"] == selector, "run-config-resolver-domain")
