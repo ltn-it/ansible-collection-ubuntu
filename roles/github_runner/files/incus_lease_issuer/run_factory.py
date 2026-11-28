@@ -145,7 +145,7 @@ def load_bootstrap(path, expected_sha256):
                         runtime["initial_transition_timeout_seconds"])
     runtime_rpc._validate_early_renewal(runtime)
     continuation = value.get("operating_continuation")
-    if type(continuation) is dict and continuation.get("schema") in {25, 26, 27, 28, 29, 30, 31, 32}:
+    if type(continuation) is dict and continuation.get("schema") in {25, 26, 27, 28, 29, 30, 31, 32, 33}:
         require(runtime.get("renewal_lead_seconds") == runtime_rpc.EARLY_RENEWAL_LEAD_SECONDS,
                 "bootstrap-twenty-fifth-renewal-policy")
     require(type(runtime["capture"]) is dict, "bootstrap-runtime-capture")
@@ -282,7 +282,9 @@ def _continuation_receipt(value):
     receipt = identity.decode_json(raw)
     require(raw == ledger.canonical(receipt), "continuation-qualification-canonical")
     require(type(receipt) is dict, "continuation-qualification-object")
-    if descriptor["schema"] == 32 or receipt.get("schema") == 32:
+    if descriptor["schema"] == 33 or receipt.get("schema") == 33:
+        require(descriptor["schema"] == receipt.get("schema") == 33, "continuation-thirty-third-receipt-kind")
+    elif descriptor["schema"] == 32 or receipt.get("schema") == 32:
         require(descriptor["schema"] == receipt.get("schema") == 32, "continuation-thirty-second-receipt-kind")
     elif descriptor["schema"] == 31 or receipt.get("schema") == 31:
         require(descriptor["schema"] == receipt.get("schema") == 31, "continuation-thirty-first-receipt-kind")
@@ -833,6 +835,7 @@ def _continuation_origin_observations(bootstrap, qualified):
     schema = descriptor["schema"]
     previous_bank = None
     retirement = None
+    thirty_third_catalogues = None
     thirty_second_catalogues = None
     thirty_first_catalogues = None
     thirtieth_catalogues = None
@@ -852,6 +855,12 @@ def _continuation_origin_observations(bootstrap, qualified):
     fourteenth_catalogues = None
     thirteenth_catalogues = None
     twelfth_catalogues = None
+    if schema == 33:
+        _revalidate_closed_vm(receipt["retirement"], receipt["previous_qualification"],
+                              bootstrap.value["ledger_path"], descriptor["successor"], native_cleanup=True)
+        thirty_third_catalogues = receipt["retirement"]["catalogues"]
+        receipt = receipt["previous_qualification"]
+        schema = 32
     if schema == 32:
         _revalidate_sealed_intake_only_prelease(
             receipt, bootstrap.value["ledger_path"], 31, operating_cells.THIRTY_SECOND_RUN,
@@ -994,7 +1003,7 @@ def _continuation_origin_observations(bootstrap, qualified):
                         revalidating=True, defer_catalogues=True,
                         successor=descriptor["successor"]) == receipt["retirement"],
                     "continuation-ninth-retired-partial-drift")
-        retired = (thirty_second_catalogues or thirty_first_catalogues or thirtieth_catalogues
+        retired = (thirty_third_catalogues or thirty_second_catalogues or thirty_first_catalogues or thirtieth_catalogues
                    or twenty_ninth_catalogues or twenty_eighth_catalogues
                    or twenty_sixth_catalogues or twenty_fifth_catalogues
                    or twenty_fourth_catalogues or twenty_third_catalogues
@@ -1055,7 +1064,13 @@ def _revalidate_closed_vm(retirement, previous, successor_bank, successor, *, na
     from . import cleanup_storage, engine_executor, incus_admin, incus_mutation, network_fence, startup_retirement
 
     constants = operating_cells
-    if native_cleanup and previous["schema"] == 30:
+    if native_cleanup and previous["schema"] == 32:
+        bootstrap_sha, generation = constants.THIRTY_THIRD_BOOTSTRAP, 32
+        source, run_id, reusable, job = (constants.THIRTY_THIRD_MAIN, constants.THIRTY_THIRD_RUN,
+                                        constants.THIRTY_SECOND_SUCCESSOR_REUSABLE, constants.THIRTY_THIRD_CHECKS[0])
+        lease_id, archive_sha = constants.THIRTY_THIRD_LEASE, constants.THIRTY_THIRD_ARCHIVE
+        native_terminal_sha = constants.THIRTY_THIRD_TERMINAL
+    elif native_cleanup and previous["schema"] == 30:
         bootstrap_sha, generation = constants.THIRTY_FIRST_BOOTSTRAP, 30
         source, run_id, reusable, job = (constants.THIRTY_FIRST_MAIN, constants.THIRTY_FIRST_RUN,
                                         constants.THIRTIETH_SUCCESSOR_REUSABLE, constants.THIRTY_FIRST_CHECKS[0])
@@ -2483,6 +2498,10 @@ def _revalidate_thirtieth_intake_prefix(prefix):
 def _continuation_native_histories(get, descriptor, receipt, *, allow_resume=None):
     """Join independent reads. Resume one transient family within the same proof."""
     generation = descriptor["schema"]
+    thirty_third = receipt if generation == 33 else None
+    if thirty_third is not None:
+        receipt = thirty_third["previous_qualification"]
+        generation = 32
     thirty_second = receipt if generation == 32 else None
     if thirty_second is not None:
         receipt = thirty_second["previous_qualification"]
@@ -2675,6 +2694,9 @@ def _continuation_native_histories(get, descriptor, receipt, *, allow_resume=Non
     if thirty_second is not None:
         families.append((_continuation_thirty_second_native, {}, thirty_second["native_thirty_second"],
                          "continuation-thirty-second-native-drift"))
+    if thirty_third is not None:
+        families.append((_continuation_thirty_third_native, {}, thirty_third["native_thirty_third"],
+                         "continuation-thirty-third-native-drift"))
     with ThreadPoolExecutor(max_workers=4) as executor:
         # The ninth family has ten dependent reads. Start it in the first
         # batch while retaining the four-reader limit and validation order.
@@ -3087,10 +3109,9 @@ def create_run_configuration(proof, connected, bootstrap, selector, token, api_t
 def _current_configuration_catalogue(bootstrap, root, *, check_origin_before_read=True):
     """Read current complete configs, preserving authenticated retired history.
 
-    Retired entries are evidence, not runnable configurations. Their exact full
-    history, inodes, bytes, original absence and every successor addition are
-    revalidated on both sides of the read. An unqualified or current partial
-    directory still fails closed; no missing-seal exception grants admission.
+    Revalidate retired entries, original resource absence and every successor
+    addition after the read. The standard path also checks before reading.
+    Reading a partial directory still fails closed.
     """
     qualified = _continuation_receipt(bootstrap.value)
     retired = {}
@@ -3104,7 +3125,7 @@ def _current_configuration_catalogue(bootstrap, root, *, check_origin_before_rea
             retired = receipt["catalogues"]["native_run_configuration_catalogue"]
         elif descriptor["schema"] == 10:
             retired = receipt["previous_qualification"]["retirement"]["catalogues"]["native_run_configuration_catalogue"]
-        elif descriptor["schema"] in {5, 6, 9, 11, 12, 13, 14, 15, 17, 18, 19, 21, 22, 23, 24, 25, 26, 28, 29, 30, 31}:
+        elif descriptor["schema"] in {5, 6, 9, 11, 12, 13, 14, 15, 17, 18, 19, 21, 22, 23, 24, 25, 26, 28, 29, 30, 31, 33}:
             retired = receipt["retirement"]["catalogues"]["native_run_configuration_catalogue"]
         elif descriptor["schema"] == 27:
             retired = receipt["previous_qualification"]["retirement"]["catalogues"]["native_run_configuration_catalogue"]
@@ -4142,3 +4163,8 @@ def _continuation_thirty_first_native(get):
 def _continuation_thirty_second_native(get):
     return _terminal_family(get, operating_cells.THIRTY_SECOND_RUN, operating_cells.THIRTY_SECOND_CHECKS,
                             operating_cells.thirty_second_native_projection)
+
+
+def _continuation_thirty_third_native(get):
+    return _terminal_family(get, operating_cells.THIRTY_THIRD_RUN, operating_cells.THIRTY_THIRD_CHECKS,
+                            operating_cells.thirty_third_native_projection)
