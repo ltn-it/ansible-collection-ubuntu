@@ -413,10 +413,10 @@ class SeventhStagedCatalogueTests(unittest.TestCase):
                       for name in self.prefix["catalogues"]["native_run_configuration_catalogue"]}
             original_load = factory.load_bootstrap
             original_receipt = factory._continuation_receipt
-            def load(path, sha):
+            def load(path, sha, **options):
                 if (path, sha) == (current.path, current.sha256):
                     return current
-                return original_load(path, sha)
+                return original_load(path, sha, **options)
             def qualified(value):
                 if value["ledger_path"] == current.value["ledger_path"]:
                     return self.qualified
