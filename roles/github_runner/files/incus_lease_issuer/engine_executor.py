@@ -1256,6 +1256,18 @@ def _abort_after_failure(config_path, config_sha256, registry, selector, store, 
                           stop_first=True)
 
 
+def _read_original_lease(store, lease_id):
+    # The heartbeat can briefly hold the write lock while issuing a challenge.
+    # Read the current authorization before taking any supervision action.
+    wait = ledger._ShortLockWait()
+    while True:
+        try:
+            return store.read(lease_id)
+        except Denied as error:
+            if not wait.retry(error):
+                raise
+
+
 def _wait_original(config_path, config_sha256, registry, selector, store, lease_id, receipt, *, stop_first, notification_socket=None):
     """Long-lived original owner; no preparation lock while pumping/waiting.
 
@@ -1277,7 +1289,7 @@ def _wait_original(config_path, config_sha256, registry, selector, store, lease_
     operating = identity.decode_json(manifest.canonical_bytes)["environment"].get("QUALITY_INPUT_PROFILE") == "operating"
     while True:
         owned.pump(0.05)
-        record = store.read(lease_id)
+        record = _read_original_lease(store, lease_id)
         authorization = record["authorizations"][-1]
         expired = int(time.time()) >= min(owned.prepared.expires_at, authorization["valid_until"])
         if expired and record["state"] == "prepared":

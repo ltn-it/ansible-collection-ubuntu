@@ -346,6 +346,25 @@ class _BankReadObservation:
             self.remaining = max(0, self.remaining - (time.monotonic() - started))
 
 
+class _ShortLockWait:
+    """One brief wait for acquiring a runtime lock before doing any work."""
+
+    def __init__(self):
+        self.deadline = None
+
+    def retry(self, error):
+        if type(error) is not Denied or error.args != ("ledger-busy",):
+            return False
+        now = time.monotonic()
+        if self.deadline is None:
+            self.deadline = now + 0.25
+        remaining = self.deadline - now
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.005, remaining))
+        return time.monotonic() < self.deadline
+
+
 _HISTORICAL_READ = ContextVar("ledger_historical_read", default=None)
 _ACTIVE_CONTINUATION_READ = ContextVar("ledger_active_continuation_read", default=None)
 

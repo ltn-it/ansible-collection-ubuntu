@@ -51,6 +51,7 @@ _DIAGNOSTIC_STAGES = frozenset({
     "observer-native", "runtime-selected", "continuation-origin", "continuation-commit",
     "namespace-census", "collector-finish", "fence-create", "engine-spawn", "runtime-native-heartbeat",
     "runtime-native-heartbeat-finish", "runtime-native-heartbeat-consume", "runtime-heartbeat-refresh",
+    "runtime-ledger-open", "runtime-challenge-issue",
 })
 _DIAGNOSTIC_REASONS = frozenset({
     "host-api-baseline-busy", "host-api-baseline-not-empty", "host-api-creator-drift",

@@ -259,6 +259,32 @@ def _stream(connected, lease_id, exported):
             "runtime-export-stream")
 
 
+def _open_runtime_challenge(selected, worker, operation, ttl):
+    """Wait only for pre-authentication heartbeat ledger acquisition."""
+    store = None
+    stage = "runtime-ledger-open"
+    wait = ledger._ShortLockWait()
+    try:
+        while True:
+            try:
+                if store is None:
+                    store = ledger.Ledger(selected.ledger_path, clock=time.time)
+                    stage = "runtime-challenge-issue"
+                challenge = store.runtime_challenge(worker, operation, selected.cell_sha256,
+                    identity.policy_digest(selected.identity), ttl=ttl)
+                return store, challenge
+            except Denied as error:
+                # These two Ledger operations raise ledger-busy only before
+                # acquiring the lock. No frame or new challenge has been sent.
+                if operation != "heartbeat" or not wait.retry(error):
+                    raise
+    except BaseException as error:
+        identity._diagnostic_failed(stage, error)
+        if store is not None:
+            store.shutdown()
+        raise
+
+
 class RuntimeRPC:
     """Root-fixed factory; no transport/command/Worker/policy request hooks."""
     def __init__(self, root_config_path, expected_config_sha256, *, derived_configuration=None,
@@ -381,9 +407,8 @@ class RuntimeRPC:
                 worker = admission._validate_worker(
                     collector.finish_worker_acquisition(acquisition, connected, selected.collector), selected)
                 require(worker == first_worker, "runtime-peer-drift")
-            store = ledger.Ledger(selected.ledger_path, clock=time.time)
-            challenge = store.runtime_challenge(worker, operation, selected.cell_sha256,
-                identity.policy_digest(selected.identity), ttl=self._config.authentication_timeout_seconds)
+            store, challenge = _open_runtime_challenge(selected, worker, operation,
+                                                        self._config.authentication_timeout_seconds)
             writing = True
             _write(connected, {"schema": 2, "type": "challenge", "operation": operation, **challenge})
             writing = False

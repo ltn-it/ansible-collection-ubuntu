@@ -3,6 +3,7 @@
 Private fixtures model GitHub and unavailable kernel/network observations only;
 no operating acceptance, native job, Podman or evidence-export qualification.
 """
+import fcntl
 import hashlib
 import io
 import tarfile
@@ -26,7 +27,7 @@ import test_github_runner_incus_admission as admission_fixtures
 FILES = Path(__file__).resolve().parents[2] / "roles/github_runner/files"
 sys.path.insert(0, str(FILES))
 import incus_runtime_client
-from incus_lease_issuer import runtime_rpc, identity, ledger, preparation, engine_policy, root_session
+from incus_lease_issuer import runtime_rpc, identity, ledger, preparation, engine_executor, engine_policy, root_session
 from incus_lease_issuer.identity import Denied
 
 
@@ -201,6 +202,121 @@ class RootRuntimeTests(unittest.TestCase):
         self.assertEqual(renewals[0]["host_api_authorization"]["authorization_sha256"],
                          ledger.digest(after["authorizations"][-1]))
         self.assertEqual(len(self.fixture.host_sends), 2)  # Maintenance baseline + paired actual grant.
+
+    def _invoke_with_busy_ledger(self, operation, *, held, blocked, release):
+        lock_path = self.store.path / "lock"
+        lock_identity = lock_path.stat()
+        flock = fcntl.flock
+        attempts = []
+
+        with lock_path.open("rb") as owner:
+            acquire = runtime_rpc._open_runtime_challenge
+
+            def start_contention(*args, **kwargs):
+                flock(owner, held | fcntl.LOCK_NB)
+                return acquire(*args, **kwargs)
+
+            def observe(fd, flags):
+                try:
+                    return flock(fd, flags)
+                except BlockingIOError:
+                    if os.path.samestat(lock_identity, os.fstat(fd)):
+                        self.assertEqual(flags, blocked | fcntl.LOCK_NB)
+                        attempts.append(flags)
+                        if release:
+                            flock(owner, fcntl.LOCK_UN)
+                    raise
+
+            with self.fixture.kernel(), mock.patch.object(fcntl, "flock", side_effect=observe), \
+                 mock.patch.object(runtime_rpc, "_open_runtime_challenge", side_effect=start_contention):
+                result, replies = self.invoke(operation)
+        return result, replies, attempts
+
+    def _assert_heartbeat_recovers_from_busy_acquisition(self, held, blocked):
+        self.value["authentication_timeout_seconds"] = 20
+        self.seal()
+        before = self.store.read(self.lease)
+        with self.store._transaction(read_only=True) as state:
+            previous_nonces = set(state["challenges"])
+        result, replies, attempts = self._invoke_with_busy_ledger(
+            "heartbeat", held=held, blocked=blocked, release=True)
+        self.assertEqual(attempts, [blocked | fcntl.LOCK_NB])
+        self.assertEqual([reply["type"] for reply in replies], ["challenge", "result"])
+        self.assertEqual(result["operation"], "heartbeat")
+        with self.store._transaction(read_only=True) as state:
+            self.assertEqual(set(state["challenges"]) - previous_nonces, {ledger.digest(replies[0]["nonce"])})
+        after = self.store.read(self.lease)
+        self.assertEqual(len(after["authorizations"]), len(before["authorizations"]) + 1)
+        self.assertEqual(after["expires_at"], before["expires_at"])
+
+    def test_heartbeat_retries_busy_ledger_open_before_renewing_once(self):
+        self._assert_heartbeat_recovers_from_busy_acquisition(fcntl.LOCK_EX, fcntl.LOCK_SH)
+
+    def test_heartbeat_retries_busy_challenge_before_renewing_once(self):
+        self._assert_heartbeat_recovers_from_busy_acquisition(fcntl.LOCK_SH, fcntl.LOCK_EX)
+
+    def test_heartbeat_denies_persistent_busy_ledger_before_issuing_challenge(self):
+        original = (self.store.path / "state.json").read_bytes()
+        result, replies, attempts = self._invoke_with_busy_ledger(
+            "heartbeat", held=fcntl.LOCK_SH, blocked=fcntl.LOCK_EX, release=False)
+        self.assertGreater(len(attempts), 1)
+        self.assertEqual([reply["type"] for reply in replies], ["failure"])
+        self.assertEqual(result["disposition"], "denied-before-intent")
+        self.assertEqual((self.store.path / "state.json").read_bytes(), original)
+        self.assertEqual(self.fixture.nft_calls, [])
+
+    def test_running_engine_read_waits_for_the_actual_heartbeat_challenge_writer(self):
+        self.value["authentication_timeout_seconds"] = 20
+        self.seal()
+        before = self.store.read(self.lease)
+        lock_identity = (self.store.path / "lock").stat()
+        flock = fcntl.flock
+        blocked = threading.Event()
+        records, errors = [], []
+
+        def read_lease():
+            try:
+                records.append(engine_executor._read_original_lease(self.store, self.lease))
+            except BaseException as error:
+                errors.append(error)
+
+        reader = threading.Thread(target=read_lease)
+
+        def observe(fd, flags):
+            same = os.path.samestat(lock_identity, os.fstat(fd))
+            try:
+                acquired = flock(fd, flags)
+            except BlockingIOError:
+                if same and threading.current_thread() is reader:
+                    blocked.set()
+                raise
+            if same and flags == fcntl.LOCK_EX | fcntl.LOCK_NB and reader.ident is None:
+                reader.start()
+                self.assertTrue(blocked.wait(1))
+            return acquired
+
+        try:
+            with self.fixture.kernel(), mock.patch.object(fcntl, "flock", side_effect=observe):
+                result, replies = self.invoke("heartbeat")
+        finally:
+            if reader.ident is not None:
+                reader.join(2)
+        self.assertFalse(reader.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["expires_at"], before["expires_at"])
+        self.assertEqual([reply["type"] for reply in replies], ["challenge", "result"])
+        self.assertEqual(result["operation"], "heartbeat")
+        self.assertEqual(len(self.store.read(self.lease)["authorizations"]), len(before["authorizations"]) + 1)
+
+    def test_status_does_not_retry_busy_challenge(self):
+        original = (self.store.path / "state.json").read_bytes()
+        result, replies, attempts = self._invoke_with_busy_ledger(
+            "status", held=fcntl.LOCK_SH, blocked=fcntl.LOCK_EX, release=True)
+        self.assertEqual(attempts, [fcntl.LOCK_EX | fcntl.LOCK_NB])
+        self.assertEqual([reply["type"] for reply in replies], ["failure"])
+        self.assertEqual(result["disposition"], "denied-before-intent")
+        self.assertEqual((self.store.path / "state.json").read_bytes(), original)
 
     def test_heartbeat_proof_expiring_after_ledger_lock_entry_cannot_renew(self):
         self.value["authentication_timeout_seconds"] = 20
