@@ -495,6 +495,51 @@ class OperatingCellTests(unittest.TestCase):
         with self.assertRaisesRegex(Denied, "continuation-exact-native-tuple"):
             cells.validate_continuation_commit(commit, descriptor, caller, cells.THIRTY_FIRST_RUN, controller)
 
+    def test_sealed_c31_requires_the_exact_c32_native_successor(self):
+        caller = "a" * 40
+        run = cells.THIRTY_SECOND_RUN + 1
+        workflow = "b" * 64
+        controller = "b" * 40
+        workflow_pin = patch.object(cells, "THIRTY_SECOND_SUCCESSOR_WORKFLOW", workflow)
+        controller_pin = patch.object(cells, "THIRTY_SECOND_SUCCESSOR_REUSABLE", controller)
+        for pin in (workflow_pin, controller_pin):
+            pin.start()
+            self.addCleanup(pin.stop)
+        successor = {
+            "source_sha": caller, "run_id": run, "run_attempt": 1,
+            "first_parent": cells.THIRTY_SECOND_MAIN, "source_workflow_sha256": workflow,
+            "reusable_sha": controller,
+        }
+        descriptor = {
+            "schema": 32, "reason": cells.THIRTY_SECOND_REASON,
+            "qualification": {"path": "/private/c31-qualification.json", "sha256": cells.THIRTY_SECOND_QUALIFICATION},
+            "successor": successor,
+        }
+        commit = {"sha": caller, "parents": [{"sha": cells.THIRTY_SECOND_MAIN}]}
+        self.assertEqual(cells.validate_continuation_descriptor(descriptor, workflow, controller), descriptor)
+        cells.validate_continuation_commit(commit, descriptor, caller, run, controller)
+
+        for field, value in (
+            ("first_parent", cells.THIRTY_FIRST_MAIN), ("source_workflow_sha256", "c" * 64),
+            ("reusable_sha", "c" * 40), ("run_attempt", 2), ("source_sha", cells.THIRTY_SECOND_MAIN),
+            ("run_id", cells.THIRTY_SECOND_RUN),
+        ):
+            changed = descriptor | {"successor": successor | {field: value}}
+            with self.subTest(field=field), self.assertRaises(Denied):
+                cells.validate_continuation_descriptor(changed, workflow, controller)
+        for workflow_arg, controller_arg in ((workflow, "c" * 40), ("c" * 64, controller)):
+            with self.assertRaisesRegex(Denied, "continuation-thirty-second-successor"):
+                cells.validate_continuation_descriptor(descriptor, workflow_arg, controller_arg)
+
+        changed = descriptor | {"qualification": descriptor["qualification"] | {"sha256": "c" * 64}}
+        with self.assertRaisesRegex(Denied, "continuation-thirty-second-qualification"):
+            cells.validate_continuation_descriptor(changed, workflow, controller)
+        wrong_parent = commit | {"parents": [{"sha": cells.THIRTY_FIRST_MAIN}]}
+        with self.assertRaisesRegex(Denied, "continuation-first-parent"):
+            cells.validate_continuation_commit(wrong_parent, descriptor, caller, run, controller)
+        with self.assertRaisesRegex(Denied, "continuation-exact-native-tuple"):
+            cells.validate_continuation_commit(commit, descriptor, caller, cells.THIRTY_SECOND_RUN, controller)
+
     def test_c31_retirement_extends_both_catalogues_and_keeps_the_original_closure(self):
         native = {"test_projection": True}
         catalogue_keys = {"configuration": "native_run_configuration_catalogue", "intake": "native_intake_catalogue"}
@@ -540,6 +585,41 @@ class OperatingCellTests(unittest.TestCase):
             with patch.object(cells, "THIRTY_FIRST_QUALIFICATION", ledger.digest(wrong)), \
                  self.assertRaisesRegex(Denied, "continuation-thirty-first-original-locators"):
                 cells.validate_continuation_qualification(wrong)
+
+    def test_c32_keeps_one_sealed_intake_and_no_new_configuration(self):
+        native = {"test_projection": True}
+        intake_key = "native_intake_catalogue"
+        config_key = "native_run_configuration_catalogue"
+        old = {name: {"a" * 64: "b" * 64} for name in (intake_key, config_key)}
+        previous = {"schema": 31, "retirement": {"catalogues": old}}
+        intake = {"name": "c" * 64, "device": 1, "inode": 4, "seal_sha256": "d" * 64,
+                  "intent_sha256": "e" * 64, "catalogue_sha256": "f" * 64}
+        qualification = {
+            "schema": 32, "purpose": cells.THIRTY_SECOND_REASON,
+            "native_thirty_second": native, "previous_qualification": previous,
+            "previous_bootstrap": {
+                "path": "/private/old/bootstrap.json", "sha256": cells.THIRTY_SECOND_BOOTSTRAP,
+                "device": 1, "inode": 2,
+            },
+            "previous_bank": {
+                "path": "/private/old/bank", "state_file_sha256": "1" * 64, "device": 1, "inode": 3,
+            },
+            "sealed_intake": intake,
+            "catalogues": {intake_key: old[intake_key] | {intake["name"]: intake["catalogue_sha256"]},
+                           config_key: dict(old[config_key])},
+        }
+        with patch.object(cells, "THIRTY_SECOND_GRAPH", ledger.digest(native)), \
+             patch.object(cells, "_validate_thirty_first_qualification", return_value=(1, 2)) as prior:
+            with patch.object(cells, "THIRTY_SECOND_QUALIFICATION", ledger.digest(qualification)):
+                self.assertEqual(cells.validate_continuation_qualification(qualification), (1, 2))
+            prior.assert_called_once_with(previous)
+            for key in (intake_key, config_key):
+                changed = deepcopy(qualification)
+                changed["catalogues"][key]["9" * 64] = "8" * 64
+                with self.subTest(catalogue=key), \
+                     patch.object(cells, "THIRTY_SECOND_QUALIFICATION", ledger.digest(changed)), \
+                     self.assertRaisesRegex(Denied, "continuation-thirty-second-catalogue-extension"):
+                    cells.validate_continuation_qualification(changed)
 
     def test_business_roles_guard_remains_required_in_existing_parser(self):
         _, native, who = fixture()

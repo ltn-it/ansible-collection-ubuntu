@@ -1,0 +1,10 @@
+---
+bugfixes:
+  - >-
+    github_runner - Skip the duplicate historical host scan when creating the
+    initial authentication proof for each protected split-intake phase. Full
+    host verification still gates staging, sealing, the final readback and
+    lease creation.
+  - >-
+    github_runner - Preserve the original sealed intake and empty lease bank
+    when preparing the successor to the failed protected run.
