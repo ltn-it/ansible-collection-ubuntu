@@ -84,8 +84,15 @@ class RootEmergencyStop:
                         break
                     require(observed["state"] == "pending", "emergency-operation-failed")
                     time.sleep(min(0.05, max(0, end-time.monotonic())))
-            self._fresh(session, registry, selector, store, owner)
-            observed = readback()
+            while True:
+                self._fresh(session, registry, selector, store, owner)
+                observed = readback()
+                if not require_stopped or observed["state"] != "running_observed":
+                    break
+                require(observed["instance_uuid"] == stopped_uuid, "emergency-stop-instance-replaced")
+                remaining = end - time.monotonic()
+                require(remaining > 0, "emergency-stop-unobserved")
+                time.sleep(min(0.25, remaining))
             require(observed["state"] == "stopped_observed"
                     or (not require_stopped and observed["state"] == "absent_observed"), "emergency-stop-unobserved")
             if stopped_uuid is not None and observed["state"] == "stopped_observed":

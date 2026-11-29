@@ -153,10 +153,28 @@ class RootEmergencyStopTests(unittest.TestCase):
     def test_missing_bound_stop_with_running_vm_remains_unknown(self):
         self.refuse_stop = True
         self.forget_stop_operation()
-        with self.assertRaises(emergency_stop.EmergencyStopUnknown):
+        clock = SimpleNamespace(monotonic=mock.Mock(side_effect=[100, 101, 3600]), sleep=mock.Mock())
+        with mock.patch.object(emergency_stop, "time", clock), self.assertRaises(emergency_stop.EmergencyStopUnknown):
             self.stop()
+        clock.sleep.assert_not_called()
         stop, = [row for row in self.store.read(self.lease)["effects"].values() if row["operation"] == "instance-stop"]
         self.assertEqual((stop["state"], stop["incus_operation_id"]), ("unknown", transport.OPERATION))
+        self.assertEqual(len(self.puts()), 1)
+
+    def test_missing_bound_stop_waits_for_the_same_running_vm_without_another_put(self):
+        self.refuse_stop = True
+        self.forget_stop_operation()
+
+        def guest_finishes_stopping(_seconds):
+            self.assertEqual(self.server.resources[self.state_url]["status"], "Running")
+            self.server.resources[self.state_url] = {"status": "Stopped", "status_code": 102, "pid": 0}
+
+        clock = SimpleNamespace(monotonic=mock.Mock(side_effect=[100, 101, 102]),
+                                sleep=mock.Mock(side_effect=guest_finishes_stopping))
+        with mock.patch.object(emergency_stop, "time", clock):
+            receipt = self.stop()
+        clock.sleep.assert_called_once_with(0.25)
+        self.assertEqual(receipt.disposition, "stopped_observed")
         self.assertEqual(len(self.puts()), 1)
 
     def test_missing_bound_stop_with_replaced_uuid_remains_unknown(self):
