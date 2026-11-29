@@ -712,7 +712,7 @@ class RootIncusCleanup(RootIncusMutator):
             require(time.monotonic() < end, "mutation-project-not-quiet")
             time.sleep(min(0.05, max(0, end - time.monotonic())))
 
-    def stop_inventory(self, *, include_uuid=False):
+    def stop_inventory(self, *, include_uuid=False, pending_stop=None):
         """Stable exact declared VM only; foreign resources/operations hold.
 
         Mutable job labels alone are not authority: this also requires the
@@ -723,6 +723,12 @@ class RootIncusCleanup(RootIncusMutator):
         value = self._owner.incus
         name, project = value["instance"], value["project"]
         require(self._client._target.instance == name, "mutation-instance-target")
+        if pending_stop is not None:
+            require(include_uuid and type(pending_stop) is MutationReceipt
+                    and pending_stop.operation == "instance-stop" and pending_stop.target == f"instance:{project}:{name}"
+                    and pending_stop.operation_id is not None
+                    and self._operations.get(pending_stop.operation_id) == pending_stop,
+                    "mutation-untracked-stop")
         expected_url = "/1.0/instances/" + name + "?" + urlencode({"project": project})
         expected_labels = {"user.lit-molecule-owner": value["ownership"]["owner"],
             "user.lit-molecule-repository": value["ownership"]["repository"],
@@ -733,12 +739,20 @@ class RootIncusCleanup(RootIncusMutator):
         def observe():
             rows, operations = self._client.instances(), self._client.operations()
             require(rows in ([], [expected_url]), "mutation-instance-inventory")
-            record = self._store.read(self._owner.lease_id)
-            permitted = {row["incus_operation_id"] for row in record["effects"].values()
+            effects = self._store.read(self._owner.lease_id)["effects"].values()
+            permitted = {row["incus_operation_id"] for row in effects
                 if row["operation"] in {"certificate-revoke", "instance-stop", "instance-destroy"}
                 and row["state"] in {"intent", "verified"} and "incus_operation_id" in row}
-            require(all(row["id"] in permitted and row["class"] == "task" and row["status_code"] == 200
-                        and row.get("err", "") == "" for group in operations.values() for row in group),
+            bound_stop_id = None
+            if pending_stop is not None:
+                require(sum(row["operation"] == "instance-stop" and row["target"] == pending_stop.target
+                            and row["state"] == "intent" and row.get("incus_operation_id") == pending_stop.operation_id
+                            for row in effects) == 1, "mutation-unbound-stop")
+                bound_stop_id = pending_stop.operation_id
+            require(all(row["id"] in permitted and row["class"] == "task" and row.get("err", "") == ""
+                        and (row["status_code"] == 200
+                             or (row["id"] == bound_stop_id and row["status_code"] in {100, 101, 103, 105, 106, 107}))
+                        for group in operations.values() for row in group),
                     "mutation-instance-operation-held")
             if not rows:
                 return {"state": "absent_observed", "operations_sha256": digest(operations)}

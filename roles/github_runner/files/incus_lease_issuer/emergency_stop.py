@@ -86,7 +86,8 @@ class RootEmergencyStop:
                     time.sleep(min(0.05, max(0, end-time.monotonic())))
             while True:
                 self._fresh(session, registry, selector, store, owner)
-                observed = readback()
+                observed = (cleanup.stop_inventory(include_uuid=True, pending_stop=receipt)
+                            if require_stopped else readback())
                 if not require_stopped or observed["state"] != "running_observed":
                     break
                 require(observed["instance_uuid"] == stopped_uuid, "emergency-stop-instance-replaced")

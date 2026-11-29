@@ -194,6 +194,46 @@ class RootEmergencyStopTests(unittest.TestCase):
         self.assertEqual(receipt.disposition, "stopped_observed")
         self.assertEqual(len(self.puts()), 1)
 
+    def leave_pending_task_after_stop(self, task_id):
+        self.async_stop = True
+        original = self.server.handle
+
+        def handle(method, path, body):
+            result = original(method, path, body)
+            if method == "PUT" and path == self.state_url:
+                self.server.resources[self.operations_url] = {"pending": [
+                    {"id": task_id, "status": "Pending", "status_code": 105, "class": "task", "err": ""},
+                ]}
+            return result
+
+        self.server.handle = handle
+
+    def test_stop_deadline_accepts_only_its_journal_bound_pending_task_after_stopped_readback(self):
+        self.leave_pending_task_after_stop(transport.OPERATION)
+        clock = SimpleNamespace(monotonic=mock.Mock(side_effect=[100, 3600]), sleep=mock.Mock())
+        with mock.patch.object(emergency_stop, "time", clock):
+            receipt = self.stop()
+        effect = self.store.read(self.lease)["effects"][receipt.effect_id]
+        self.assertEqual((effect["state"], effect["incus_operation_id"]), ("verified", transport.OPERATION))
+        self.assertEqual(receipt.disposition, "stopped_observed")
+        self.assertEqual(len(self.puts()), 1)
+
+    def test_stop_deadline_holds_when_a_foreign_pending_task_remains(self):
+        self.leave_pending_task_after_stop("3d21b955-1405-42c1-a9ba-f237d0a4974d")
+        clock = SimpleNamespace(monotonic=mock.Mock(side_effect=[100, 3600]), sleep=mock.Mock())
+        with mock.patch.object(emergency_stop, "time", clock), self.assertRaises(emergency_stop.EmergencyStopUnknown):
+            self.stop()
+        self.assertEqual(len(self.puts()), 1)
+
+    def test_stop_deadline_holds_when_the_bound_pending_task_leaves_the_vm_running(self):
+        self.refuse_stop = True
+        self.leave_pending_task_after_stop(transport.OPERATION)
+        clock = SimpleNamespace(monotonic=mock.Mock(side_effect=[100, 3600, 3601]), sleep=mock.Mock())
+        with mock.patch.object(emergency_stop, "time", clock), self.assertRaises(emergency_stop.EmergencyStopUnknown):
+            self.stop()
+        clock.sleep.assert_not_called()
+        self.assertEqual(len(self.puts()), 1)
+
     def test_lost_response_installed_stop_is_unknown_and_never_adopted_or_replayed(self):
         self.lose_reply = True
         with self.assertRaisesRegex(emergency_stop.EmergencyStopUnknown, "emergency-native-unknown"):
