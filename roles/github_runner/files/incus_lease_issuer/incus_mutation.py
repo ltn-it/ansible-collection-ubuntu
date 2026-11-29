@@ -587,6 +587,10 @@ class RootIncusMutator:
                 and self._operations[receipt.operation_id] == receipt, "mutation-untracked-operation")
         self._backend()
         status, envelope, _ = self._exchange("GET", "/1.0/operations/" + receipt.operation_id)
+        if (receipt.operation == "instance-stop" and status == 404 and envelope.get("type") == "error"
+                and type(envelope.get("error_code")) is int and envelope["error_code"] == 404):
+            return {"operation_id": receipt.operation_id, "state": "missing_requires_stopped_readback",
+                    "status_code": status}
         require(status == 200 and self._sync(status, envelope), "mutation-operation-readback")
         value = envelope["metadata"]
         require(type(value) is dict and value.get("id") == receipt.operation_id and value.get("class") == "task"
@@ -708,7 +712,7 @@ class RootIncusCleanup(RootIncusMutator):
             require(time.monotonic() < end, "mutation-project-not-quiet")
             time.sleep(min(0.05, max(0, end - time.monotonic())))
 
-    def stop_inventory(self):
+    def stop_inventory(self, *, include_uuid=False, pending_stop=None):
         """Stable exact declared VM only; foreign resources/operations hold.
 
         Mutable job labels alone are not authority: this also requires the
@@ -719,6 +723,12 @@ class RootIncusCleanup(RootIncusMutator):
         value = self._owner.incus
         name, project = value["instance"], value["project"]
         require(self._client._target.instance == name, "mutation-instance-target")
+        if pending_stop is not None:
+            require(include_uuid and type(pending_stop) is MutationReceipt
+                    and pending_stop.operation == "instance-stop" and pending_stop.target == f"instance:{project}:{name}"
+                    and pending_stop.operation_id is not None
+                    and self._operations.get(pending_stop.operation_id) == pending_stop,
+                    "mutation-untracked-stop")
         expected_url = "/1.0/instances/" + name + "?" + urlencode({"project": project})
         expected_labels = {"user.lit-molecule-owner": value["ownership"]["owner"],
             "user.lit-molecule-repository": value["ownership"]["repository"],
@@ -729,12 +739,20 @@ class RootIncusCleanup(RootIncusMutator):
         def observe():
             rows, operations = self._client.instances(), self._client.operations()
             require(rows in ([], [expected_url]), "mutation-instance-inventory")
-            record = self._store.read(self._owner.lease_id)
-            permitted = {row["incus_operation_id"] for row in record["effects"].values()
+            effects = self._store.read(self._owner.lease_id)["effects"].values()
+            permitted = {row["incus_operation_id"] for row in effects
                 if row["operation"] in {"certificate-revoke", "instance-stop", "instance-destroy"}
                 and row["state"] in {"intent", "verified"} and "incus_operation_id" in row}
-            require(all(row["id"] in permitted and row["class"] == "task" and row["status_code"] == 200
-                        and row.get("err", "") == "" for group in operations.values() for row in group),
+            bound_stop_id = None
+            if pending_stop is not None:
+                require(sum(row["operation"] == "instance-stop" and row["target"] == pending_stop.target
+                            and row["state"] == "intent" and row.get("incus_operation_id") == pending_stop.operation_id
+                            for row in effects) == 1, "mutation-unbound-stop")
+                bound_stop_id = pending_stop.operation_id
+            require(all(row["id"] in permitted and row["class"] == "task" and row.get("err", "") == ""
+                        and (row["status_code"] == 200
+                             or (row["id"] == bound_stop_id and row["status_code"] in {100, 101, 103, 105, 106, 107}))
+                        for group in operations.values() for row in group),
                     "mutation-instance-operation-held")
             if not rows:
                 return {"state": "absent_observed", "operations_sha256": digest(operations)}
@@ -747,18 +765,33 @@ class RootIncusCleanup(RootIncusMutator):
                     "mutation-instance-state")
             require(type(state.get("pid")) is int and state["pid"] >= 0
                     and (state["status_code"] != 103 or state["pid"] > 0), "mutation-instance-state")
-            return {"state": "stopped_observed" if state["status_code"] == 102 else "running_observed",
-                    "instance_sha256": digest(instance),
-                    "state_sha256": digest({key: state[key] for key in ("status", "status_code", "pid")}),
-                    "operations_sha256": digest(operations)}
+            observed = {"state": "stopped_observed" if state["status_code"] == 102 else "running_observed",
+                        "instance_sha256": digest(instance),
+                        "state_sha256": digest({key: state[key] for key in ("status", "status_code", "pid")}),
+                        "operations_sha256": digest(operations)}
+            if include_uuid:
+                from . import ledger
+
+                uuid = instance["config"].get("volatile.uuid")
+                require(ledger._native_uuid(uuid), "mutation-instance-uuid")
+                require(state["status_code"] != 102 or state["pid"] == 0, "mutation-stopped-instance-pid")
+                observed["instance_uuid"] = uuid
+            return observed
         first, second = observe(), observe()
+        if (pending_stop is not None and first["state"] == "running_observed"
+                and second["state"] == "stopped_observed" and first["instance_uuid"] == second["instance_uuid"]):
+            # The bound stop crossed the snapshot. Require two consecutive
+            # stopped observations, with one immediate extra read and no wait.
+            first, second = second, observe()
         require(first == second, "mutation-instance-drift")
         return first
 
-    def instance_stop(self, timeout):
+    def instance_stop(self, timeout, *, expected_uuid):
         """One graceful, non-stateful stop, exclusively from a durable intent."""
         require(type(timeout) is int and 1 <= timeout <= 30, "mutation-instance-timeout")
-        require(self.stop_inventory()["state"] == "running_observed", "mutation-instance-not-running")
+        observed = self.stop_inventory(include_uuid=True)
+        require(observed["state"] == "running_observed" and observed["instance_uuid"] == expected_uuid,
+                "mutation-instance-not-running")
         value = self._owner.incus
         target = "instance:" + value["project"] + ":" + value["instance"]
         effects = self._store.read(self._owner.lease_id)["effects"].values()

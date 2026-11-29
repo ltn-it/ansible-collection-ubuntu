@@ -621,6 +621,68 @@ class OperatingCellTests(unittest.TestCase):
                      self.assertRaisesRegex(Denied, "continuation-thirty-second-catalogue-extension"):
                     cells.validate_continuation_qualification(changed)
 
+    def test_c34_requires_the_closed_c33_predecessor_and_exact_catalogue_extensions(self):
+        native = {"test_projection": True}
+        catalogue_names = {
+            "configuration": "native_run_configuration_catalogue",
+            "intake": "native_intake_catalogue",
+        }
+        old_entry = "a" * 64
+        old_catalogues = {name: {old_entry: "b" * 64} for name in catalogue_names.values()}
+        previous = {"schema": 33, "retirement": {"catalogues": old_catalogues}}
+        entries = {
+            kind: {"name": leaf * 64, "device": 1, "inode": inode,
+                   "receipt_sha256": "d" * 64, "inventory_sha256": "e" * 64}
+            for kind, leaf, inode in (("configuration", "c", 4), ("intake", "f", 5))
+        }
+        qualification = {
+            "schema": 34, "purpose": cells.THIRTY_FOURTH_REASON, "native_thirty_fourth": native,
+            "previous_qualification": previous,
+            "retirement": {
+                "original_bootstrap": {"path": "/private/old/bootstrap.json",
+                                       "sha256": cells.THIRTY_FOURTH_BOOTSTRAP, "device": 1, "inode": 2},
+                "original_bank": {"path": "/private/old/bank", "state_file_sha256": "1" * 64,
+                                  "device": 1, "inode": 3},
+                "closed_record_sha256": cells.THIRTY_FOURTH_CLOSED_RECORD,
+                "entries": entries,
+                "catalogues": {
+                    name: old_catalogues[name] | {entries[kind]["name"]: entries[kind]["inventory_sha256"]}
+                    for kind, name in catalogue_names.items()
+                },
+            },
+        }
+
+        def validate(candidate):
+            # Re-pin the synthetic receipt to exercise the post-digest semantic checks.
+            with patch.object(cells, "THIRTY_FOURTH_QUALIFICATION", ledger.digest(candidate)):
+                return cells.validate_continuation_qualification(candidate)
+
+        with patch.object(cells, "THIRTY_FOURTH_GRAPH", ledger.digest(native)), \
+             patch.object(cells, "_validate_thirty_third_qualification", return_value=(1, 2)) as prior:
+            self.assertEqual(validate(qualification), (1, 2))
+            prior.assert_called_once_with(previous)
+
+            wrong = qualification | {"previous_qualification": previous | {"schema": 32}}
+            with self.assertRaisesRegex(Denied, "continuation-thirty-fourth-previous-schema"):
+                validate(wrong)
+            wrong = deepcopy(qualification)
+            wrong["retirement"]["closed_record_sha256"] = "4" * 64
+            with self.assertRaisesRegex(Denied, "continuation-thirty-fourth-original-locators"):
+                validate(wrong)
+
+            for kind, name in catalogue_names.items():
+                for leaf in (old_entry, entries[kind]["name"]):
+                    for alteration in ("missing", "modified"):
+                        wrong = deepcopy(qualification)
+                        catalogue = wrong["retirement"]["catalogues"][name]
+                        if alteration == "missing":
+                            del catalogue[leaf]
+                        else:
+                            catalogue[leaf] = "3" * 64
+                        with self.subTest(kind=kind, leaf=leaf, alteration=alteration), \
+                             self.assertRaisesRegex(Denied, "continuation-twenty-second-catalogue-extension"):
+                            validate(wrong)
+
     def test_business_roles_guard_remains_required_in_existing_parser(self):
         _, native, who = fixture()
         matrix = {key: "supported" for key in cell_contract.MATRIX_KEYS}

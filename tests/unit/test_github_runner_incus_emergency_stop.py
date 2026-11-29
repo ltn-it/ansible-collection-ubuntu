@@ -7,6 +7,7 @@ from copy import deepcopy
 import os
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -52,7 +53,8 @@ class RootEmergencyStopTests(unittest.TestCase):
         self.server.resources[self.url] = {"name": value["instance"], "type": "virtual-machine", "config": {
             "user.lit-molecule-owner": own["owner"], "user.lit-molecule-repository": own["repository"],
             "user.lit-molecule-run-id": str(own["run_id"]), "user.lit-molecule-attempt": str(own["run_attempt"]),
-            "user.lit-molecule-scenario": own["scenario"], "user.lit-molecule-target": own["target"]}}
+            "user.lit-molecule-scenario": own["scenario"], "user.lit-molecule-target": own["target"],
+            "volatile.uuid": "5fa48d26-b469-479c-8da1-2c859a861d70"}}
         self.server.resources[self.state_url] = {"status": "Running", "status_code": 103, "pid": 12345}
         self.lose_reply = self.async_stop = self.refuse_stop = False
         self.mutation_snapshots = []
@@ -127,6 +129,150 @@ class RootEmergencyStopTests(unittest.TestCase):
             self.assertEqual(reopened.read(self.lease)["effects"][receipt.effect_id]["incus_operation_id"], transport.OPERATION)
         self.assertEqual(len(self.puts()), 1)
 
+    def forget_stop_operation(self, change=None):
+        self.async_stop = True
+        original = self.server.handle
+
+        def handle(method, path, body):
+            if method == "GET" and path == "/1.0/operations/" + transport.OPERATION:
+                if change is not None:
+                    change()
+                return transport.reply({"type": "error", "error_code": 404, "error": "expired operation"}, 404)
+            return original(method, path, body)
+
+        self.server.handle = handle
+
+    def test_missing_bound_stop_resolves_only_from_the_stopped_original_vm(self):
+        self.forget_stop_operation()
+        receipt = self.stop()
+        effect = self.store.read(self.lease)["effects"][receipt.effect_id]
+        self.assertEqual(effect["incus_operation_id"], transport.OPERATION)
+        self.assertEqual((receipt.disposition, effect["state"]), ("stopped_observed", "verified"))
+        self.assertEqual(len(self.puts()), 1)
+
+    def test_missing_bound_stop_with_running_vm_remains_unknown(self):
+        self.refuse_stop = True
+        self.forget_stop_operation()
+        clock = SimpleNamespace(monotonic=mock.Mock(side_effect=[100, 101, 3600]), sleep=mock.Mock())
+        with mock.patch.object(emergency_stop, "time", clock), self.assertRaises(emergency_stop.EmergencyStopUnknown):
+            self.stop()
+        clock.sleep.assert_not_called()
+        stop, = [row for row in self.store.read(self.lease)["effects"].values() if row["operation"] == "instance-stop"]
+        self.assertEqual((stop["state"], stop["incus_operation_id"]), ("unknown", transport.OPERATION))
+        self.assertEqual(len(self.puts()), 1)
+
+    def test_missing_bound_stop_waits_for_the_same_running_vm_without_another_put(self):
+        self.refuse_stop = True
+        self.forget_stop_operation()
+
+        def guest_finishes_stopping(_seconds):
+            self.assertEqual(self.server.resources[self.state_url]["status"], "Running")
+            self.server.resources[self.state_url] = {"status": "Stopped", "status_code": 102, "pid": 0}
+
+        clock = SimpleNamespace(monotonic=mock.Mock(side_effect=[100, 101, 102]),
+                                sleep=mock.Mock(side_effect=guest_finishes_stopping))
+        with mock.patch.object(emergency_stop, "time", clock):
+            receipt = self.stop()
+        clock.sleep.assert_called_once_with(0.25)
+        self.assertEqual(receipt.disposition, "stopped_observed")
+        self.assertEqual(len(self.puts()), 1)
+
+    def test_missing_bound_stop_with_replaced_uuid_remains_unknown(self):
+        def replace_vm():
+            self.server.resources[self.url]["config"]["volatile.uuid"] = "3d21b955-1405-42c1-a9ba-f237d0a4974d"
+
+        self.forget_stop_operation(change=replace_vm)
+        with self.assertRaises(emergency_stop.EmergencyStopUnknown):
+            self.stop()
+        self.assertEqual(len(self.puts()), 1)
+
+    def test_bound_stop_poll_deadline_still_checks_same_stopped_vm(self):
+        self.async_stop = True
+        monotonic = mock.Mock(side_effect=[100, 161])
+        with mock.patch.object(emergency_stop, "time", SimpleNamespace(monotonic=monotonic)):
+            receipt = self.stop()
+        self.assertEqual(receipt.disposition, "stopped_observed")
+        self.assertEqual(len(self.puts()), 1)
+
+    def leave_pending_task_after_stop(self, task_id):
+        self.async_stop = True
+        original = self.server.handle
+
+        def handle(method, path, body):
+            result = original(method, path, body)
+            if method == "PUT" and path == self.state_url:
+                self.server.resources[self.operations_url] = {"pending": [
+                    {"id": task_id, "status": "Pending", "status_code": 105, "class": "task", "err": ""},
+                ]}
+            return result
+
+        self.server.handle = handle
+
+    def test_stop_deadline_accepts_only_its_journal_bound_pending_task_after_stopped_readback(self):
+        self.leave_pending_task_after_stop(transport.OPERATION)
+        clock = SimpleNamespace(monotonic=mock.Mock(side_effect=[100, 3600]), sleep=mock.Mock())
+        with mock.patch.object(emergency_stop, "time", clock):
+            receipt = self.stop()
+        effect = self.store.read(self.lease)["effects"][receipt.effect_id]
+        self.assertEqual((effect["state"], effect["incus_operation_id"]), ("verified", transport.OPERATION))
+        self.assertEqual(receipt.disposition, "stopped_observed")
+        self.assertEqual(len(self.puts()), 1)
+
+    def test_stop_deadline_holds_when_a_foreign_pending_task_remains(self):
+        self.leave_pending_task_after_stop("3d21b955-1405-42c1-a9ba-f237d0a4974d")
+        clock = SimpleNamespace(monotonic=mock.Mock(side_effect=[100, 3600]), sleep=mock.Mock())
+        with mock.patch.object(emergency_stop, "time", clock), self.assertRaises(emergency_stop.EmergencyStopUnknown):
+            self.stop()
+        self.assertEqual(len(self.puts()), 1)
+
+    def test_stop_deadline_holds_when_the_bound_pending_task_leaves_the_vm_running(self):
+        self.refuse_stop = True
+        self.leave_pending_task_after_stop(transport.OPERATION)
+        clock = SimpleNamespace(monotonic=mock.Mock(side_effect=[100, 3600, 3601]), sleep=mock.Mock())
+        with mock.patch.object(emergency_stop, "time", clock), self.assertRaises(emergency_stop.EmergencyStopUnknown):
+            self.stop()
+        clock.sleep.assert_not_called()
+        self.assertEqual(len(self.puts()), 1)
+
+    def transition_between_stop_inventory_reads(self, *, replacement_uuid=None):
+        self.refuse_stop = True
+        self.leave_pending_task_after_stop(transport.OPERATION)
+        original = self.server.handle
+        states = []
+
+        def handle(method, path, body):
+            result = original(method, path, body)
+            if method == "GET" and path == self.state_url and self.mutation_snapshots:
+                states.append(self.server.resources[path]["status"])
+                if len(states) == 1:
+                    self.server.resources[path] = {"status": "Stopped", "status_code": 102, "pid": 0}
+                    if replacement_uuid is not None:
+                        self.server.resources[self.url]["config"]["volatile.uuid"] = replacement_uuid
+            return result
+
+        self.server.handle = handle
+        return states
+
+    def test_stop_deadline_confirms_the_same_vm_after_a_transition_during_readback(self):
+        states = self.transition_between_stop_inventory_reads()
+        clock = SimpleNamespace(monotonic=mock.Mock(side_effect=[100, 3600]), sleep=mock.Mock())
+        with mock.patch.object(emergency_stop, "time", clock):
+            receipt = self.stop()
+        self.assertEqual(states, ["Running", "Stopped", "Stopped"])
+        self.assertEqual(receipt.disposition, "stopped_observed")
+        self.assertEqual(len(self.puts()), 1)
+        clock.sleep.assert_not_called()
+
+    def test_stop_deadline_does_not_resample_after_the_vm_uuid_changes_during_readback(self):
+        states = self.transition_between_stop_inventory_reads(
+            replacement_uuid="3d21b955-1405-42c1-a9ba-f237d0a4974d",
+        )
+        clock = SimpleNamespace(monotonic=mock.Mock(side_effect=[100, 3600]), sleep=mock.Mock())
+        with mock.patch.object(emergency_stop, "time", clock), self.assertRaises(emergency_stop.EmergencyStopUnknown):
+            self.stop()
+        self.assertEqual(states, ["Running", "Stopped"])
+        self.assertEqual(len(self.puts()), 1)
+
     def test_lost_response_installed_stop_is_unknown_and_never_adopted_or_replayed(self):
         self.lose_reply = True
         with self.assertRaisesRegex(emergency_stop.EmergencyStopUnknown, "emergency-native-unknown"):
@@ -134,6 +280,7 @@ class RootEmergencyStopTests(unittest.TestCase):
         self.assertEqual(self.server.resources[self.state_url]["status"], "Stopped")
         effects = [row for row in self.store.read(self.lease)["effects"].values() if row["operation"] == "instance-stop"]
         self.assertEqual([row["state"] for row in effects], ["unknown"])
+        self.assertNotIn("incus_operation_id", effects[0])
         before = len(self.server.requests)
         with self.assertRaises(emergency_stop.EmergencyStopDenied):
             self.stop()
@@ -182,6 +329,8 @@ class RootEmergencyStopTests(unittest.TestCase):
     def test_foreign_names_project_urls_type_and_each_ownership_field_hold_before_revocation(self):
         original = deepcopy(self.server.resources[self.url])
         for field in original["config"]:
+            if not field.startswith("user.lit-molecule-"):
+                continue
             with self.subTest(field=field):
                 self.server.resources[self.url] = deepcopy(original)
                 self.server.resources[self.url]["config"][field] = "foreign"
