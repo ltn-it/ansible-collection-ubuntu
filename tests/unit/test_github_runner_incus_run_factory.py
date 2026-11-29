@@ -968,6 +968,12 @@ class RootConfigurationTests(unittest.TestCase):
                         self.assertEqual(after, before)
 
     def test_resolver_rejects_catalogue_root_replacement_after_complete_read(self):
+        self.assert_rejects_catalogue_root_replacement()
+
+    def test_initial_run_resolver_rejects_catalogue_root_replacement_after_complete_read(self):
+        self.assert_rejects_catalogue_root_replacement(initial_run=True)
+
+    def assert_rejects_catalogue_root_replacement(self, **options):
         result = self.create()
         read = factory._read_complete
         replaced = False
@@ -981,7 +987,7 @@ class RootConfigurationTests(unittest.TestCase):
             return value
         with mock.patch.object(factory, "_read_complete", side_effect=replace_root):
             with self.assertRaisesRegex(Denied, "run-configuration-resolve-held"):
-                factory.resolve_configuration(self.bootstrap, self.selector, result.manifest_sha256)
+                factory.resolve_configuration(self.bootstrap, self.selector, result.manifest_sha256, **options)
         self.assertTrue(replaced)
 
     def test_runtime_fresh_native_origin_cannot_borrow_another_run_or_check_same_head(self):
