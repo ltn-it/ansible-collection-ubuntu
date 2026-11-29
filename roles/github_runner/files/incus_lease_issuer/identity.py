@@ -100,6 +100,7 @@ _DIAGNOSTIC_REASONS = frozenset({
     "intake-snapshot-held", "intake-stage-held", "run-configuration-held",
     "run-config-lookup-unique", "run-config-observer", "run-configuration-lookup-held", "runtime-observer-original-lease",
     "runtime-observer-original-invocation", "runtime-bootstrap-selector", "ledger-busy", "ledger-busy-active-continuation",
+    "ledger-busy-heartbeat",
     "ledger-active-continuation-already-active", "host-api-tuple-timer",
     "runtime-native-proof", "runtime-native-proof-expired", "runtime-native-provenance-drift",
     "runtime-native-denied", "runtime-peer-drift", "runtime-derived-invocation", "runtime-renewal-budget",

@@ -285,6 +285,18 @@ def _open_runtime_challenge(selected, worker, operation, ttl):
         raise
 
 
+@contextmanager
+def _heartbeat_bank_reads(bootstrap):
+    path = bootstrap.value["ledger_path"]
+    fd = installation._open_directory(path)
+    try:
+        info = os.fstat(fd)
+        with ledger._observe_heartbeat_reads(path, info.st_dev, info.st_ino):
+            yield
+    finally:
+        os.close(fd)
+
+
 class RuntimeRPC:
     """Root-fixed factory; no transport/command/Worker/policy request hooks."""
     def __init__(self, root_config_path, expected_config_sha256, *, derived_configuration=None,
@@ -380,7 +392,7 @@ class RuntimeRPC:
         return self._handle_selected(connected, None)
 
     @identity._diagnostic_step("runtime-selected")
-    def _handle_selected(self, connected, selection, *, worker_acquisition=None):
+    def _handle_selected(self, connected, selection, *, worker_acquisition=None, pre_challenge_reads=None):
         # Selection is only a locator parsed by the fixed bootstrap entry.
         # Fresh normal native authentication below grants all actual authority.
         _root()
@@ -407,6 +419,10 @@ class RuntimeRPC:
                 worker = admission._validate_worker(
                     collector.finish_worker_acquisition(acquisition, connected, selected.collector), selected)
                 require(worker == first_worker, "runtime-peer-drift")
+            if pre_challenge_reads is not None:
+                require(operation == "heartbeat" and self._derived_configuration is not None,
+                        "runtime-derived-heartbeat-read-scope")
+                pre_challenge_reads.close()
             store, challenge = _open_runtime_challenge(selected, worker, operation,
                                                         self._config.authentication_timeout_seconds)
             writing = True
@@ -850,21 +866,24 @@ class BootstrapRuntimeRPC:
                     require(type(worker) is ledger.Worker and worker.runner_id == base["runner_id"]
                             and worker.uid == base["service_uid"], "bootstrap-native-worker")
                     worker.validate()
-                    if heartbeat:
-                        configuration = run_factory.resolve_configuration(
-                            bootstrap, selector, message["configuration"], heartbeat=True)
-                        if self._check_anchor is not None:
-                            self._check_anchor()
-                    else:
-                        configuration = run_factory.resolve_configuration(bootstrap, selector, message["configuration"])
-                    g06_scope = (startup_retirement._g06_no_wait_scope(bootstrap.value)
-                                 if startup_retirement.G06_NO_WAIT_POLICY_FIELD in bootstrap.value else None)
-                    # The collector brackets the lookup on this socket. The
-                    # derived policy must finish the same one-use acquisition.
-                    handed_off = True
-                    return RuntimeRPC(configuration.runtime_config_path, configuration.runtime_config_sha256,
-                        derived_configuration=configuration, g06_no_wait_scope_sha256=g06_scope)._handle_selected(
-                            connected, (selector, operation), worker_acquisition=(worker, acquisition))
+                    with ExitStack() as pre_challenge:
+                        if heartbeat:
+                            pre_challenge.enter_context(_heartbeat_bank_reads(bootstrap))
+                            configuration = run_factory.resolve_configuration(
+                                bootstrap, selector, message["configuration"], heartbeat=True)
+                            if self._check_anchor is not None:
+                                self._check_anchor()
+                        else:
+                            configuration = run_factory.resolve_configuration(bootstrap, selector, message["configuration"])
+                        g06_scope = (startup_retirement._g06_no_wait_scope(bootstrap.value)
+                                     if startup_retirement.G06_NO_WAIT_POLICY_FIELD in bootstrap.value else None)
+                        runtime = RuntimeRPC(configuration.runtime_config_path, configuration.runtime_config_sha256,
+                            derived_configuration=configuration, g06_no_wait_scope_sha256=g06_scope)
+                        # The derived policy must finish the same one-use acquisition.
+                        handed_off = True
+                        return runtime._handle_selected(connected, (selector, operation),
+                            worker_acquisition=(worker, acquisition),
+                            pre_challenge_reads=pre_challenge if heartbeat else None)
                 finally:
                     collector.discard_worker_acquisition(acquisition)
             challenge = run_factory.challenge_bootstrap(connected, bootstrap, selector,

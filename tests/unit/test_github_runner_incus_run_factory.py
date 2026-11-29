@@ -872,20 +872,30 @@ class RootConfigurationTests(unittest.TestCase):
                                              "bootstrap_sha256": self.bootstrap.sha256}))
         anchor.chmod(0o600)
         state = self.helper.store_path / "state.json"
-        before = state.read_bytes()
         flock = fcntl.flock
-        for operation, location, should_reach_runtime in (
+        registry_boundary = {"registry": 1, "registry-readback": 2, "registry-constructor": 3,
+                             "registry-constructor-readback": 4, "registry-pre-challenge": 5,
+                             "registry-persistent": 5}
+        for operation, location, should_issue_challenge in (
             ("heartbeat", "entry", True),
             ("heartbeat", "locator", True),
+            ("heartbeat", "registry", True),
+            ("heartbeat", "registry-readback", True),
+            ("heartbeat", "registry-constructor", True),
+            ("heartbeat", "registry-constructor-readback", True),
+            ("heartbeat", "registry-pre-challenge", True),
             ("status", "entry", False),
+            ("status", "registry", False),
             ("heartbeat", "persistent", False),
+            ("heartbeat", "registry-persistent", False),
             ("heartbeat", "anchor-drift", False),
         ):
             with self.subTest(operation=operation, location=location), \
                     (self.helper.store_path / "lock").open("rb") as lock:
                 server, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
                 with server, client:
-                    observed = []
+                    before = state.read_bytes()
+                    observed, registry_reads, authentication_scopes = [], [], []
 
                     def release_after_collision(fd, flags):
                         try:
@@ -894,7 +904,7 @@ class RootConfigurationTests(unittest.TestCase):
                             if os.fstat(fd).st_ino == os.fstat(lock.fileno()).st_ino:
                                 if not observed:
                                     observed.append(location)
-                                if location != "persistent":
+                                if location not in {"persistent", "registry-persistent"}:
                                     flock(lock, fcntl.LOCK_UN)
                                 if location == "anchor-drift":
                                     anchor.rename(anchor.with_name("old-anchor.json"))
@@ -909,7 +919,19 @@ class RootConfigurationTests(unittest.TestCase):
                             flock(lock, fcntl.LOCK_EX)
                         return resolve(*args, **kwargs)
 
-                    if location != "locator":
+                    load_registry = policy_registry.load_registry
+
+                    def hold_at_registry(*args, **kwargs):
+                        registry_reads.append(True)
+                        if len(registry_reads) == registry_boundary.get(location):
+                            flock(lock, fcntl.LOCK_EX)
+                        return load_registry(*args, **kwargs)
+
+                    def stop_before_authorization(*_):
+                        authentication_scopes.append(ledger._HEARTBEAT_READ.get())
+                        raise Denied("test-stop-before-authorization")
+
+                    if location in {"entry", "persistent", "anchor-drift"}:
                         flock(lock, fcntl.LOCK_EX)
                     runtime_rpc._write(client, {"schema": 2, "operation": operation, "cell": self.selector,
                                                "configuration": configuration.manifest_sha256})
@@ -917,15 +939,27 @@ class RootConfigurationTests(unittest.TestCase):
                          mock.patch.object(runtime_entry, "_single_thread"), \
                          mock.patch.object(runtime_entry.socket_entry, "_connected_stdin", return_value=server), \
                          mock.patch.object(factory, "resolve_configuration", side_effect=hold_at_locator), \
+                         mock.patch.object(policy_registry, "load_registry", side_effect=hold_at_registry), \
                          mock.patch.object(fcntl, "flock", side_effect=release_after_collision), \
                          mock.patch.object(identity, "_diagnostic_failed") as diagnostic, \
-                         mock.patch.object(runtime_rpc.RuntimeRPC, "_handle_selected",
-                                           return_value={"type": "result"}) as handle:
-                        self.assertEqual(runtime_entry.serve_inherited(), 0 if should_reach_runtime else 1,
-                                         diagnostic.call_args_list)
+                         mock.patch.object(runtime_rpc, "_authentication",
+                                           side_effect=stop_before_authorization) as authenticate:
+                        self.assertEqual(runtime_entry.serve_inherited(), 1, diagnostic.call_args_list)
                     self.assertEqual(observed, [location], diagnostic.call_args_list)
-                    self.assertEqual(handle.call_count, int(should_reach_runtime))
-                    self.assertEqual(state.read_bytes(), before)
+                    self.assertEqual(authenticate.call_count, int(should_issue_challenge), diagnostic.call_args_list)
+                    self.assertEqual(authentication_scopes, [None] if should_issue_challenge else [])
+                    response = runtime_rpc._read(client, runtime_rpc.MAX_REPLY, 2)
+                    after = state.read_bytes()
+                    if should_issue_challenge:
+                        self.assertEqual((response["type"], response["operation"]), ("challenge", "heartbeat"))
+                        previous, current = identity.decode_json(before), identity.decode_json(after)
+                        nonce_digest = ledger.digest(response["nonce"])
+                        self.assertEqual(set(current["challenges"]), set(previous["challenges"]) | {nonce_digest})
+                        self.assertEqual(current["challenges"][nonce_digest]["state"], "issued")
+                        self.assertEqual((current["leases"], current["tokens"]), (previous["leases"], previous["tokens"]))
+                    else:
+                        self.assertEqual(response["type"], "failure")
+                        self.assertEqual(after, before)
 
     def test_resolver_rejects_catalogue_root_replacement_after_complete_read(self):
         result = self.create()
