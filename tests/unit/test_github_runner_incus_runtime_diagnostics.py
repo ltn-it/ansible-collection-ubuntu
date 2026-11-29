@@ -338,7 +338,7 @@ class DiagnosticsTests(unittest.TestCase):
         begin = self.enterContext(mock.patch.object(runtime_rpc.collector, "begin_worker_acquisition",
                                                    return_value=(worker, acquisition)))
         discard = self.enterContext(mock.patch.object(runtime_rpc.collector, "discard_worker_acquisition"))
-        self.enterContext(mock.patch.object(run_factory, "resolve_configuration", return_value=SimpleNamespace(
+        resolve = self.enterContext(mock.patch.object(run_factory, "resolve_configuration", return_value=SimpleNamespace(
             runtime_config_path="/fixed-private-runtime", runtime_config_sha256="d" * 64)))
         def fail(connected, selected, *, worker_acquisition, pre_challenge_reads=None):
             self.assertEqual(worker_acquisition, (worker, acquisition))
@@ -352,6 +352,8 @@ class DiagnosticsTests(unittest.TestCase):
         connected = object()
         self.assertEqual(obj.handle(connected), {"type": "failure"})
         self.assertIs(begin.call_args.args[0], connected)
+        self.assertEqual(resolve.call_args.args[1:], ("approved-heavy", "b" * 64))
+        self.assertEqual(resolve.call_args.kwargs, {"initial_run": True})
         discard.assert_called_once_with(acquisition)
         self.assertEqual(writes.call_count, 1)
         self.log.assert_called_once()

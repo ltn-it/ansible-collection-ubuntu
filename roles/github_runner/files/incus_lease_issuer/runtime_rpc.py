@@ -874,7 +874,8 @@ class BootstrapRuntimeRPC:
                             if self._check_anchor is not None:
                                 self._check_anchor()
                         else:
-                            configuration = run_factory.resolve_configuration(bootstrap, selector, message["configuration"])
+                            configuration = run_factory.resolve_configuration(
+                                bootstrap, selector, message["configuration"], initial_run=operation == "run")
                         g06_scope = (startup_retirement._g06_no_wait_scope(bootstrap.value)
                                      if startup_retirement.G06_NO_WAIT_POLICY_FIELD in bootstrap.value else None)
                         runtime = RuntimeRPC(configuration.runtime_config_path, configuration.runtime_config_sha256,
