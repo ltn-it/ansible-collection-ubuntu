@@ -773,7 +773,7 @@ class BootstrapRuntimeRPC:
         # Recheck identity at both inner reads. The final reply still requires
         # a full fresh host verification on the same socket.
         continuation = bootstrap.value.get("operating_continuation", {})
-        require_reader = (run_factory.require_bootstrap_observer_reader if continuation.get("schema") in {26, 27, 28, 29, 30, 31, 32, 33, 34, 35}
+        require_reader = (run_factory.require_bootstrap_observer_reader if continuation.get("schema") in {26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36}
                           else run_factory.require_bootstrap_native)
         _, who, remaining = require_reader(proof, connected, proof.policy, request["token"], request["api_token"])
         origin = run_factory.read_configuration_origin(configuration)
@@ -874,7 +874,8 @@ class BootstrapRuntimeRPC:
                             if self._check_anchor is not None:
                                 self._check_anchor()
                         else:
-                            configuration = run_factory.resolve_configuration(bootstrap, selector, message["configuration"])
+                            configuration = run_factory.resolve_configuration(
+                                bootstrap, selector, message["configuration"], initial_run=operation == "run")
                         g06_scope = (startup_retirement._g06_no_wait_scope(bootstrap.value)
                                      if startup_retirement.G06_NO_WAIT_POLICY_FIELD in bootstrap.value else None)
                         runtime = RuntimeRPC(configuration.runtime_config_path, configuration.runtime_config_sha256,

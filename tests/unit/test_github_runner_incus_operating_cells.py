@@ -727,6 +727,46 @@ class OperatingCellTests(unittest.TestCase):
                          self.assertRaisesRegex(Denied, "continuation-thirty-fifth-no-native-intake"):
                         validate(changed)
 
+    def test_thirty_sixth_qualification_preserves_both_original_seals(self):
+        native = {"test_projection": True}
+        owners = {"intake": "native_intake_catalogue", "configuration": "native_run_configuration_catalogue"}
+        catalogues = {name: {"a" * 64: "b" * 64} for name in owners.values()}
+        previous = {"schema": 35, "retirement": {"catalogues": catalogues}}
+        entries = {kind: {"name": key * 64, "device": 1, "inode": index, "receipt_sha256": "c" * 64,
+                          "inventory_sha256": "d" * 64}
+                   for index, (kind, key) in enumerate((("intake", "e"), ("configuration", "f")), start=4)}
+        qualification = {
+            "schema": 36, "purpose": cells.THIRTY_SIXTH_REASON, "native_thirty_sixth": native,
+            "previous_qualification": previous,
+            "retirement": {
+                "original_bootstrap": {"path": "/private/original/bootstrap.json", "device": 1, "inode": 2,
+                                       "sha256": cells.THIRTY_SIXTH_BOOTSTRAP},
+                "original_bank": {"path": "/private/original/bank", "device": 1, "inode": 3,
+                                  "state_file_sha256": "e" * 64},
+                "entries": entries,
+                "catalogues": {name: catalogues[name] | {entries[kind]["name"]: entries[kind]["inventory_sha256"]}
+                               for kind, name in owners.items()},
+            },
+        }
+
+        def validate(candidate):
+            with patch.object(cells, "THIRTY_SIXTH_QUALIFICATION", ledger.digest(candidate)):
+                return cells.validate_continuation_qualification(candidate)
+
+        with (patch.object(cells, "THIRTY_SIXTH_GRAPH", ledger.digest(native)),
+              patch.object(cells, "_validate_thirty_fifth_qualification", return_value=(1, 2)) as prior):
+            self.assertEqual(validate(qualification), (1, 2))
+            prior.assert_called_once_with(previous)
+            for kind, name in owners.items():
+                changed = deepcopy(qualification)
+                del changed["retirement"]["catalogues"][name][entries[kind]["name"]]
+                with self.subTest(kind=kind), self.assertRaisesRegex(Denied, "catalogue-extension"):
+                    validate(changed)
+                changed = deepcopy(qualification)
+                changed["retirement"]["catalogues"][name]["a" * 64] = "0" * 64
+                with self.subTest(kind=kind), self.assertRaisesRegex(Denied, "catalogue-extension"):
+                    validate(changed)
+
     def test_business_roles_guard_remains_required_in_existing_parser(self):
         _, native, who = fixture()
         matrix = {key: "supported" for key in cell_contract.MATRIX_KEYS}
