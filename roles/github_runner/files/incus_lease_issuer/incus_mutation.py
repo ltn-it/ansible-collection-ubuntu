@@ -778,6 +778,11 @@ class RootIncusCleanup(RootIncusMutator):
                 observed["instance_uuid"] = uuid
             return observed
         first, second = observe(), observe()
+        if (pending_stop is not None and first["state"] == "running_observed"
+                and second["state"] == "stopped_observed" and first["instance_uuid"] == second["instance_uuid"]):
+            # The bound stop crossed the snapshot. Require two consecutive
+            # stopped observations, with one immediate extra read and no wait.
+            first, second = second, observe()
         require(first == second, "mutation-instance-drift")
         return first
 

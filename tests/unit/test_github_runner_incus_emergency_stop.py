@@ -234,6 +234,45 @@ class RootEmergencyStopTests(unittest.TestCase):
         clock.sleep.assert_not_called()
         self.assertEqual(len(self.puts()), 1)
 
+    def transition_between_stop_inventory_reads(self, *, replacement_uuid=None):
+        self.refuse_stop = True
+        self.leave_pending_task_after_stop(transport.OPERATION)
+        original = self.server.handle
+        states = []
+
+        def handle(method, path, body):
+            result = original(method, path, body)
+            if method == "GET" and path == self.state_url and self.mutation_snapshots:
+                states.append(self.server.resources[path]["status"])
+                if len(states) == 1:
+                    self.server.resources[path] = {"status": "Stopped", "status_code": 102, "pid": 0}
+                    if replacement_uuid is not None:
+                        self.server.resources[self.url]["config"]["volatile.uuid"] = replacement_uuid
+            return result
+
+        self.server.handle = handle
+        return states
+
+    def test_stop_deadline_confirms_the_same_vm_after_a_transition_during_readback(self):
+        states = self.transition_between_stop_inventory_reads()
+        clock = SimpleNamespace(monotonic=mock.Mock(side_effect=[100, 3600]), sleep=mock.Mock())
+        with mock.patch.object(emergency_stop, "time", clock):
+            receipt = self.stop()
+        self.assertEqual(states, ["Running", "Stopped", "Stopped"])
+        self.assertEqual(receipt.disposition, "stopped_observed")
+        self.assertEqual(len(self.puts()), 1)
+        clock.sleep.assert_not_called()
+
+    def test_stop_deadline_does_not_resample_after_the_vm_uuid_changes_during_readback(self):
+        states = self.transition_between_stop_inventory_reads(
+            replacement_uuid="3d21b955-1405-42c1-a9ba-f237d0a4974d",
+        )
+        clock = SimpleNamespace(monotonic=mock.Mock(side_effect=[100, 3600]), sleep=mock.Mock())
+        with mock.patch.object(emergency_stop, "time", clock), self.assertRaises(emergency_stop.EmergencyStopUnknown):
+            self.stop()
+        self.assertEqual(states, ["Running", "Stopped"])
+        self.assertEqual(len(self.puts()), 1)
+
     def test_lost_response_installed_stop_is_unknown_and_never_adopted_or_replayed(self):
         self.lose_reply = True
         with self.assertRaisesRegex(emergency_stop.EmergencyStopUnknown, "emergency-native-unknown"):
