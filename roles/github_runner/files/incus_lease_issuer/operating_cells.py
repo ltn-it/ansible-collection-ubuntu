@@ -123,6 +123,8 @@ def validate_continuation_descriptor(value, workflow_sha256, reusable_sha):
         return _validate_thirty_third_descriptor(value, workflow_sha256, reusable_sha)
     if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 34:
         return _validate_thirty_fourth_descriptor(value, workflow_sha256, reusable_sha)
+    if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 37:
+        return _validate_thirty_seventh_descriptor(value, workflow_sha256, reusable_sha)
     if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 36:
         return _validate_thirty_sixth_descriptor(value, workflow_sha256, reusable_sha)
     if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 35:
@@ -225,7 +227,8 @@ def validate_continuation_commit(commit_native, value, caller_sha, run_id, reusa
                     23: TWENTY_THIRD_MAIN, 24: TWENTY_FOURTH_MAIN, 25: TWENTY_FIFTH_MAIN, 26: TWENTY_SIXTH_MAIN,
                     27: TWENTY_SEVENTH_MAIN, 28: TWENTY_EIGHTH_MAIN, 29: TWENTY_NINTH_MAIN,
                     30: THIRTIETH_MAIN, 31: THIRTY_FIRST_MAIN, 32: THIRTY_SECOND_MAIN, 33: THIRTY_THIRD_MAIN,
-                    34: THIRTY_FOURTH_MAIN, 35: THIRTY_FIFTH_MAIN, 36: THIRTY_SIXTH_MAIN}
+                    34: THIRTY_FOURTH_MAIN, 35: THIRTY_FIFTH_MAIN, 36: THIRTY_SIXTH_MAIN,
+                    37: THIRTY_SEVENTH_MAIN}
     require(type(parents) is list and 1 <= len(parents) <= 2
             and all(type(p) is dict and type(p.get("sha")) is str and re.fullmatch("[0-9a-f]{40}", p["sha"])
                     for p in parents) and parents[0]["sha"] == predecessors[value["schema"]]
@@ -287,6 +290,8 @@ def validate_continuation_qualification(value):
         return _validate_thirty_third_qualification(value)
     if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 34:
         return _validate_thirty_fourth_qualification(value)
+    if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 37:
+        return _validate_thirty_seventh_qualification(value)
     if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 36:
         return _validate_thirty_sixth_qualification(value)
     if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 35:
@@ -1598,10 +1603,10 @@ def tenth_native_projection(run, inventory, checks):
                                        TENTH_GRAPH, TENTH_CHECKS, TENTH_MAIN)
 
 
-def _terminal_native_projection(run, inventory, checks, reusable, graph_digest, check_ids, main):
+def _terminal_native_projection(run, inventory, checks, reusable, graph_digest, check_ids, main, *, job_count=24):
     require(type(run) is dict and type(inventory) is dict and type(inventory.get("total_count")) is int
-            and inventory["total_count"] == 24 and type(inventory.get("jobs")) is list
-            and len(inventory["jobs"]) == 24, "continuation-ninth-complete-inventory")
+            and inventory["total_count"] == job_count and type(inventory.get("jobs")) is list
+            and len(inventory["jobs"]) == job_count, "continuation-ninth-complete-inventory")
     repo = run.get("repository", {})
     require(repo.get("id") == 1103407173 and repo.get("full_name") == "ltn-it/ansible-collection-supplementary"
             and repo.get("private") is False and repo.get("owner", {}).get("id") == 54334171,
@@ -1614,7 +1619,7 @@ def _terminal_native_projection(run, inventory, checks, reusable, graph_digest, 
               "runner_group_id", "started_at", "completed_at", "check_run_url")
     rows = [{k: row.get(k) for k in fields} for row in inventory["jobs"]]
     require(all(type(row["id"]) is int and row["id"] > 0 for row in rows)
-            and len({row["id"] for row in rows}) == 24, "continuation-ninth-native-ids")
+            and len({row["id"] for row in rows}) == job_count, "continuation-ninth-native-ids")
     actor = {"login": "litroc", "id": 76040632, "type": "User"}
     require(all(type(run.get(field)) is dict and all(type(run[field].get(k)) is type(v)
                 and run[field][k] == v for k, v in actor.items())
@@ -3483,4 +3488,78 @@ def _validate_thirty_sixth_qualification(value):
             and PurePosixPath(bootstrap["path"]).parent == PurePosixPath(bank["path"]).parent,
             "continuation-thirty-sixth-original-locators")
     _validate_closed_vm_catalogues(retired, previous["retirement"]["catalogues"])
+    return identities
+
+
+THIRTY_SEVENTH_MAIN = "b4d1127e8d0a06f191ab9db418ab974b42921f55"
+THIRTY_SEVENTH_RUN = 46303434633
+THIRTY_SEVENTH_CHECKS = (141473607802,)
+THIRTY_SEVENTH_SKIPPED = (141474568283, 141474585906, 141474606429, 141474607431, 141474607441)
+THIRTY_SEVENTH_GRAPH = "868f2bd050c8fe2030d758ff8e42b8136fef6f9539af2dec4e79952e9162b696"
+THIRTY_SEVENTH_BOOTSTRAP = "51db9d4c22688ea7abd7f91a30fbe1b244e82a77bfd7dd61a2bd06c3389baacd"
+THIRTY_SEVENTH_QUALIFICATION = "f4553cf4a17664a8aaa2942ddaa24717befce8540cb37dfd5e4a6f5ad6baf9e4"
+THIRTY_SEVENTH_REASON = "terminal-tiny-failure-before-runner01-native-intake"
+THIRTY_SEVENTH_SUCCESSOR_REUSABLE = "f2435f70bcc3a896b5ca36618db7d8cb8f8d6b97"
+THIRTY_SEVENTH_SUCCESSOR_WORKFLOW = "432a927aecfac3d85cf4902ce36d7da3664c227adc5b9f0516f6f4b4561fb697"
+
+
+def thirty_seventh_native_projection(run, inventory, checks):
+    graph = _terminal_native_projection(run, inventory, checks, THIRTY_SIXTH_SUCCESSOR_REUSABLE,
+                                       THIRTY_SEVENTH_GRAPH, THIRTY_SEVENTH_CHECKS, THIRTY_SEVENTH_MAIN,
+                                       job_count=20)
+    terminal = graph["run"]
+    require((terminal["id"], terminal["run_attempt"], terminal["head_sha"], terminal["event"],
+             terminal["head_branch"], terminal["status"], terminal["conclusion"])
+            == (THIRTY_SEVENTH_RUN, 1, THIRTY_SEVENTH_MAIN, "push", "main", "completed", "failure"),
+            "continuation-thirty-seventh-native-terminal")
+    rows = {row["id"]: row for row in graph["jobs"]}
+    tiny = rows[THIRTY_SEVENTH_CHECKS[0]]
+    require((tiny["runner_id"], tiny["runner_group_id"], tiny["status"], tiny["conclusion"])
+            == (81, 5, "completed", "failure"), "continuation-thirty-seventh-tiny-failure")
+    require(set(THIRTY_SEVENTH_SKIPPED) <= set(rows)
+            and all((rows[j]["status"], rows[j]["conclusion"], rows[j]["runner_id"], rows[j]["runner_group_id"])
+                    == ("completed", "skipped", None, None) for j in THIRTY_SEVENTH_SKIPPED)
+            and all(row["status"] == "completed" and row["runner_id"] != 78 and row["runner_group_id"] != 8
+                    for row in rows.values()), "continuation-thirty-seventh-no-runner01-jobs")
+    return graph
+
+
+def _validate_thirty_seventh_descriptor(value, workflow_sha256, reusable_sha):
+    cell_contract._commit(THIRTY_SEVENTH_SUCCESSOR_REUSABLE)
+    engine_policy._hash(THIRTY_SEVENTH_SUCCESSOR_WORKFLOW)
+    engine_policy._keys(value, {"schema", "reason", "qualification", "successor"})
+    ref = engine_policy._keys(value["qualification"], {"path", "sha256"})
+    engine_policy._path(ref["path"])
+    require(value["reason"] == THIRTY_SEVENTH_REASON and ref["sha256"] == THIRTY_SEVENTH_QUALIFICATION,
+            "continuation-thirty-seventh-qualification")
+    successor = value["successor"]
+    _validate_pinned_operating_successor(successor, workflow_sha256, reusable_sha,
+        first_parent=THIRTY_SEVENTH_MAIN, expected_workflow=THIRTY_SEVENTH_SUCCESSOR_WORKFLOW,
+        expected_reusable=THIRTY_SEVENTH_SUCCESSOR_REUSABLE, reason="continuation-thirty-seventh-successor")
+    require(successor["source_sha"] != THIRTY_SEVENTH_MAIN and successor["run_id"] > THIRTY_SEVENTH_RUN,
+            "continuation-thirty-seventh-replay")
+    return value
+
+
+def _validate_thirty_seventh_qualification(value):
+    engine_policy._keys(value, {"schema", "purpose", "native_thirty_seventh", "previous_qualification", "retirement"})
+    require(value["purpose"] == THIRTY_SEVENTH_REASON and ledger.digest(value) == THIRTY_SEVENTH_QUALIFICATION
+            and ledger.digest(value["native_thirty_seventh"]) == THIRTY_SEVENTH_GRAPH,
+            "continuation-thirty-seventh-history")
+    previous = value["previous_qualification"]
+    require(previous["schema"] == 36, "continuation-thirty-seventh-previous-schema")
+    identities = _validate_thirty_sixth_qualification(previous)
+    retired = engine_policy._keys(value["retirement"], {"original_bootstrap", "original_bank", "catalogues"})
+    bootstrap = engine_policy._keys(retired["original_bootstrap"], {"path", "sha256", "device", "inode"})
+    bank = engine_policy._keys(retired["original_bank"], {"path", "device", "inode", "state_file_sha256"})
+    for locator in (bootstrap, bank):
+        engine_policy._path(locator["path"])
+        for coordinate in ("device", "inode"):
+            engine_policy._integer(locator[coordinate], 1, 2**63 - 1)
+    engine_policy._hash(bank["state_file_sha256"])
+    require(bootstrap["sha256"] == THIRTY_SEVENTH_BOOTSTRAP
+            and PurePosixPath(bootstrap["path"]).parent == PurePosixPath(bank["path"]).parent,
+            "continuation-thirty-seventh-original-locators")
+    require(retired["catalogues"] == previous["retirement"]["catalogues"],
+            "continuation-thirty-seventh-no-native-intake")
     return identities

@@ -767,6 +767,80 @@ class OperatingCellTests(unittest.TestCase):
                 with self.subTest(kind=kind), self.assertRaisesRegex(Denied, "catalogue-extension"):
                     validate(changed)
 
+    def test_thirty_seventh_requires_no_runner01_assignment_after_tiny_failed(self):
+        scope = {"id": cells.THIRTY_SEVENTH_RUN, "run_attempt": 1, "head_sha": cells.THIRTY_SEVENTH_MAIN,
+                 "event": "push", "head_branch": "main", "status": "completed", "conclusion": "failure"}
+        failed_tiny = {"id": cells.THIRTY_SEVENTH_CHECKS[0], "runner_id": 81, "runner_group_id": 5,
+                       "status": "completed", "conclusion": "failure"}
+        skipped = [{"id": job, "runner_id": None, "runner_group_id": None,
+                    "status": "completed", "conclusion": "skipped"} for job in cells.THIRTY_SEVENTH_SKIPPED]
+        lint = {"id": 141473351217, "runner_id": 100, "runner_group_id": 0,
+                "status": "completed", "conclusion": "success"}
+        graph = {"run": scope, "jobs": [failed_tiny, *skipped, lint]}
+        with patch.object(cells, "_terminal_native_projection", return_value=graph):
+            self.assertIs(cells.thirty_seventh_native_projection({}, {}, []), graph)
+            for target, edit in (
+                (skipped[0], {"conclusion": "success"}),
+                (skipped[1], {"runner_id": 78}),
+                (lint, {"runner_group_id": 8}),
+            ):
+                with self.subTest(edit=edit), patch.dict(target, edit), self.assertRaisesRegex(
+                        Denied, "continuation-thirty-seventh-no-runner01-jobs"):
+                    cells.thirty_seventh_native_projection({}, {}, [])
+            with patch.dict(scope, run_attempt=2), self.assertRaisesRegex(Denied, "continuation-thirty-seventh-native-terminal"):
+                cells.thirty_seventh_native_projection({}, {}, [])
+
+    def test_thirty_seventh_qualification_requires_unchanged_catalogues_and_exact_origins(self):
+        native = {"test_projection": True}
+        catalogues = {name: {"a" * 64: "b" * 64} for name in (
+            "native_intake_catalogue", "native_run_configuration_catalogue")}
+        previous = {"schema": 36, "retirement": {"catalogues": catalogues}}
+        qualification = {
+            "schema": 37, "purpose": cells.THIRTY_SEVENTH_REASON, "native_thirty_seventh": native,
+            "previous_qualification": previous,
+            "retirement": {
+                "original_bootstrap": {"path": "/private/original/bootstrap.json", "device": 1, "inode": 2,
+                                       "sha256": cells.THIRTY_SEVENTH_BOOTSTRAP},
+                "original_bank": {"path": "/private/original/ledger", "device": 1, "inode": 3,
+                                  "state_file_sha256": "e" * 64},
+                "catalogues": deepcopy(catalogues),
+            },
+        }
+
+        def validate(value):
+            with patch.object(cells, "THIRTY_SEVENTH_QUALIFICATION", ledger.digest(value)):
+                return cells.validate_continuation_qualification(value)
+
+        with (patch.object(cells, "THIRTY_SEVENTH_GRAPH", ledger.digest(native)),
+              patch.object(cells, "_validate_thirty_sixth_qualification", return_value=(1, 2)) as prior):
+            self.assertEqual(validate(qualification), (1, 2))
+            prior.assert_called_once_with(previous)
+            for catalogue in catalogues:
+                changed = deepcopy(qualification)
+                changed["retirement"]["catalogues"][catalogue]["c" * 64] = "d" * 64
+                with self.subTest(catalogue=catalogue), self.assertRaisesRegex(Denied, "continuation-thirty-seventh-no-native-intake"):
+                    validate(changed)
+
+    def test_thirty_seventh_commit_requires_exact_c36_first_parent(self):
+        workflow = "1" * 64
+        controller = "2" * 40
+        caller = "3" * 40
+        run = cells.THIRTY_SEVENTH_RUN + 1
+        descriptor = {
+            "schema": 37, "reason": cells.THIRTY_SEVENTH_REASON,
+            "qualification": {"path": "/private/qualification.json", "sha256": cells.THIRTY_SEVENTH_QUALIFICATION},
+            "successor": {"run_id": run, "run_attempt": 1, "source_sha": caller,
+                          "first_parent": cells.THIRTY_SEVENTH_MAIN, "reusable_sha": controller,
+                          "source_workflow_sha256": workflow},
+        }
+        with (patch.object(cells, "THIRTY_SEVENTH_SUCCESSOR_REUSABLE", controller),
+              patch.object(cells, "THIRTY_SEVENTH_SUCCESSOR_WORKFLOW", workflow)):
+            parents = [{"sha": cells.THIRTY_SEVENTH_MAIN}, {"sha": "4" * 40}]
+            native = {"sha": caller, "parents": parents}
+            cells.validate_continuation_commit(native, descriptor, caller, run, controller)
+            with self.assertRaisesRegex(Denied, "continuation-first-parent"):
+                cells.validate_continuation_commit(native | {"parents": parents[::-1]}, descriptor, caller, run, controller)
+
     def test_business_roles_guard_remains_required_in_existing_parser(self):
         _, native, who = fixture()
         matrix = {key: "supported" for key in cell_contract.MATRIX_KEYS}
