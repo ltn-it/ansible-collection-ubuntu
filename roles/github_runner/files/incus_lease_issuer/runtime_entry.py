@@ -108,10 +108,16 @@ def serve_inherited():
         connected = socket_entry._connected_stdin()
         value, proof, stamp = _anchor()
         from . import runtime_rpc
-        dispatcher = (runtime_rpc.BootstrapRuntimeRPC(value["bootstrap_path"], value["bootstrap_sha256"])
-            if value["schema"] == 2 else runtime_rpc.RuntimeRPC(value["config_path"], value["config_sha256"]))
-        again, after, after_stamp = _anchor()
-        require(again == value and after == proof and after_stamp == stamp, "runtime-entry-anchor-drift")
+
+        def check_anchor():
+            require(_anchor() == (value, proof, stamp), "runtime-entry-anchor-drift")
+
+        if value["schema"] == 2:
+            dispatcher = runtime_rpc.BootstrapRuntimeRPC(value["bootstrap_path"], value["bootstrap_sha256"],
+                                                        check_anchor=check_anchor)
+        else:
+            dispatcher = runtime_rpc.RuntimeRPC(value["config_path"], value["config_sha256"])
+            check_anchor()
         handed_off = True
         outcome = dispatcher.handle(connected)
         if outcome.get("type") in {"result", "snapshot-ready", "intake-ready", "final-receipt",
