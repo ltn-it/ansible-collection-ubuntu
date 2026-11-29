@@ -340,8 +340,9 @@ class DiagnosticsTests(unittest.TestCase):
         discard = self.enterContext(mock.patch.object(runtime_rpc.collector, "discard_worker_acquisition"))
         self.enterContext(mock.patch.object(run_factory, "resolve_configuration", return_value=SimpleNamespace(
             runtime_config_path="/fixed-private-runtime", runtime_config_sha256="d" * 64)))
-        def fail(connected, selected, *, worker_acquisition):
+        def fail(connected, selected, *, worker_acquisition, pre_challenge_reads=None):
             self.assertEqual(worker_acquisition, (worker, acquisition))
+            self.assertIsNone(pre_challenge_reads)
             identity._diagnostic_failed("runtime-selected", identity.Denied("stale-observation"))
             runtime_rpc._write(connected, {"schema": 2, "type": "failure", "operation": "run",
                                           "disposition": "unknown-hold"})
