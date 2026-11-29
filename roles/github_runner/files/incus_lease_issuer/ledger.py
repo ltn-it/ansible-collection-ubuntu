@@ -346,8 +346,28 @@ class _BankReadObservation:
             self.remaining = max(0, self.remaining - (time.monotonic() - started))
 
 
+class _ShortLockWait:
+    """One brief wait for acquiring a runtime lock before doing any work."""
+
+    def __init__(self):
+        self.deadline = None
+
+    def retry(self, error):
+        if type(error) is not Denied or error.args != ("ledger-busy",):
+            return False
+        now = time.monotonic()
+        if self.deadline is None:
+            self.deadline = now + 0.25
+        remaining = self.deadline - now
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.005, remaining))
+        return time.monotonic() < self.deadline
+
+
 _HISTORICAL_READ = ContextVar("ledger_historical_read", default=None)
 _ACTIVE_CONTINUATION_READ = ContextVar("ledger_active_continuation_read", default=None)
+_HEARTBEAT_READ = ContextVar("ledger_heartbeat_read", default=None)
 
 
 @contextlib.contextmanager
@@ -371,6 +391,18 @@ def _observe_active_continuation_bank(path, device, inode):
         yield
     finally:
         _ACTIVE_CONTINUATION_READ.reset(token)
+
+
+@contextlib.contextmanager
+def _observe_heartbeat_reads(path, device, inode):
+    """Share one brief wait for protected derived registry and lease reads."""
+    require(_HEARTBEAT_READ.get() is None, "ledger-heartbeat-observation-active")
+    observation = _BankReadObservation(Path(path), device, inode, busy_reason="ledger-busy-heartbeat")
+    token = _HEARTBEAT_READ.set(observation)
+    try:
+        yield
+    finally:
+        _HEARTBEAT_READ.reset(token)
 
 
 class Ledger:
@@ -541,6 +573,8 @@ class Ledger:
         observation = _ACTIVE_CONTINUATION_READ.get()
         if observation is None or self.path != observation.path:
             observation = _HISTORICAL_READ.get()
+        if read_only and (observation is None or self.path != observation.path):
+            observation = _HEARTBEAT_READ.get()
         observing = observation is not None and self.path == observation.path
         if observing:
             require((info.st_dev, info.st_ino) == (observation.device, observation.inode), "ledger-history-bank-drift")

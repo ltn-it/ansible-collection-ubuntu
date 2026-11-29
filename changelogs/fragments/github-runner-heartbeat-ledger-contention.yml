@@ -1,0 +1,6 @@
+---
+bugfixes:
+  - >-
+    github_runner - retry brief ledger lock collisions in derived heartbeat
+    policy and registry reads, during challenge acquisition, and when reading
+    the original engine lease during supervision. Authorization deadlines still apply.

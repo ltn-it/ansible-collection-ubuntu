@@ -188,17 +188,20 @@ class DiagnosticsTests(unittest.TestCase):
         writes = self.enterContext(mock.patch.object(runtime_rpc, "_write"))
         return connected, writes
 
-    def test_entry_bootstrap_constructor_failure_is_recorded_before_public_denial(self):
+    def test_entry_bootstrap_load_failure_is_recorded_before_public_denial(self):
         connected, writes = self.entry()
+        self.enterContext(mock.patch.object(runtime_rpc.admission, "_socket"))
+        self.enterContext(mock.patch.object(runtime_rpc, "_read", return_value={
+            "schema": 2, "cell": "approved-heavy", "operation": "run"}))
         self.enterContext(mock.patch.object(run_factory, "load_bootstrap",
             side_effect=identity.Denied("bootstrap-policy-changed")))
         self.assertEqual(runtime_entry.serve_inherited(), 1)
-        writes.assert_called_once_with(connected, {"schema": 2, "type": "failure", "operation": None,
+        writes.assert_called_once_with(connected, {"schema": 2, "type": "failure", "operation": "run",
                                                   "disposition": "denied-before-intent"})
         connected.close.assert_called_once()
         self.log.assert_called_once()
         self.assertEqual((self.record()["stage"], self.record()["reason"]),
-                         ("bootstrap-policy", "bootstrap-policy-changed"))
+                         ("bootstrap", "bootstrap-policy-changed"))
         self.assertIsNone(identity._DIAGNOSTIC.get())
 
     def test_entry_and_dispatch_share_one_terminal_scope_and_first_error(self):
@@ -239,8 +242,7 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertIsNone(identity._DIAGNOSTIC.get())
 
     def bootstrap(self):
-        obj = runtime_rpc.BootstrapRuntimeRPC.__new__(runtime_rpc.BootstrapRuntimeRPC)
-        obj._bootstrap = SimpleNamespace(path="/fixed-private-bootstrap", sha256="a" * 64)
+        obj = runtime_rpc.BootstrapRuntimeRPC("/fixed-private-bootstrap", "a" * 64)
         bootstrap = SimpleNamespace(collector=object(), value={
             "runtime": {"authentication_timeout_seconds": 60},
             "source_identity": {"runner_id": 78, "service_uid": 2101},
@@ -338,8 +340,9 @@ class DiagnosticsTests(unittest.TestCase):
         discard = self.enterContext(mock.patch.object(runtime_rpc.collector, "discard_worker_acquisition"))
         self.enterContext(mock.patch.object(run_factory, "resolve_configuration", return_value=SimpleNamespace(
             runtime_config_path="/fixed-private-runtime", runtime_config_sha256="d" * 64)))
-        def fail(connected, selected, *, worker_acquisition):
+        def fail(connected, selected, *, worker_acquisition, pre_challenge_reads=None):
             self.assertEqual(worker_acquisition, (worker, acquisition))
+            self.assertIsNone(pre_challenge_reads)
             identity._diagnostic_failed("runtime-selected", identity.Denied("stale-observation"))
             runtime_rpc._write(connected, {"schema": 2, "type": "failure", "operation": "run",
                                           "disposition": "unknown-hold"})

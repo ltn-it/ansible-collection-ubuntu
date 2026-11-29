@@ -259,6 +259,44 @@ def _stream(connected, lease_id, exported):
             "runtime-export-stream")
 
 
+def _open_runtime_challenge(selected, worker, operation, ttl):
+    """Wait only for pre-authentication heartbeat ledger acquisition."""
+    store = None
+    stage = "runtime-ledger-open"
+    wait = ledger._ShortLockWait()
+    try:
+        while True:
+            try:
+                if store is None:
+                    store = ledger.Ledger(selected.ledger_path, clock=time.time)
+                    stage = "runtime-challenge-issue"
+                challenge = store.runtime_challenge(worker, operation, selected.cell_sha256,
+                    identity.policy_digest(selected.identity), ttl=ttl)
+                return store, challenge
+            except Denied as error:
+                # These two Ledger operations raise ledger-busy only before
+                # acquiring the lock. No frame or new challenge has been sent.
+                if operation != "heartbeat" or not wait.retry(error):
+                    raise
+    except BaseException as error:
+        identity._diagnostic_failed(stage, error)
+        if store is not None:
+            store.shutdown()
+        raise
+
+
+@contextmanager
+def _heartbeat_bank_reads(bootstrap):
+    path = bootstrap.value["ledger_path"]
+    fd = installation._open_directory(path)
+    try:
+        info = os.fstat(fd)
+        with ledger._observe_heartbeat_reads(path, info.st_dev, info.st_ino):
+            yield
+    finally:
+        os.close(fd)
+
+
 class RuntimeRPC:
     """Root-fixed factory; no transport/command/Worker/policy request hooks."""
     def __init__(self, root_config_path, expected_config_sha256, *, derived_configuration=None,
@@ -354,7 +392,7 @@ class RuntimeRPC:
         return self._handle_selected(connected, None)
 
     @identity._diagnostic_step("runtime-selected")
-    def _handle_selected(self, connected, selection, *, worker_acquisition=None):
+    def _handle_selected(self, connected, selection, *, worker_acquisition=None, pre_challenge_reads=None):
         # Selection is only a locator parsed by the fixed bootstrap entry.
         # Fresh normal native authentication below grants all actual authority.
         _root()
@@ -381,9 +419,12 @@ class RuntimeRPC:
                 worker = admission._validate_worker(
                     collector.finish_worker_acquisition(acquisition, connected, selected.collector), selected)
                 require(worker == first_worker, "runtime-peer-drift")
-            store = ledger.Ledger(selected.ledger_path, clock=time.time)
-            challenge = store.runtime_challenge(worker, operation, selected.cell_sha256,
-                identity.policy_digest(selected.identity), ttl=self._config.authentication_timeout_seconds)
+            if pre_challenge_reads is not None:
+                require(operation == "heartbeat" and self._derived_configuration is not None,
+                        "runtime-derived-heartbeat-read-scope")
+                pre_challenge_reads.close()
+            store, challenge = _open_runtime_challenge(selected, worker, operation,
+                                                        self._config.authentication_timeout_seconds)
             writing = True
             _write(connected, {"schema": 2, "type": "challenge", "operation": operation, **challenge})
             writing = False
@@ -697,9 +738,10 @@ class BootstrapRuntimeRPC:
     No private per-run preparation is represented as a lease or running cell.
     The global base policy, signer, ledger and anchor are never republished.
     """
-    def __init__(self, bootstrap_path, bootstrap_sha256):
-        from . import run_factory
-        self._bootstrap = run_factory.load_bootstrap(bootstrap_path, bootstrap_sha256)
+    def __init__(self, bootstrap_path, bootstrap_sha256, *, check_anchor=None):
+        self._bootstrap_path = bootstrap_path
+        self._bootstrap_sha256 = bootstrap_sha256
+        self._check_anchor = check_anchor
 
     def _binding(self, configuration):
         from . import operating_watchdog
@@ -731,7 +773,7 @@ class BootstrapRuntimeRPC:
         # Recheck identity at both inner reads. The final reply still requires
         # a full fresh host verification on the same socket.
         continuation = bootstrap.value.get("operating_continuation", {})
-        require_reader = (run_factory.require_bootstrap_observer_reader if continuation.get("schema") in {26, 27, 28, 29, 30, 31, 32}
+        require_reader = (run_factory.require_bootstrap_observer_reader if continuation.get("schema") in {26, 27, 28, 29, 30, 31, 32, 33}
                           else run_factory.require_bootstrap_native)
         _, who, remaining = require_reader(proof, connected, proof.policy, request["token"], request["api_token"])
         origin = run_factory.read_configuration_origin(configuration)
@@ -804,7 +846,13 @@ class BootstrapRuntimeRPC:
             if split_intake:
                 require(operation == "run" and (snapshot is None
                     or type(snapshot) is str and ledger.HEX.fullmatch(snapshot)), "runtime-bootstrap-snapshot")
-            bootstrap = run_factory.load_bootstrap(self._bootstrap.path, self._bootstrap.sha256)
+            heartbeat = operation == "heartbeat" and "configuration" in message
+            if heartbeat:
+                require(type(message["configuration"]) is str and ledger.HEX.fullmatch(message["configuration"]),
+                        "runtime-bootstrap-configuration")
+            bootstrap = run_factory.load_bootstrap(self._bootstrap_path, self._bootstrap_sha256, heartbeat=heartbeat)
+            if self._check_anchor is not None:
+                self._check_anchor()
             if operation in OBSERVER_OPERATIONS:
                 require("configuration" not in message, "runtime-observer-no-admission-locator")
                 staging = True  # Native terminal readback may be durably recorded.
@@ -818,15 +866,24 @@ class BootstrapRuntimeRPC:
                     require(type(worker) is ledger.Worker and worker.runner_id == base["runner_id"]
                             and worker.uid == base["service_uid"], "bootstrap-native-worker")
                     worker.validate()
-                    configuration = run_factory.resolve_configuration(bootstrap, selector, message["configuration"])
-                    g06_scope = (startup_retirement._g06_no_wait_scope(bootstrap.value)
-                                 if startup_retirement.G06_NO_WAIT_POLICY_FIELD in bootstrap.value else None)
-                    # The collector brackets the lookup on this socket. The
-                    # derived policy must finish the same one-use acquisition.
-                    handed_off = True
-                    return RuntimeRPC(configuration.runtime_config_path, configuration.runtime_config_sha256,
-                        derived_configuration=configuration, g06_no_wait_scope_sha256=g06_scope)._handle_selected(
-                            connected, (selector, operation), worker_acquisition=(worker, acquisition))
+                    with ExitStack() as pre_challenge:
+                        if heartbeat:
+                            pre_challenge.enter_context(_heartbeat_bank_reads(bootstrap))
+                            configuration = run_factory.resolve_configuration(
+                                bootstrap, selector, message["configuration"], heartbeat=True)
+                            if self._check_anchor is not None:
+                                self._check_anchor()
+                        else:
+                            configuration = run_factory.resolve_configuration(bootstrap, selector, message["configuration"])
+                        g06_scope = (startup_retirement._g06_no_wait_scope(bootstrap.value)
+                                     if startup_retirement.G06_NO_WAIT_POLICY_FIELD in bootstrap.value else None)
+                        runtime = RuntimeRPC(configuration.runtime_config_path, configuration.runtime_config_sha256,
+                            derived_configuration=configuration, g06_no_wait_scope_sha256=g06_scope)
+                        # The derived policy must finish the same one-use acquisition.
+                        handed_off = True
+                        return runtime._handle_selected(connected, (selector, operation),
+                            worker_acquisition=(worker, acquisition),
+                            pre_challenge_reads=pre_challenge if heartbeat else None)
                 finally:
                     collector.discard_worker_acquisition(acquisition)
             challenge = run_factory.challenge_bootstrap(connected, bootstrap, selector,
