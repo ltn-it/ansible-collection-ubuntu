@@ -587,6 +587,10 @@ class RootIncusMutator:
                 and self._operations[receipt.operation_id] == receipt, "mutation-untracked-operation")
         self._backend()
         status, envelope, _ = self._exchange("GET", "/1.0/operations/" + receipt.operation_id)
+        if (receipt.operation == "instance-stop" and status == 404 and envelope.get("type") == "error"
+                and type(envelope.get("error_code")) is int and envelope["error_code"] == 404):
+            return {"operation_id": receipt.operation_id, "state": "missing_requires_stopped_readback",
+                    "status_code": status}
         require(status == 200 and self._sync(status, envelope), "mutation-operation-readback")
         value = envelope["metadata"]
         require(type(value) is dict and value.get("id") == receipt.operation_id and value.get("class") == "task"
@@ -708,7 +712,7 @@ class RootIncusCleanup(RootIncusMutator):
             require(time.monotonic() < end, "mutation-project-not-quiet")
             time.sleep(min(0.05, max(0, end - time.monotonic())))
 
-    def stop_inventory(self):
+    def stop_inventory(self, *, include_uuid=False):
         """Stable exact declared VM only; foreign resources/operations hold.
 
         Mutable job labels alone are not authority: this also requires the
@@ -747,18 +751,28 @@ class RootIncusCleanup(RootIncusMutator):
                     "mutation-instance-state")
             require(type(state.get("pid")) is int and state["pid"] >= 0
                     and (state["status_code"] != 103 or state["pid"] > 0), "mutation-instance-state")
-            return {"state": "stopped_observed" if state["status_code"] == 102 else "running_observed",
-                    "instance_sha256": digest(instance),
-                    "state_sha256": digest({key: state[key] for key in ("status", "status_code", "pid")}),
-                    "operations_sha256": digest(operations)}
+            observed = {"state": "stopped_observed" if state["status_code"] == 102 else "running_observed",
+                        "instance_sha256": digest(instance),
+                        "state_sha256": digest({key: state[key] for key in ("status", "status_code", "pid")}),
+                        "operations_sha256": digest(operations)}
+            if include_uuid:
+                from . import ledger
+
+                uuid = instance["config"].get("volatile.uuid")
+                require(ledger._native_uuid(uuid), "mutation-instance-uuid")
+                require(state["status_code"] != 102 or state["pid"] == 0, "mutation-stopped-instance-pid")
+                observed["instance_uuid"] = uuid
+            return observed
         first, second = observe(), observe()
         require(first == second, "mutation-instance-drift")
         return first
 
-    def instance_stop(self, timeout):
+    def instance_stop(self, timeout, *, expected_uuid):
         """One graceful, non-stateful stop, exclusively from a durable intent."""
         require(type(timeout) is int and 1 <= timeout <= 30, "mutation-instance-timeout")
-        require(self.stop_inventory()["state"] == "running_observed", "mutation-instance-not-running")
+        observed = self.stop_inventory(include_uuid=True)
+        require(observed["state"] == "running_observed" and observed["instance_uuid"] == expected_uuid,
+                "mutation-instance-not-running")
         value = self._owner.incus
         target = "instance:" + value["project"] + ":" + value["instance"]
         effects = self._store.read(self._owner.lease_id)["effects"].values()

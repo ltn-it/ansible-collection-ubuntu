@@ -7,6 +7,7 @@ from copy import deepcopy
 import os
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -52,7 +53,8 @@ class RootEmergencyStopTests(unittest.TestCase):
         self.server.resources[self.url] = {"name": value["instance"], "type": "virtual-machine", "config": {
             "user.lit-molecule-owner": own["owner"], "user.lit-molecule-repository": own["repository"],
             "user.lit-molecule-run-id": str(own["run_id"]), "user.lit-molecule-attempt": str(own["run_attempt"]),
-            "user.lit-molecule-scenario": own["scenario"], "user.lit-molecule-target": own["target"]}}
+            "user.lit-molecule-scenario": own["scenario"], "user.lit-molecule-target": own["target"],
+            "volatile.uuid": "5fa48d26-b469-479c-8da1-2c859a861d70"}}
         self.server.resources[self.state_url] = {"status": "Running", "status_code": 103, "pid": 12345}
         self.lose_reply = self.async_stop = self.refuse_stop = False
         self.mutation_snapshots = []
@@ -127,6 +129,53 @@ class RootEmergencyStopTests(unittest.TestCase):
             self.assertEqual(reopened.read(self.lease)["effects"][receipt.effect_id]["incus_operation_id"], transport.OPERATION)
         self.assertEqual(len(self.puts()), 1)
 
+    def forget_stop_operation(self, change=None):
+        self.async_stop = True
+        original = self.server.handle
+
+        def handle(method, path, body):
+            if method == "GET" and path == "/1.0/operations/" + transport.OPERATION:
+                if change is not None:
+                    change()
+                return transport.reply({"type": "error", "error_code": 404, "error": "expired operation"}, 404)
+            return original(method, path, body)
+
+        self.server.handle = handle
+
+    def test_missing_bound_stop_resolves_only_from_the_stopped_original_vm(self):
+        self.forget_stop_operation()
+        receipt = self.stop()
+        effect = self.store.read(self.lease)["effects"][receipt.effect_id]
+        self.assertEqual(effect["incus_operation_id"], transport.OPERATION)
+        self.assertEqual((receipt.disposition, effect["state"]), ("stopped_observed", "verified"))
+        self.assertEqual(len(self.puts()), 1)
+
+    def test_missing_bound_stop_with_running_vm_remains_unknown(self):
+        self.refuse_stop = True
+        self.forget_stop_operation()
+        with self.assertRaises(emergency_stop.EmergencyStopUnknown):
+            self.stop()
+        stop, = [row for row in self.store.read(self.lease)["effects"].values() if row["operation"] == "instance-stop"]
+        self.assertEqual((stop["state"], stop["incus_operation_id"]), ("unknown", transport.OPERATION))
+        self.assertEqual(len(self.puts()), 1)
+
+    def test_missing_bound_stop_with_replaced_uuid_remains_unknown(self):
+        def replace_vm():
+            self.server.resources[self.url]["config"]["volatile.uuid"] = "3d21b955-1405-42c1-a9ba-f237d0a4974d"
+
+        self.forget_stop_operation(change=replace_vm)
+        with self.assertRaises(emergency_stop.EmergencyStopUnknown):
+            self.stop()
+        self.assertEqual(len(self.puts()), 1)
+
+    def test_bound_stop_poll_deadline_still_checks_same_stopped_vm(self):
+        self.async_stop = True
+        monotonic = mock.Mock(side_effect=[100, 161])
+        with mock.patch.object(emergency_stop, "time", SimpleNamespace(monotonic=monotonic)):
+            receipt = self.stop()
+        self.assertEqual(receipt.disposition, "stopped_observed")
+        self.assertEqual(len(self.puts()), 1)
+
     def test_lost_response_installed_stop_is_unknown_and_never_adopted_or_replayed(self):
         self.lose_reply = True
         with self.assertRaisesRegex(emergency_stop.EmergencyStopUnknown, "emergency-native-unknown"):
@@ -134,6 +183,7 @@ class RootEmergencyStopTests(unittest.TestCase):
         self.assertEqual(self.server.resources[self.state_url]["status"], "Stopped")
         effects = [row for row in self.store.read(self.lease)["effects"].values() if row["operation"] == "instance-stop"]
         self.assertEqual([row["state"] for row in effects], ["unknown"])
+        self.assertNotIn("incus_operation_id", effects[0])
         before = len(self.server.requests)
         with self.assertRaises(emergency_stop.EmergencyStopDenied):
             self.stop()
@@ -182,6 +232,8 @@ class RootEmergencyStopTests(unittest.TestCase):
     def test_foreign_names_project_urls_type_and_each_ownership_field_hold_before_revocation(self):
         original = deepcopy(self.server.resources[self.url])
         for field in original["config"]:
+            if not field.startswith("user.lit-molecule-"):
+                continue
             with self.subTest(field=field):
                 self.server.resources[self.url] = deepcopy(original)
                 self.server.resources[self.url]["config"][field] = "foreign"

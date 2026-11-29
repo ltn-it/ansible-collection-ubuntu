@@ -51,7 +51,8 @@ class RootEmergencyStop:
                 "emergency-root-drift")
         return config
 
-    def _execute(self, session, registry, selector, store, owner, cleanup, operation, target, action, readback):
+    def _execute(self, session, registry, selector, store, owner, cleanup, operation, target, action, readback,
+                 *, stopped_uuid=None):
         effect = store.begin(owner.lease_id, operation, target)
         try:
             if operation == "certificate-revoke":
@@ -65,20 +66,30 @@ class RootEmergencyStop:
             receipt = action()
             require(type(receipt) is incus_mutation.MutationReceipt and receipt.operation == operation
                     and receipt.target == target, "emergency-native-receipt")
+            require_stopped = False
             if receipt.operation_id is not None:
                 store.bind_native_operation(owner.lease_id, effect, receipt.operation_id)
                 end = time.monotonic() + self._runtime.cleanup_timeout_seconds
                 while True:
                     self._fresh(session, registry, selector, store, owner)
-                    require(time.monotonic() < end, "emergency-operation-timeout")
+                    if time.monotonic() >= end:
+                        require(stopped_uuid is not None, "emergency-operation-timeout")
+                        require_stopped = True
+                        break
                     observed = cleanup.operation_readback(receipt)
                     if observed["state"] == "success_requires_resource_readback":
+                        break
+                    if stopped_uuid is not None and observed["state"] == "missing_requires_stopped_readback":
+                        require_stopped = True
                         break
                     require(observed["state"] == "pending", "emergency-operation-failed")
                     time.sleep(min(0.05, max(0, end-time.monotonic())))
             self._fresh(session, registry, selector, store, owner)
             observed = readback()
-            require(observed["state"] in {"absent_observed", "stopped_observed"}, "emergency-stop-unobserved")
+            require(observed["state"] == "stopped_observed"
+                    or (not require_stopped and observed["state"] == "absent_observed"), "emergency-stop-unobserved")
+            if stopped_uuid is not None and observed["state"] == "stopped_observed":
+                require(observed["instance_uuid"] == stopped_uuid, "emergency-stop-instance-replaced")
             store.record(owner.lease_id, effect, "verified", evidence_sha256=ledger.digest(observed))
             return effect, observed
         except Exception:
@@ -129,7 +140,7 @@ class RootEmergencyStop:
                 else:
                     self._execute(session, registry, selector, store, owner, cleanup, "certificate-revoke", cert_target,
                         cleanup.certificate_delete, lambda: cleanup.readback("certificate"))
-                observed = cleanup.stop_inventory()
+                observed = cleanup.stop_inventory(include_uuid=True)
                 target = "instance:"+value["project"]+":"+value["instance"]
                 prior = _effect(store.read(lease_id), "instance-stop", target)
                 if prior is not None:
@@ -138,8 +149,10 @@ class RootEmergencyStop:
                     return StopReceipt(lease_id, observed["state"], prior[0], ledger.digest(observed))
                 if observed["state"] != "running_observed":
                     return StopReceipt(lease_id, observed["state"], None, ledger.digest(observed))
+                stopped_uuid = observed["instance_uuid"]
                 effect, observed = self._execute(session, registry, selector, store, owner, cleanup, "instance-stop", target,
-                    lambda: cleanup.instance_stop(min(30, self._runtime.cleanup_timeout_seconds)), cleanup.stop_inventory)
+                    lambda: cleanup.instance_stop(min(30, self._runtime.cleanup_timeout_seconds), expected_uuid=stopped_uuid),
+                    lambda: cleanup.stop_inventory(include_uuid=True), stopped_uuid=stopped_uuid)
                 return StopReceipt(lease_id, observed["state"], effect, ledger.digest(observed))
         except EmergencyStopUnknown:
             raise
