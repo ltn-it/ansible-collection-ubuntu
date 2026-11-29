@@ -74,7 +74,9 @@ _DIAGNOSTIC_REASONS = frozenset({
     "installation-manifest-changed", "installation-root-changed", "installation-acquisition-denied", "installation-entry-changed", "installation-directory-changed",
     "installation-inventory-limit", "installation-hash-workers-not-joined",
     "https-read-failed", "https-transient-read-failed", "https-status", "https-body-limit", "token-time", "invalid-signature",
-    "issuer-or-audience", "stale-observation", "native-run-mismatch", "native-job-assignment",
+    "issuer-or-audience", "stale-observation", "native-run-mismatch", "native-run-readback-mismatch",
+    "native-run-queued",
+    "native-job-assignment",
     "native-job-cell-name", "native-check-job-join", "incomplete-job-inventory",
     "current-protected-main", "native-reusable-workflow", "native-repository-mismatch",
     "native-actor", "continuation-original-native-drift", "continuation-prior-native-drift",
@@ -436,18 +438,14 @@ def verify_claims(token, jwks_json, policy, audience, now):
     return claims
 
 
-def verify_current_job(token, jwks_json, policy, *, audience, peer_uid, run, jobs, observed_at, now):
-    """Pure verifier for root-acquired snapshots, NOT a caller-metadata admission API."""
-    claims = verify_claims(token, jwks_json, policy, audience, now)
-    require(type(peer_uid) is int and peer_uid == policy.service_uid, "peer-uid")
-    require(type(observed_at) is int and 0 <= now - observed_at <= 10, "stale-observation")
+def _assigned_job(claims, policy, run, jobs, *, run_status):
     run_id, check_id = integer(claims["run_id"]), integer(claims["check_run_id"])
     require(type(run) is dict and type(jobs) is dict, "invalid-native-snapshot")
     require(run.get("id") == run_id and type(run.get("id")) is int
             and type(run.get("run_attempt")) is int and run["run_attempt"] == 1
             and run.get("event") == ("workflow_dispatch" if validation_main_receiver(policy) else "push")
             and run.get("head_branch") == "main"
-            and run.get("head_sha") == policy.caller_sha and run.get("status") == "in_progress"
+            and run.get("head_sha") == policy.caller_sha and run.get("status") == run_status
             and run.get("conclusion") is None
             and type(run.get("workflow_id")) is int and run["workflow_id"] == policy.workflow_id
             and run.get("path") == policy.workflow_path,
@@ -496,7 +494,17 @@ def verify_current_job(token, jwks_json, policy, *, audience, peer_uid, run, job
             and job.get("conclusion") is None and type(job.get("runner_id")) is int
             and job["runner_id"] == policy.runner_id and job.get("runner_name") == policy.runner_name,
             "native-job-assignment")
-    return Identity(run_id, job["id"], check_id, policy.runner_id, peer_uid, policy.caller_sha,
+    return job
+
+
+def verify_current_job(token, jwks_json, policy, *, audience, peer_uid, run, jobs, observed_at, now):
+    """Pure verifier for root-acquired snapshots, NOT a caller-metadata admission API."""
+    claims = verify_claims(token, jwks_json, policy, audience, now)
+    require(type(peer_uid) is int and peer_uid == policy.service_uid, "peer-uid")
+    require(type(observed_at) is int and 0 <= now - observed_at <= 10, "stale-observation")
+    job = _assigned_job(claims, policy, run, jobs, run_status="in_progress")
+    return Identity(integer(claims["run_id"]), job["id"], integer(claims["check_run_id"]),
+                    policy.runner_id, peer_uid, policy.caller_sha,
                     policy.reusable_sha, claims["exp"], hashlib.sha256(claims["jti"].encode()).hexdigest(), audience,
                     policy_digest(policy))
 
@@ -571,12 +579,15 @@ def verify_github_assignment(token, policy, *, audience, peer_uid, access_token,
 
 
 @_diagnostic_step("native-assignment")
-def verify_github_workflow_assignment(token, policy, *, audience, peer_uid, access_token, reader=None, clock=time.time):
+def verify_github_workflow_assignment(token, policy, *, audience, peer_uid, access_token, reader=None, clock=time.time,
+                                      queued_parent_retry_until=None):
     """Return the refreshed assignment and its commit-addressed workflow response."""
-    return _read_assignment(token, policy, audience, peer_uid, access_token, reader, clock, workflow=True)
+    return _read_assignment(token, policy, audience, peer_uid, access_token, reader, clock, workflow=True,
+                            queued_parent_retry_until=queued_parent_retry_until)
 
 
-def _read_assignment(token, policy, audience, peer_uid, access_token, reader, clock, *, workflow):
+def _read_assignment(token, policy, audience, peer_uid, access_token, reader, clock, *, workflow,
+                     queued_parent_retry_until=None):
     reader = reader or HTTPSReader()
     jwks = reader.read(JWKS_URL)
     claims = verify_claims(token, jwks, policy, audience, int(clock()))
@@ -620,21 +631,54 @@ def _read_assignment(token, policy, audience, peer_uid, access_token, reader, cl
         require(len(batch) == 100, "incomplete-job-inventory")
     require(total is not None and len(rows) == total, "incomplete-job-inventory")
     frame = {"run_attempt": 1, "total_count": total, "jobs": rows}
+    retry_deadline = None
+    remaining_retries = 2
+    if type(queued_parent_retry_until) is int:
+        retry_deadline = min(started + 10, claims["exp"] - 31, queued_parent_retry_until)
+
+    def running_parent(parent, inventory, readback=None):
+        nonlocal remaining_retries
+        # GitHub can briefly show the parent as queued after its exact job has
+        # started. The queued snapshot is never usable as an assignment proof.
+        while retry_deadline is not None and type(parent) is dict and parent.get("status") == "queued":
+            _assigned_job(claims, policy, parent, inventory, run_status="queued")
+            require(remaining_retries > 0 and clock() + 1 < retry_deadline, "native-run-queued")
+            time.sleep(1)
+            require(clock() < retry_deadline, "stale-observation")
+            remaining_retries -= 1
+            if readback is None:
+                parent = get(run_url)
+            else:
+                parent, inventory = readback()
+        if remaining_retries < 2:
+            require(clock() < retry_deadline, "stale-observation")
+        return parent, inventory
+
+    run, frame = running_parent(run, frame)
     first = verify_current_job(token, jwks, policy, audience=audience, peer_uid=peer_uid, run=run,
                                jobs=frame, observed_at=started, now=int(clock()))
+    def current_assignment():
+        current_job, current_run = joined_reads((prefix + "/actions/jobs/" + str(first.job_id), run_url))
+        require(type(current_job.get("id")) is int and current_job["id"] == first.job_id, "native-job-readback")
+        refreshed = [{**j} if j["id"] != first.job_id else current_job for j in rows]
+        return current_run, {**frame, "jobs": refreshed}
+
     def refresh():
         # Re-read the actual joined job and run, not latest-attempt or a name match.
-        current_job, current_run = joined_reads((prefix + "/actions/jobs/" + str(first.job_id), run_url))
-        # Observe the protected tip after both assignment readbacks have finished.
-        branch = get(prefix + "/branches/main")
-        require(type(current_job.get("id")) is int and current_job["id"] == first.job_id, "native-job-readback")
-        require(branch.get("protected") is True and type(branch.get("commit")) is dict
-                and branch["commit"].get("sha") == policy.caller_sha,
-                "current-protected-main")
-        refreshed = [{**j} if j["id"] != first.job_id else current_job for j in rows]
-        return verify_current_job(token, jwks, policy, audience=audience, peer_uid=peer_uid,
-                                  run=current_run, jobs={**frame, "jobs": refreshed},
-                                  observed_at=started, now=int(clock()))
+        try:
+            current_run, current_frame = current_assignment()
+            current_run, current_frame = running_parent(current_run, current_frame, readback=current_assignment)
+            # Read the protected tip after the last run/job observation.
+            branch = get(prefix + "/branches/main")
+            require(branch.get("protected") is True and type(branch.get("commit")) is dict
+                    and branch["commit"].get("sha") == policy.caller_sha, "current-protected-main")
+            return verify_current_job(token, jwks, policy, audience=audience, peer_uid=peer_uid,
+                                      run=current_run, jobs=current_frame,
+                                      observed_at=started, now=int(clock()))
+        except Denied as error:
+            if retry_deadline is not None and str(error) == "native-run-mismatch":
+                raise Denied("native-run-readback-mismatch") from None
+            raise
 
     if not workflow:
         return refresh(), None
@@ -644,4 +688,7 @@ def _read_assignment(token, policy, audience, peer_uid, access_token, reader, cl
     with ThreadPoolExecutor(max_workers=1) as pool:
         pending = pool.submit(get, prefix + "/contents/.github/workflows/collection-ci.yml?ref=" + first.caller_sha)
         current = refresh()
-        return current, pending.result()
+        contents = pending.result()
+        if remaining_retries < 2:
+            require(clock() < retry_deadline, "stale-observation")
+        return current, contents
