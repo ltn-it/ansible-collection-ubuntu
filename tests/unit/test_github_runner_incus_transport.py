@@ -106,6 +106,128 @@ class GithubAssignmentTransportTests(unittest.TestCase):
         self.assertCountEqual([url for url, _ in reader.calls[3:]], [JOB_URL, RUN_URL, BRANCH_URL])
         self.assertTrue(all(bearer == FAKE_ACCESS_TOKEN for _, bearer in reader.calls[1:]))
 
+    def verify_parent_transition(self, snapshots, calls, *, deadline=None, job=None, job_readbacks=None,
+                                 clock=lambda: fixtures.NOW, wait=None):
+        fixture = self.fixture
+        run_snapshots = iter(snapshots)
+        workflow_url = PREFIX + "/contents/.github/workflows/collection-ci.yml?ref=" + fixtures.CALLER_SHA
+        job = fixture.job if job is None else job
+        assignment_readbacks = iter(job_readbacks) if job_readbacks is not None else None
+        responses = {
+            identity.JWKS_URL: fixture.jwks,
+            PAGE_URL + "1": {"total_count": 1, "jobs": [job]},
+            JOB_URL: job,
+            BRANCH_URL: self.branch,
+            workflow_url: {"type": "file"},
+        }
+        lock = threading.Lock()
+
+        def read(url, *, bearer=None):
+            with lock:
+                calls.append(url)
+                self.assertEqual(bearer, None if url == identity.JWKS_URL else FAKE_ACCESS_TOKEN)
+                if url == RUN_URL:
+                    payload = next(run_snapshots)
+                elif url == JOB_URL and assignment_readbacks is not None:
+                    payload = next(assignment_readbacks)
+                else:
+                    payload = responses[url]
+                return payload if isinstance(payload, bytes) else fixtures.json_bytes(payload)
+
+        reader = mock.Mock(read=read)
+        with mock.patch.object(identity.time, "sleep", side_effect=wait):
+            return identity.verify_github_workflow_assignment(
+                fixture.token(), fixture.policy, audience=fixtures.AUDIENCE, peer_uid=2101,
+                access_token=FAKE_ACCESS_TOKEN, reader=reader, clock=clock, queued_parent_retry_until=deadline,
+            )
+
+    def test_exact_queued_parent_is_reread_at_either_native_assignment_check(self):
+        active = self.fixture.run
+        queued = {**active, "status": "queued"}
+        for snapshots in ((queued, active, active), (active, queued, active)):
+            with self.subTest(initial=snapshots[0]["status"]):
+                calls = []
+                who, workflow = self.verify_parent_transition(snapshots, calls, deadline=fixtures.NOW + 10)
+                self.assertEqual((who.job_id, who.check_run_id, workflow), (902, 731, {"type": "file"}))
+                self.assertEqual(calls.count(RUN_URL), 3)
+                expected_job_reads = 1 if snapshots[0]["status"] == "queued" else 2
+                self.assertEqual(calls.count(JOB_URL), expected_job_reads)
+                self.assertEqual(calls.count(BRANCH_URL), 1)
+                self.assertGreater(calls.index(BRANCH_URL), max(i for i, url in enumerate(calls) if url == JOB_URL))
+
+    def test_queued_parent_never_grants_assignment_or_retries_without_opt_in(self):
+        queued = {**self.fixture.run, "status": "queued"}
+        for deadline, tries, reason in ((None, 1, "native-run-mismatch"),
+                                        (fixtures.NOW + 10, 3, "native-run-queued")):
+            with self.subTest(deadline=deadline):
+                calls = []
+                with self.assertRaisesRegex(identity.Denied, reason):
+                    self.verify_parent_transition([queued] * tries, calls, deadline=deadline)
+                self.assertEqual(calls.count(RUN_URL), tries)
+                self.assertNotIn(BRANCH_URL, calls)
+                self.assertFalse(any("/contents/" in url for url in calls))
+
+    def test_queued_parent_reread_requires_exact_run_and_active_assigned_job(self):
+        queued = {**self.fixture.run, "status": "queued"}
+        cases = (
+            ({**queued, "run_attempt": 2}, self.fixture.job, "native-run-mismatch"),
+            ({**queued, "head_sha": "f" * 40}, self.fixture.job, "native-run-mismatch"),
+            (queued, {**self.fixture.job, "runner_id": 84}, "native-job-assignment"),
+            (queued, {**self.fixture.job, "status": "completed", "conclusion": "failure"}, "native-job-assignment"),
+        )
+        for run, job, reason in cases:
+            with self.subTest(reason=reason, run=run["run_attempt"], job=job["status"]):
+                calls = []
+                with self.assertRaisesRegex(identity.Denied, reason):
+                    self.verify_parent_transition([run], calls, job=job, deadline=fixtures.NOW + 10)
+                self.assertEqual(calls.count(RUN_URL), 1)
+                self.assertNotIn(BRANCH_URL, calls)
+
+    def test_reread_does_not_restart_the_original_challenge_deadline(self):
+        queued = {**self.fixture.run, "status": "queued"}
+        now = [fixtures.NOW]
+        calls = []
+
+        def expire(_):
+            now[0] = fixtures.NOW + 2
+
+        with self.assertRaisesRegex(identity.Denied, "stale-observation"):
+            self.verify_parent_transition([queued], calls, deadline=fixtures.NOW + 2,
+                                          clock=lambda: now[0], wait=expire)
+        self.assertEqual(calls.count(RUN_URL), 1)
+        self.assertNotIn(BRANCH_URL, calls)
+
+    def test_parent_immutable_drift_at_readback_has_a_distinct_reason(self):
+        calls = []
+        active = self.fixture.run
+        wrong = {**active, "workflow_id": active["workflow_id"] + 1}
+        with self.assertRaisesRegex(identity.Denied, "native-run-readback-mismatch"):
+            self.verify_parent_transition((active, wrong), calls, deadline=fixtures.NOW + 10)
+        self.assertEqual(calls.count(RUN_URL), 2)
+
+    def test_main_drift_during_status_reread_denies_assignment(self):
+        active = self.fixture.run
+        queued = {**active, "status": "queued"}
+        calls = []
+
+        def move_main(_):
+            self.branch["commit"] = {"sha": "f" * 40}
+
+        with self.assertRaisesRegex(identity.Denied, "current-protected-main"):
+            self.verify_parent_transition((active, queued, active), calls, deadline=fixtures.NOW + 10,
+                                          wait=move_main)
+        self.assertEqual(calls.count(JOB_URL), 2)
+
+    def test_terminal_job_during_status_reread_denies_assignment(self):
+        active = self.fixture.run
+        queued = {**active, "status": "queued"}
+        terminal = {**self.fixture.job, "status": "completed", "conclusion": "cancelled"}
+        calls = []
+        with self.assertRaisesRegex(identity.Denied, "native-job-assignment"):
+            self.verify_parent_transition((active, queued, active), calls, deadline=fixtures.NOW + 10,
+                                          job_readbacks=(self.fixture.job, terminal))
+        self.assertEqual(calls.count(JOB_URL), 2)
+
     def paginated_rows(self):
         rows = []
         for index in range(100):

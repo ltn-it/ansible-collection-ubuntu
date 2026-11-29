@@ -683,6 +683,50 @@ class OperatingCellTests(unittest.TestCase):
                              self.assertRaisesRegex(Denied, "continuation-twenty-second-catalogue-extension"):
                             validate(wrong)
 
+    def test_c35_prelease_proof_preserves_the_c34_catalogues_and_bootstrap_identity(self):
+        native = {"test_projection": True}
+        catalogues = {name: {"a" * 64: "b" * 64} for name in (
+            "native_intake_catalogue", "native_run_configuration_catalogue")}
+        previous = {"schema": 34, "retirement": {"catalogues": catalogues}}
+        qualification = {
+            "schema": 35, "purpose": cells.THIRTY_FIFTH_REASON, "native_thirty_fifth": native,
+            "previous_qualification": previous,
+            "retirement": {
+                "original_bootstrap": {"path": "/private/original/bootstrap.json", "device": 1, "inode": 2,
+                                       "sha256": cells.THIRTY_FIFTH_BOOTSTRAP},
+                "original_bank": {"path": "/private/original/bank", "device": 1, "inode": 3,
+                                  "state_file_sha256": "e" * 64},
+                "catalogues": deepcopy(catalogues),
+            },
+        }
+
+        def validate(candidate):
+            with patch.object(cells, "THIRTY_FIFTH_QUALIFICATION", ledger.digest(candidate)):
+                return cells.validate_continuation_qualification(candidate)
+
+        with (patch.object(cells, "THIRTY_FIFTH_GRAPH", ledger.digest(native)),
+              patch.object(cells, "_validate_thirty_fourth_qualification", return_value=(1, 2)) as prior):
+            self.assertEqual(validate(qualification), (1, 2))
+            prior.assert_called_once_with(previous)
+            wrong = qualification | {"previous_qualification": previous | {"schema": 33}}
+            with self.assertRaisesRegex(Denied, "continuation-thirty-fifth-previous-schema"):
+                validate(wrong)
+            for section, key, value in (
+                ("original_bootstrap", "sha256", "f" * 64),
+                ("original_bank", "path", "/private/unrelated/bank"),
+            ):
+                changed = deepcopy(qualification)
+                changed["retirement"][section][key] = value
+                with self.subTest(section=section), self.assertRaisesRegex(Denied, "continuation-thirty-fifth-original-locators"):
+                    validate(changed)
+            for catalogue in catalogues:
+                for changes in ({}, {"a" * 64: "c" * 64}, catalogues[catalogue] | {"d" * 64: "e" * 64}):
+                    changed = deepcopy(qualification)
+                    changed["retirement"]["catalogues"][catalogue] = changes
+                    with self.subTest(catalogue=catalogue, changes=changes), \
+                         self.assertRaisesRegex(Denied, "continuation-thirty-fifth-no-native-intake"):
+                        validate(changed)
+
     def test_business_roles_guard_remains_required_in_existing_parser(self):
         _, native, who = fixture()
         matrix = {key: "supported" for key in cell_contract.MATRIX_KEYS}
