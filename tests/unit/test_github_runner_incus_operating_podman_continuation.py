@@ -749,6 +749,39 @@ class SixteenthBankPreservationTests(unittest.TestCase):
             run_factory._revalidate_sixteenth_prelease(self.receipt, str(self.new))
 
 
+    def test_c35_reuses_only_the_proven_c34_bootstrap_and_empty_original_bank(self):
+        previous = {"schema": 34}
+        bound = {"run_id": cells.THIRTY_FIFTH_RUN, "source_sha": cells.THIRTY_FIFTH_MAIN}
+        receipt = {"previous_qualification": previous, "retirement": {
+            "original_bootstrap": self.receipt["previous_bootstrap"],
+            "original_bank": self.receipt["previous_bank"],
+        }}
+
+        def verify():
+            run_factory._revalidate_thirty_fifth_prelease(receipt, str(self.new))
+
+        before = self.state.read_bytes(), self.state.stat().st_mtime_ns
+        with patch.object(run_factory, "_continuation_receipt", return_value=(
+                {"schema": 34, "successor": bound}, previous)):
+            verify()
+            self.assertEqual((self.state.read_bytes(), self.state.stat().st_mtime_ns), before)
+            for key, value in (("source_sha", "0" * 40), ("run_id", cells.THIRTY_FIFTH_RUN + 1)):
+                with (self.subTest(key=key), patch.dict(bound, {key: value}),
+                      self.assertRaisesRegex(identity.Denied, "continuation-thirty-fifth-original-bootstrap")):
+                    verify()
+            with (patch.dict(receipt["retirement"]["original_bank"], inode=self.old.stat().st_ino + 1),
+                  self.assertRaisesRegex(identity.Denied, "ledger-history-bank-drift")):
+                verify()
+            for field, reason in (
+                ("leases", "continuation-tenth-original-lease"),
+                ("tokens", "continuation-thirty-fifth-original-prelease-state"),
+            ):
+                state = {"leases": {}, "tokens": {}, field: {"synthetic": {}}}
+                with (self.subTest(field=field), patch.object(ledger.Ledger, "_load", return_value=state),
+                      self.assertRaisesRegex(identity.Denied, reason)):
+                    verify()
+
+
 @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0, "isolated Root Linux preservation fixture")
 class TwentyFourthBankPreservationTests(unittest.TestCase):
     original_schema = 23
