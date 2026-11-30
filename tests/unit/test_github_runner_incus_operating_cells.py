@@ -983,6 +983,28 @@ class OperatingCellTests(unittest.TestCase):
             with self.assertRaisesRegex(Denied, "continuation-thirty-ninth-successor"):
                 cells.validate_continuation_commit(native, wrong, caller, run, controller)
 
+    def test_fortieth_commit_requires_the_exact_c39_first_parent_and_attempt_one(self):
+        controller = cells.FORTIETH_SUCCESSOR_REUSABLE
+        workflow = cells.FORTIETH_SUCCESSOR_WORKFLOW
+        caller = "3" * 40
+        run = cells.FORTIETH_RUN + 1
+        successor = {"run_id": run, "run_attempt": 1, "source_sha": caller,
+                     "first_parent": cells.FORTIETH_MAIN, "reusable_sha": controller,
+                     "source_workflow_sha256": workflow}
+        descriptor = {
+            "schema": 40, "reason": cells.FORTIETH_REASON,
+            "qualification": {"path": "/private/qualification.json", "sha256": cells.FORTIETH_QUALIFICATION},
+            "successor": successor,
+        }
+        parents = [{"sha": cells.FORTIETH_MAIN}, {"sha": "4" * 40}]
+        native = {"sha": caller, "parents": parents}
+        cells.validate_continuation_commit(native, descriptor, caller, run, controller)
+        with self.assertRaisesRegex(Denied, "continuation-first-parent"):
+            cells.validate_continuation_commit(native | {"parents": parents[::-1]}, descriptor, caller, run, controller)
+        wrong = descriptor | {"successor": successor | {"run_attempt": 2}}
+        with self.assertRaisesRegex(Denied, "continuation-fortieth-successor"):
+            cells.validate_continuation_commit(native, wrong, caller, run, controller)
+
     def test_business_roles_guard_remains_required_in_existing_parser(self):
         _, native, who = fixture()
         matrix = {key: "supported" for key in cell_contract.MATRIX_KEYS}
