@@ -1010,8 +1010,9 @@ def _leader_stat(process, pidfd, pid, *, expected_start=None):
         require(expected_start is None or value.start_ticks == expected_start,
                 "fence-proc-terminal-group-unproven")
         _check_terminal_group(process, pidfd, value)
-        # A complete new census must replace the partial observation.
-        raise Denied("fence-proc-group-exited")
+        if expected_start is not None:
+            # A complete new census must replace the partial live observation.
+            raise Denied("fence-proc-group-exited")
     return value
 
 
@@ -1064,6 +1065,9 @@ def _namespace_refs_drained_once(witness_fd, info, cookie, deadline):
                 try:
                     pidfd = os.pidfd_open(pid, 0)
                     before = _leader_stat(process, pidfd, pid)
+                    if before.state in kernel.worker.TERMINAL_STATES:
+                        # The entire pinned group exited before any references were observed.
+                        continue
                     _process_namespace_refs_drained(process, pidfd, before, witness_fd, target, cookie, deadline)
                 finally:
                     if pidfd >= 0:

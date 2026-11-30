@@ -1,6 +1,9 @@
 """Scheduling changes are not generations; failed scans never become proof."""
+from contextlib import nullcontext
 import errno
 import os
+import select
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -154,6 +157,23 @@ class TerminalProcessCensusTests(unittest.TestCase):
         process_stat.assert_called_once_with(8, 702, allow_terminal=True)
         named.assert_called_once_with("/proc/702")
         self.assertEqual(poll.call_args_list, [mock.call([9], [], [], 0)] * 2)
+
+    @unittest.skipUnless(sys.platform == "linux" and hasattr(os, "pidfd_open"), "requires Linux pidfds")
+    def test_unreaped_group_does_not_invalidate_initial_scan(self):
+        with subprocess.Popen([sys.executable, "-c", "pass"]) as child:
+            pidfd = os.pidfd_open(child.pid, 0)
+            try:
+                self.assertTrue(select.select([pidfd], [], [], 5)[0])
+                self.assertEqual(os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT).si_pid, child.pid)
+                with mock.patch.object(os, "scandir", side_effect=lambda _fd: nullcontext([
+                    SimpleNamespace(name=str(child.pid))
+                ])) as scan, mock.patch.object(network_fence, "_process_namespace_refs_drained") as inspect_refs:
+                    network_fence._namespace_refs_drained(-1, None, (1 << 64) - 1)
+                scan.assert_called_once()
+                inspect_refs.assert_not_called()
+                self.assertEqual(os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT).si_pid, child.pid)
+            finally:
+                os.close(pidfd)
 
     def test_zombie_group_leader_with_live_threads_cannot_trigger_reacquire(self):
         with mock.patch.object(network_fence.select, "select", return_value=([], [], [])), \
