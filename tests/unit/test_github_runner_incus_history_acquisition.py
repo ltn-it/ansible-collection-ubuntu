@@ -413,14 +413,17 @@ class HistoryAcquisitionTests(unittest.TestCase):
                      "twenty_eighth", "twenty_ninth", "thirtieth", "thirty_first",
                      "thirty_second", "thirty_third", "thirty_fourth", "thirty_fifth", "thirty_sixth",
                      "thirty_seventh"))
+        through_c38 = (*phases, "twenty_fifth", "twenty_sixth", "twenty_seventh",
+                       "twenty_eighth", "twenty_ninth", "thirtieth", "thirty_first",
+                       "thirty_second", "thirty_third", "thirty_fourth", "thirty_fifth", "thirty_sixth",
+                       "thirty_seventh", "thirty_eighth")
         with self.subTest(schema=38):
-            self.assert_continuation_native_family_drift_rejected(
-                38, (*phases, "twenty_fifth", "twenty_sixth", "twenty_seventh",
-                     "twenty_eighth", "twenty_ninth", "thirtieth", "thirty_first",
-                     "thirty_second", "thirty_third", "thirty_fourth", "thirty_fifth", "thirty_sixth",
-                     "thirty_seventh", "thirty_eighth"))
+            self.assert_continuation_native_family_drift_rejected(38, through_c38)
+        with self.subTest(schema=39):
+            self.assert_continuation_native_family_drift_rejected(39, (*through_c38, "thirty_ninth"),
+                                                                  check_all_drift=True)
 
-    def assert_continuation_native_family_drift_rejected(self, schema, phases):
+    def assert_continuation_native_family_drift_rejected(self, schema, phases, *, check_all_drift=False):
         receipt = self.receipt
         with ExitStack() as stack:
             legacy = self.wrapped(stack)
@@ -433,7 +436,7 @@ class HistoryAcquisitionTests(unittest.TestCase):
             self.assertCountEqual(legacy["finished"], NAMES)
             for check in checks.values():
                 check.assert_called_once_with(self.get)
-            for depth, phase in enumerate(reversed(phases[-3:])):
+            for depth, phase in enumerate(reversed(phases if check_all_drift else phases[-3:])):
                 broken = copy.deepcopy(receipt)
                 family = broken
                 for _ in range(depth):

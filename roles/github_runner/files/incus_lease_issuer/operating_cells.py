@@ -118,6 +118,8 @@ def continuation_origin():
 
 
 def validate_continuation_descriptor(value, workflow_sha256, reusable_sha):
+    if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 39:
+        return _validate_thirty_ninth_descriptor(value, workflow_sha256, reusable_sha)
     """Pure exact descriptor shape; Root file/native/absence proofs are separate."""
     if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 33:
         return _validate_thirty_third_descriptor(value, workflow_sha256, reusable_sha)
@@ -230,7 +232,7 @@ def validate_continuation_commit(commit_native, value, caller_sha, run_id, reusa
                     27: TWENTY_SEVENTH_MAIN, 28: TWENTY_EIGHTH_MAIN, 29: TWENTY_NINTH_MAIN,
                     30: THIRTIETH_MAIN, 31: THIRTY_FIRST_MAIN, 32: THIRTY_SECOND_MAIN, 33: THIRTY_THIRD_MAIN,
                     34: THIRTY_FOURTH_MAIN, 35: THIRTY_FIFTH_MAIN, 36: THIRTY_SIXTH_MAIN,
-                    37: THIRTY_SEVENTH_MAIN, 38: THIRTY_EIGHTH_MAIN}
+                    37: THIRTY_SEVENTH_MAIN, 38: THIRTY_EIGHTH_MAIN, 39: THIRTY_NINTH_MAIN}
     require(type(parents) is list and 1 <= len(parents) <= 2
             and all(type(p) is dict and type(p.get("sha")) is str and re.fullmatch("[0-9a-f]{40}", p["sha"])
                     for p in parents) and parents[0]["sha"] == predecessors[value["schema"]]
@@ -287,6 +289,8 @@ ORIGIN_NO_INTAKE = "6019bd8ca2ee3b2784ed90a9c759a7585170a8e385f259e1f4727b308355
 
 
 def validate_continuation_qualification(value):
+    if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 39:
+        return _validate_thirty_ninth_qualification(value)
     """Root-private historical evidence only, never current native authority."""
     if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 33:
         return _validate_thirty_third_qualification(value)
@@ -3628,4 +3632,53 @@ def _validate_thirty_eighth_qualification(value):
             and PurePosixPath(bootstrap["path"]).parent == PurePosixPath(bank["path"]).parent,
             "continuation-thirty-eighth-original-locators")
     _validate_closed_vm_catalogues(retired, previous["retirement"]["catalogues"])
+    return identities
+
+THIRTY_NINTH_MAIN = "2c0c0e793ad293cc87caf1d326fa6314138cde5a"
+THIRTY_NINTH_RUN = 46402282355
+THIRTY_NINTH_CHECKS = (141795664209, 141799229342)
+THIRTY_NINTH_GRAPH = "7c8a1ca9bd6d7c522c72ff30cbc5731a50066428213250398d4a4a7f4c11ead7"
+THIRTY_NINTH_BOOTSTRAP = "a18173958ad0d7bc3d33bd58a48392f9548e74851b886b8d595a0c6994876b2f"
+THIRTY_NINTH_QUALIFICATION = "23e4c30fb40f456622a47346eb4d648490cf12d57eae8b615f366d59aa73adbb"
+THIRTY_NINTH_REASON = "terminal-original-push-after-sealed-intake-without-lease"
+THIRTY_NINTH_SUCCESSOR_REUSABLE = "488b2fef50dd36e4020c4a59b33289ecf0f101a4"
+THIRTY_NINTH_SUCCESSOR_WORKFLOW = "70f0e8235e6ba6a457b6450bbe00ff1751567a07b8df15aa72d86b1aaa9f421c"
+
+
+def thirty_ninth_native_projection(run, inventory, checks):
+    return _terminal_native_projection(run, inventory, checks, THIRTY_EIGHTH_SUCCESSOR_REUSABLE,
+                                       THIRTY_NINTH_GRAPH, THIRTY_NINTH_CHECKS, THIRTY_NINTH_MAIN)
+
+
+def _validate_thirty_ninth_descriptor(value, workflow_sha256, reusable_sha):
+    cell_contract._commit(THIRTY_NINTH_SUCCESSOR_REUSABLE)
+    engine_policy._hash(THIRTY_NINTH_SUCCESSOR_WORKFLOW)
+    engine_policy._keys(value, {"schema", "reason", "qualification", "successor"})
+    ref = engine_policy._keys(value["qualification"], {"path", "sha256"})
+    engine_policy._path(ref["path"])
+    require(value["reason"] == THIRTY_NINTH_REASON and ref["sha256"] == THIRTY_NINTH_QUALIFICATION,
+            "continuation-thirty-ninth-qualification")
+    successor = value["successor"]
+    _validate_pinned_operating_successor(successor, workflow_sha256, reusable_sha,
+        first_parent=THIRTY_NINTH_MAIN, expected_workflow=THIRTY_NINTH_SUCCESSOR_WORKFLOW,
+        expected_reusable=THIRTY_NINTH_SUCCESSOR_REUSABLE, reason="continuation-thirty-ninth-successor")
+    require(successor["source_sha"] != THIRTY_NINTH_MAIN and successor["run_id"] > THIRTY_NINTH_RUN,
+            "continuation-thirty-ninth-replay")
+    return value
+
+
+def _validate_thirty_ninth_qualification(value):
+    engine_policy._keys(value, {"schema", "purpose", "native_thirty_ninth", "previous_qualification",
+                                "previous_bootstrap", "previous_bank", "sealed_intake", "catalogues"})
+    require(value["purpose"] == THIRTY_NINTH_REASON and ledger.digest(value) == THIRTY_NINTH_QUALIFICATION
+            and ledger.digest(value["native_thirty_ninth"]) == THIRTY_NINTH_GRAPH,
+            "continuation-thirty-ninth-history")
+    previous = value["previous_qualification"]
+    require(previous["schema"] == 38, "continuation-thirty-ninth-previous-schema")
+    identities = _validate_thirty_eighth_qualification(previous)
+    _validate_sealed_intake_only_catalogues(value, previous["retirement"]["catalogues"], "continuation-thirty-ninth")
+    bootstrap, bank = value["previous_bootstrap"], value["previous_bank"]
+    require(bootstrap["sha256"] == THIRTY_NINTH_BOOTSTRAP
+            and PurePosixPath(bootstrap["path"]).parent == PurePosixPath(bank["path"]).parent,
+            "continuation-thirty-ninth-original-locators")
     return identities

@@ -924,6 +924,65 @@ class OperatingCellTests(unittest.TestCase):
             with self.assertRaisesRegex(Denied, "continuation-thirty-eighth-successor"):
                 cells.validate_continuation_commit(native, wrong, caller, run, controller)
 
+    def test_thirty_ninth_qualification_accepts_only_one_added_intake_and_the_same_configuration_catalogue(self):
+        native = {"test_projection": True}
+        old = {"native_intake_catalogue": {"a" * 64: "b" * 64},
+               "native_run_configuration_catalogue": {"c" * 64: "d" * 64}}
+        previous = {"schema": 38, "retirement": {"catalogues": old}}
+        intake = {"name": "e" * 64, "device": 1, "inode": 4, "seal_sha256": "1" * 64,
+                  "intent_sha256": "2" * 64, "catalogue_sha256": "3" * 64}
+        value = {
+            "schema": 39, "purpose": cells.THIRTY_NINTH_REASON, "native_thirty_ninth": native,
+            "previous_qualification": previous,
+            "previous_bootstrap": {"path": "/private/original/bootstrap.json", "device": 1, "inode": 2,
+                                   "sha256": cells.THIRTY_NINTH_BOOTSTRAP},
+            "previous_bank": {"path": "/private/original/ledger", "device": 1, "inode": 3,
+                              "state_file_sha256": "4" * 64},
+            "sealed_intake": intake,
+            "catalogues": {**deepcopy(old), "native_intake_catalogue":
+                           old["native_intake_catalogue"] | {intake["name"]: intake["catalogue_sha256"]}},
+        }
+
+        def validate(candidate):
+            with patch.object(cells, "THIRTY_NINTH_QUALIFICATION", ledger.digest(candidate)):
+                return cells.validate_continuation_qualification(candidate)
+
+        with (patch.object(cells, "THIRTY_NINTH_GRAPH", ledger.digest(native)),
+              patch.object(cells, "_validate_thirty_eighth_qualification", return_value=(1, 2)) as prior):
+            self.assertEqual(validate(value), (1, 2))
+            prior.assert_called_once_with(previous)
+            for kind in old:
+                changed = deepcopy(value)
+                changed["catalogues"][kind]["f" * 64] = "3" * 64
+                with self.subTest(kind=kind), self.assertRaisesRegex(Denied, "catalogue-extension"):
+                    validate(changed)
+            with self.assertRaisesRegex(Denied, "continuation-thirty-ninth-previous-schema"):
+                validate(value | {"previous_qualification": previous | {"schema": 37}})
+
+    def test_thirty_ninth_commit_requires_the_exact_c38_first_parent_and_attempt_one(self):
+        workflow = "1" * 64
+        controller = "2" * 40
+        caller = "3" * 40
+        run = cells.THIRTY_NINTH_RUN + 1
+        successor = {"run_id": run, "run_attempt": 1, "source_sha": caller,
+                     "first_parent": cells.THIRTY_NINTH_MAIN, "reusable_sha": controller,
+                     "source_workflow_sha256": workflow}
+        descriptor = {
+            "schema": 39, "reason": cells.THIRTY_NINTH_REASON,
+            "qualification": {"path": "/private/qualification.json", "sha256": cells.THIRTY_NINTH_QUALIFICATION},
+            "successor": successor,
+        }
+        with (patch.object(cells, "THIRTY_NINTH_SUCCESSOR_REUSABLE", controller),
+              patch.object(cells, "THIRTY_NINTH_SUCCESSOR_WORKFLOW", workflow)):
+            parents = [{"sha": cells.THIRTY_NINTH_MAIN}, {"sha": "4" * 40}]
+            native = {"sha": caller, "parents": parents}
+            cells.validate_continuation_commit(native, descriptor, caller, run, controller)
+            with self.assertRaisesRegex(Denied, "continuation-first-parent"):
+                cells.validate_continuation_commit(native | {"parents": parents[::-1]}, descriptor, caller, run, controller)
+            wrong = descriptor | {"successor": successor | {"run_attempt": 2}}
+            with self.assertRaisesRegex(Denied, "continuation-thirty-ninth-successor"):
+                cells.validate_continuation_commit(native, wrong, caller, run, controller)
+
     def test_business_roles_guard_remains_required_in_existing_parser(self):
         _, native, who = fixture()
         matrix = {key: "supported" for key in cell_contract.MATRIX_KEYS}

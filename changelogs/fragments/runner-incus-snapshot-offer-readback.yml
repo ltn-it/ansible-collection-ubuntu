@@ -1,0 +1,8 @@
+---
+bugfixes:
+  - Avoid redundant historical host scans during split Incus intake. Keep
+    full checks before staging and sealing the intake, before creating its
+    derived configuration, and after reading back the completed configuration.
+  - Check the C39 observer's historical host resources after resolving the
+    private configuration and again before returning a receipt, within the
+    original job authentication budget.

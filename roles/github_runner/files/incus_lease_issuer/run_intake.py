@@ -445,7 +445,8 @@ def _sealed_state_unchanged(stage, expected_sha):
 
 
 @identity._diagnostic_step("intake-stage")
-def stage_run_snapshot(proof, connected_socket, selected, token, api_token, *, expected_receipt_sha256=None):
+def stage_run_snapshot(proof, connected_socket, selected, token, api_token, *, expected_receipt_sha256=None,
+                       offer_snapshot=False):
     """Fresh native proof -> exclusive per-run stage or read-only exact reuse.
 
     ROOT is installed by Root delivery, never a caller path. Failed/partial
@@ -454,6 +455,12 @@ def stage_run_snapshot(proof, connected_socket, selected, token, api_token, *, e
     operating authority. The caller still derives private per-cell policies.
     """
     require(os.geteuid() == 0, "intake-root-required")
+    if offer_snapshot:
+        from . import run_factory
+
+        require(type(proof) is run_factory.BootstrapNativeProof and proof.policy.purpose == "execution"
+                and proof.snapshot_receipt_sha256 is None and expected_receipt_sha256 is None,
+                "intake-snapshot-offer-proof")
     root = stage = None
     fds = []
     try:
@@ -510,7 +517,11 @@ def stage_run_snapshot(proof, connected_socket, selected, token, api_token, *, e
         snapshot, receipt_sha = _reuse(stage, binding, request, api_token, deadline)
         require(expected_receipt_sha256 is None or expected_receipt_sha256 == receipt_sha,
                 "intake-stage-receipt-drift")
-        again = admission.require_intake_native(proof, connected_socket, selected, token, api_token)
+        # A newly sealed offer returns only a digest. Opening it on the next
+        # authenticated socket still requires a full host read before any
+        # derived configuration can be created.
+        revalidate = admission.require_intake_reader if created and offer_snapshot else admission.require_intake_native
+        again = revalidate(proof, connected_socket, selected, token, api_token)
         require(again[0] == worker and again[1] == who and time.monotonic() < deadline,
                 "intake-stage-native-drift")
         _sealed_state_unchanged(stage, receipt_sha)
