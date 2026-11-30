@@ -853,6 +853,45 @@ class RootConfigurationTests(unittest.TestCase):
         with self.assertRaises(Denied):
             factory.create_run_configuration(observer, self.helper.server, self.bootstrap, self.selector,
                 token, "synthetic-job-token", self.snapshot)
+        read_complete = factory._read_complete
+        for schema in (38, 39):
+            # Keep the real sealed catalogue and the registered socket proof.
+            # Model the provider and historical host observations independently.
+            descriptor = {"schema": schema, "qualification": {"sha256": "a" * 64}}
+            key = "native_run_configuration_catalogue"
+            qualified = (descriptor, {"retirement": {"catalogues": {key: {}}}, "catalogues": {key: {}}}, None, ())
+            scoped = replace(self.bootstrap, canonical_bytes=ledger.canonical(
+                self.bootstrap.value | {"operating_continuation": descriptor}))
+            order = []
+
+            def read(directory):
+                order.append("configuration")
+                return read_complete(directory)
+
+            def check_host(*_):
+                order.append("host")
+                if schema == 39:
+                    raise Denied("predecessor resources drifted")
+
+            with (self.subTest(schema=schema),
+                  mock.patch.object(factory, "load_bootstrap", return_value=scoped),
+                  mock.patch.object(factory, "_continuation_receipt", return_value=qualified),
+                  mock.patch.object(factory, "_read_complete", side_effect=read),
+                  mock.patch.object(factory, "_continuation_origin_absent", side_effect=check_host),
+                  mock.patch.object(factory, "_native",
+                                    return_value=(observer.worker, observer.identity, factory._controls(scoped),
+                                                  observer.job_started_at)) as native):
+                candidate = factory.verify_bootstrap_native(self.helper.server, scoped, self.selector,
+                    challenge["nonce"], token, "synthetic-job-token", purpose="observer")
+                self.assertIs(native.call_args.kwargs["check_host_resources"], schema == 38)
+                if schema == 39:
+                    with self.assertRaisesRegex(Denied, "^run-configuration-lookup-held$"):
+                        factory.find_existing_configuration(scoped, self.selector, candidate)
+                    self.assertEqual(order, ["configuration", "host"])
+                else:
+                    self.assertEqual(factory.find_existing_configuration(scoped, self.selector, candidate), result)
+                    self.assertEqual(order, ["host", "configuration", "host"])
+        self.assertEqual(factory._inventory(Path(result.directory)), inventory)
         self.helper.server.close()
         with self.assertRaises(Denied):
             factory.find_existing_configuration(self.bootstrap, self.selector, observer)

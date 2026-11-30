@@ -769,9 +769,9 @@ class BootstrapRuntimeRPC:
         proof = run_factory.verify_bootstrap_native(connected, bootstrap, selector, request["nonce"],
             request["token"], request["api_token"], purpose="observer")
         configuration = run_factory.find_existing_configuration(bootstrap, selector, proof)
-        # C26's lookup brackets the complete catalogue with full host reads.
-        # Recheck identity at both inner reads. The final reply still requires
-        # a full fresh host verification on the same socket.
+        # The catalogue has passed a full host check. Recheck the observer
+        # identity before acting on the original lease. The reply still
+        # requires full fresh host verification on the same socket.
         continuation = bootstrap.value.get("operating_continuation", {})
         require_reader = (run_factory.require_bootstrap_observer_reader if continuation.get("schema") in {26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39}
                           else run_factory.require_bootstrap_native)

@@ -2978,10 +2978,13 @@ def verify_bootstrap_native(connected, bootstrap, selector, nonce, token, api_to
         before = _worker(connected, bootstrap)
         challenge = _challenge(selected, nonce, before, snapshot_receipt_sha256)
         require(challenge["issued_at"] <= int(time.time()) < challenge["expires_at"], "bootstrap-challenge-expired")
-        # Split intake first reads private artifacts. Its full host checks
-        # still gate staging, sealing and the final readback on this socket.
+        # Split intake checks the full host at its effect boundaries. The C39
+        # observer also starts with private reads, then checks the full host
+        # after catalogue resolution and again before returning a receipt.
+        continuation = bootstrap.value.get("operating_continuation") or {}
+        private_observation = purpose == "observer" and continuation.get("schema") == 39
         worker, who, controls, started = _native(connected, selected, nonce, token, api_token,
-            check_host_resources=not split_intake, history_resume_until=challenge["expires_at"])
+            check_host_resources=not (split_intake or private_observation), history_resume_until=challenge["expires_at"])
         require(worker == before, "bootstrap-native-drift")
         remaining = min(600, who.valid_until - int(time.time()) - 31)
         require(remaining > 0, "bootstrap-native-expired")
@@ -3315,7 +3318,10 @@ def _find_existing_configuration(bootstrap, selector, observer_proof, *, purpose
         root = installation._open_directory(ROOT); run_intake._directory_identity(root)
         found = []
         who = observer_proof.identity
-        for result, receipt in _current_configuration_catalogue(bootstrap, root):
+        continuation = bootstrap.value.get("operating_continuation") or {}
+        private_observation = purpose == "observer" and continuation.get("schema") == 39
+        for result, receipt in _current_configuration_catalogue(bootstrap, root,
+                check_origin_before_read=not private_observation):
             row = receipt["invocation"]
             if ((row["repository"], row["run_id"], row["source_sha"], row["reusable_sha"], row["selector"])
                     == (SOURCE, who.run_id, who.caller_sha, who.reusable_sha, selector)):
