@@ -1018,6 +1018,17 @@ def _leader_stat(process, pidfd, pid, *, expected_start=None):
     return value
 
 
+def _task_stat(task, tid, process, pidfd, leader):
+    if tid == leader.pid:
+        return _leader_stat(process, pidfd, leader.pid, expected_start=leader.start_ticks)
+    value = _process_stat(task, tid, allow_terminal=True)
+    if value.state in kernel.worker.TERMINAL_STATES:
+        # A terminal thread alone is insufficient to discard the group snapshot.
+        _leader_stat(process, pidfd, leader.pid, expected_start=leader.start_ticks)
+        raise Denied("fence-proc-terminal-group-unproven")
+    return value
+
+
 @identity._diagnostic_step("namespace-census")
 def _namespace_refs_drained(witness_fd, info, cookie):
     """Reacquire whole observations after churn under the original deadline."""
@@ -1108,15 +1119,12 @@ def _process_namespace_refs_drained_once(process, pidfd, before, witness_fd, tar
             task = os.open(tid, engine.DIR, dir_fd=tasks)
             try:
                 task_pid = int(tid)
-                leader = task_pid == pid
-                task_before = (_leader_stat(process, pidfd, pid, expected_start=before.start_ticks)
-                               if leader else _process_stat(task, task_pid))
+                task_before = _task_stat(task, task_pid, process, pidfd, before)
                 namespace = os.stat("ns/net", dir_fd=task)
                 require((namespace.st_dev, namespace.st_ino) != target, "fence-namespace-task-live")
-                if not leader:
+                if task_pid != pid:
                     _thread_file_table_drained(task, task_pid, pid, deadline)
-                task_after = (_leader_stat(process, pidfd, pid, expected_start=before.start_ticks)
-                              if leader else _process_stat(task, task_pid))
+                task_after = _task_stat(task, task_pid, process, pidfd, before)
                 require((task_before.pid, task_before.start_ticks) == (task_after.pid, task_after.start_ticks),
                         "fence-proc-task-changed")
             finally:

@@ -206,6 +206,48 @@ class TerminalProcessCensusTests(unittest.TestCase):
             with self.assertRaisesRegex(Denied, "^fence-proc-terminal-group-unproven$"):
                 network_fence._check_terminal_group(8, 9, self.before)
 
+    def test_nonleader_terminal_reads_require_the_same_whole_group_exit(self):
+        def proc_stat(pid, state, start):
+            fields = [state, "1", *(["0"] * 17), str(start)]
+            return (f"{pid} (fixture) " + " ".join(fields)).encode()
+
+        live_task = proc_stat(703, "S", 19376)
+        terminal_task = proc_stat(703, "X", 19376)
+        for read in (0, 1):
+            for terminal_read, group_state, expected in (
+                (terminal_task, "Z", "fence-proc-group-exited"),
+                (terminal_task, "S", "fence-proc-terminal-group-unproven"),
+                (b"malformed", "Z", "invalid-proc-stat"),
+            ):
+                rows = [live_task] * 2
+                rows[read] = terminal_read
+                reads = iter(rows)
+
+                def bounded_file(fd, name, limit):
+                    self.assertEqual(name, "stat")
+                    if fd == 8:
+                        return proc_stat(702, group_state, self.before.start_ticks)
+                    self.assertEqual(fd, 12)
+                    return next(reads)
+
+                with (self.subTest(read=read, expected=expected),
+                      mock.patch.object(os, "open", side_effect=[10, 11, 12]),
+                      mock.patch.object(os, "listdir", return_value=["703"]),
+                      mock.patch.object(os, "stat", return_value=self.stamp),
+                      mock.patch.object(os, "fstat", return_value=self.stamp),
+                      mock.patch.object(os, "close") as close,
+                      mock.patch.object(network_fence.kernel, "bounded_file", side_effect=bounded_file),
+                      mock.patch.object(network_fence, "_fd_table", return_value={}),
+                      mock.patch.object(network_fence, "_thread_file_table_drained") as thread_fds,
+                      mock.patch.object(network_fence.select, "select", return_value=([9], [], [])) as poll):
+                    with self.assertRaisesRegex(Denied, f"^{expected}$"):
+                        network_fence._process_namespace_refs_drained_once(
+                            8, 9, self.before, -1, (5, 12), 25882, 20)
+                    self.assertEqual(thread_fds.call_count, read)
+                    self.assertEqual(close.call_args_list, [mock.call(12), mock.call(11), mock.call(10)])
+                    expected_polls = [mock.call([9], [], [], 0)] * 2 if expected == "fence-proc-group-exited" else []
+                    self.assertEqual(poll.call_args_list, expected_polls)
+
 
 class ProcessNamespaceChurnTests(unittest.TestCase):
     def setUp(self):
