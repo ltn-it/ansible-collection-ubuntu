@@ -1,0 +1,5 @@
+---
+bugfixes:
+  - Avoid redundant historical host scans during split Incus intake. Keep
+    full checks before staging and sealing the intake, before creating its
+    derived configuration, and after reading back the completed configuration.

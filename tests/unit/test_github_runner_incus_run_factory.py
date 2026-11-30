@@ -686,6 +686,8 @@ class RootConfigurationTests(unittest.TestCase):
         phases = []
         factory_returned = False
         native_checks = []
+        host_available = True
+        lose_host_after_sealing = False
         create_configuration = factory.create_run_configuration
         read_native = factory._native
 
@@ -697,7 +699,14 @@ class RootConfigurationTests(unittest.TestCase):
 
         def check_native(*args, **kwargs):
             self.assertFalse(factory_returned, "RPC repeated the factory's final host check")
-            native_checks.append(kwargs.get("check_host_resources", True))
+            checks_host = kwargs.get("check_host_resources", True)
+            native_checks.append(checks_host)
+            if checks_host and len(phases) == 1 and native_checks.count(True) == 3:
+                raise Denied("bootstrap-native-expired")
+            if checks_host and not host_available:
+                raise Denied("forbidden former host resource")
+            if checks_host and lose_host_after_sealing and any(self.directory.glob("*/sealed-inventory.json")):
+                raise Denied("former host resource appeared before configuration handoff")
             return read_native(*args, **kwargs)
 
         def round_trip(snapshot):
@@ -740,24 +749,44 @@ class RootConfigurationTests(unittest.TestCase):
              mock.patch.object(acquisition, "_tree", side_effect=read_tree), mock.patch.object(acquisition, "_native", return_value=native):
             snapshot = round_trip(None)
             self.assertEqual(snapshot["type"], "snapshot-ready")
-            self.assertEqual(native_checks.count(True), 3)
+            self.assertEqual(native_checks.count(True), 2)
             self.assertFalse(native_checks[0])
-            self.assertTrue(native_checks[-1])
+            self.assertFalse(native_checks[-1])
             self.assertEqual(list(self.directory.iterdir()), [])
             self.assertEqual(list(bindings.iterdir()), [])
             failed = round_trip("0" * 64)
             self.assertEqual(failed["disposition"], "unknown-hold")
             self.assertEqual(list(self.directory.iterdir()), [])
+            host_available = False
+            denied = round_trip(snapshot["snapshot"])
+            self.assertEqual(denied["disposition"], "unknown-hold")
+            self.assertEqual(list(self.directory.iterdir()), [])
+            self.assertEqual(list(bindings.iterdir()), [])
+            host_available = True
+            native_checks.clear()
+            lose_host_after_sealing = True
+            denied = round_trip(snapshot["snapshot"])
+            self.assertEqual(denied["disposition"], "unknown-hold")
+            self.assertNotIn("configuration", denied)
+            self.assertEqual(native_checks.count(True), 2)
+            self.assertEqual(list(bindings.iterdir()), [])
+            sealed, = self.directory.iterdir()
+            original, _ = factory._read_complete(sealed)
+            original_stamps = factory._inventory(sealed)
+            lose_host_after_sealing = False
             native_checks.clear()
             ready = round_trip(snapshot["snapshot"])
             self.assertEqual(ready["type"], "intake-ready")
-            self.assertEqual(native_checks.count(True), 3)
+            self.assertEqual(native_checks.count(True), 2)
             self.assertFalse(native_checks[0])
             self.assertTrue(native_checks[-1])
             result = factory.resolve_configuration(self.bootstrap, self.selector, ready["configuration"])
             self.assertEqual(result.manifest_sha256, ready["configuration"])
+            self.assertEqual(result, original)
+            self.assertEqual(factory._inventory(sealed), original_stamps)
             self.assertEqual(len(list(bindings.iterdir())), 1)
             self.assertEqual(writer.call_count, 1)
+        self.assertEqual(len(phases), 5)
         self.assertEqual(len(set(phases)), 3)
         with ledger.Ledger(self.helper.store_path, clock=factory.time.time) as store:
             self.assertEqual(store.lease_ids(), ())
