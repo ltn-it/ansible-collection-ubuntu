@@ -413,6 +413,71 @@ class HostPolicyTests(unittest.TestCase):
         store.begin.assert_not_called()
         store.record.assert_not_called()
 
+    def test_grant_retries_only_the_busy_checkpoint_and_rechecks_its_budget(self):
+        for mode in ("reader-released", "reader-held", "authorization-budget", "invalid-metadata"):
+            with self.subTest(mode=mode):
+                selected, baseline, prepared, store, record, effect = self.modeled_lease()
+                private = SimpleNamespace(backend=selected.backend, port=selected.port, peer="10.250.23.2/30")
+                deadline = record["expires_at"]
+                clock = SimpleNamespace(monotonic=1.0, wall=deadline - (7.0 if mode == "authorization-budget" else 90.0))
+                attempts = []
+
+                def bind(_lease, _effect, **metadata):
+                    attempts.append(metadata)
+                    if mode == "invalid-metadata":
+                        raise Denied("invalid-host-api-authorization")
+                    if len(attempts) == 1 or mode == "reader-held":
+                        raise Denied("ledger-busy")
+                    record["effects"][effect]["host_api_authorization"] = metadata
+
+                def sleep(seconds):
+                    clock.monotonic += seconds
+                    clock.wall += seconds
+
+                store.bind_host_api_authorization.side_effect = bind
+                with ExitStack() as stack:
+                    for module, name, value in (
+                        (host, "_bound", selected), (host, "_host", nullcontext()), (host, "_local", None),
+                        (host, "_baseline", baseline), (host, "_namespace_policy", private),
+                        (namespace, "_fresh", record), (namespace, "_signed", None),
+                        (namespace, "_owned", ({}, 85000, 4, deadline)),
+                    ):
+                        stack.enter_context(mock.patch.object(module, name, return_value=value))
+                    stack.enter_context(mock.patch.object(host.time, "time", side_effect=lambda: clock.wall))
+                    stack.enter_context(mock.patch.object(host.time, "monotonic", side_effect=lambda: clock.monotonic))
+                    stack.enter_context(mock.patch.object(host.time, "sleep", side_effect=sleep))
+                    reads = stack.enter_context(mock.patch.object(
+                        host, "_readback", side_effect=[(17, 20, 0, 0), (17, 20, 82000, deadline)]))
+                    nft = stack.enter_context(mock.patch.object(host, "_nft"))
+                    diagnostic = host.identity._DIAGNOSTIC.set(host.identity._Diagnostic(0, 0, os.getpid()))
+                    try:
+                        if mode == "reader-released":
+                            host.grant(str(self.path), self.sha, prepared, store, object(), object(), effect)
+                            self.assertEqual(len(attempts), 2)
+                            self.assertEqual(attempts[0]["allow_expires_at"], attempts[1]["allow_expires_at"])
+                            self.assertEqual(attempts[1]["expires_boot_ns"] - attempts[1]["issued_boot_ns"], 83_000_000_000)
+                            self.assertIn(b"timeout 83s", nft.call_args.kwargs["payload"])
+                            nft.assert_called_once()
+                            self.assertEqual(reads.call_count, 2)
+                        else:
+                            reason = {"reader-held": "ledger-busy",
+                                      "authorization-budget": "host-api-authorization-budget",
+                                      "invalid-metadata": "invalid-host-api-authorization"}[mode]
+                            with self.assertRaisesRegex(Denied, reason):
+                                host.grant(str(self.path), self.sha, prepared, store, object(), object(), effect)
+                            projected = host.identity._DIAGNOSTIC.get()
+                            self.assertEqual((projected.stage, projected.reason), ("host-api-grant", reason))
+                            nft.assert_not_called()
+                            self.assertEqual(reads.call_count, 1)
+                            self.assertNotIn("host_api_authorization", record["effects"][effect])
+                            if mode == "reader-held":
+                                self.assertGreater(len(attempts), 1)
+                                self.assertLessEqual(clock.monotonic, 1.25)
+                            else:
+                                self.assertEqual(len(attempts), 1)
+                    finally:
+                        host.identity._DIAGNOSTIC.reset(diagnostic)
+
     def test_real_grant_and_current_parser_preserve_fractional_clock_reserve(self):
         selected, baseline, prepared, store, record, effect = self.modeled_lease()
         baseline["nft_table_handle"] = 1
