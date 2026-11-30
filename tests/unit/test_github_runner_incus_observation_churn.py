@@ -93,13 +93,20 @@ class ObservationChurnTests(unittest.TestCase):
         self.assertEqual(acquire.call_args_list, [mock.call(3, 'actual-info', 25882, 20)] * 2)
 
     def test_live_reference_and_unknown_permission_never_retry(self):
-        for reason in ['fence-namespace-fd-live', 'cleanup-consumers-fd-table-unavailable',
+        for reason in ['fence-proc-terminal-group-unproven', 'fence-namespace-fd-live', 'cleanup-consumers-fd-table-unavailable',
                        'fence-proc-bounds', 'foreign-unclassified-error']:
             with self.subTest(reason=reason), \
                  mock.patch.object(network_fence, '_namespace_refs_drained_once', side_effect=Denied(reason)) as acquire:
                 with self.assertRaises(Denied):
                     network_fence._namespace_refs_drained(3, 'info', 25882)
                 self.assertEqual(acquire.call_count, 1)
+
+    def test_terminal_group_exit_reacquires_all_references(self):
+        with mock.patch.object(network_fence.time, "monotonic", return_value=10), \
+             mock.patch.object(network_fence, "_namespace_refs_drained_once",
+                               side_effect=[Denied("fence-proc-group-exited"), None]) as acquire:
+            network_fence._namespace_refs_drained(3, "actual-info", 25882)
+        self.assertEqual(acquire.call_args_list, [mock.call(3, "actual-info", 25882, 20)] * 2)
 
     def test_burst_of_discarded_scans_can_finish_inside_the_same_deadline(self):
         transient = [Denied("fence-proc-fds-changed"), FileNotFoundError()] * 5
@@ -133,6 +140,36 @@ class ObservationChurnTests(unittest.TestCase):
         self.assertEqual(acquire.call_count, 1)
 
 
+class TerminalProcessCensusTests(unittest.TestCase):
+    def setUp(self):
+        self.before = network_fence.kernel.worker.ProcStat(702, "child", "Z", 1, 19374)
+        self.stamp = os.stat_result((0, 10, 4, 0, 0, 0, 0, 0, 0, 0))
+
+    def test_group_exit_requires_pinned_process_and_two_pidfd_observations(self):
+        with mock.patch.object(network_fence, "_process_stat", return_value=self.before) as process_stat, \
+             mock.patch.object(network_fence.select, "select", return_value=([9], [], [])) as poll, \
+             mock.patch.object(os, "fstat", return_value=self.stamp), \
+             mock.patch.object(os, "stat", return_value=self.stamp) as named:
+            network_fence._check_terminal_group(8, 9, self.before)
+        process_stat.assert_called_once_with(8, 702, allow_terminal=True)
+        named.assert_called_once_with("/proc/702")
+        self.assertEqual(poll.call_args_list, [mock.call([9], [], [], 0)] * 2)
+
+    def test_zombie_group_leader_with_live_threads_cannot_trigger_reacquire(self):
+        with mock.patch.object(network_fence.select, "select", return_value=([], [], [])), \
+             mock.patch.object(network_fence, "_process_stat") as process_stat:
+            with self.assertRaisesRegex(Denied, "^fence-proc-terminal-group-unproven$"):
+                network_fence._check_terminal_group(8, 9, self.before)
+        process_stat.assert_not_called()
+
+    def test_exited_process_replacement_is_held(self):
+        replacement = network_fence.kernel.worker.ProcStat(702, "child", "Z", 1, 19375)
+        with mock.patch.object(network_fence.select, "select", return_value=([9], [], [])), \
+             mock.patch.object(network_fence, "_process_stat", return_value=replacement):
+            with self.assertRaisesRegex(Denied, "^fence-proc-terminal-group-unproven$"):
+                network_fence._check_terminal_group(8, 9, self.before)
+
+
 class ProcessNamespaceChurnTests(unittest.TestCase):
     def setUp(self):
         self.before = SimpleNamespace(pid=702, start_ticks=19374)
@@ -140,13 +177,13 @@ class ProcessNamespaceChurnTests(unittest.TestCase):
 
     def test_same_process_reacquires_every_task_and_descriptor_after_churn(self):
         with mock.patch.object(network_fence.time, "monotonic", return_value=10), \
-             mock.patch.object(network_fence, "_process_stat", return_value=self.before) as process_stat, \
+             mock.patch.object(network_fence, "_leader_stat", return_value=self.before) as process_stat, \
              mock.patch.object(network_fence.select, "select", return_value=([], [], [])) as poll, \
              mock.patch.object(network_fence, "_process_namespace_refs_drained_once",
                                side_effect=[FileNotFoundError(), Denied("fence-proc-fds-changed"), None]) as scan:
             network_fence._process_namespace_refs_drained(*self.arguments)
         self.assertEqual(scan.call_args_list, [mock.call(*self.arguments)] * 3)
-        self.assertEqual(process_stat.call_args_list, [mock.call(8, 702)] * 2)
+        self.assertEqual(process_stat.call_args_list, [mock.call(8, 9, 702, expected_start=19374)] * 2)
         self.assertEqual(poll.call_args_list, [mock.call([9], [], [], 0)] * 2)
 
     def test_process_exit_or_replacement_disallows_local_retry(self):
@@ -154,7 +191,7 @@ class ProcessNamespaceChurnTests(unittest.TestCase):
             replacement = SimpleNamespace(pid=702, start_ticks=ticks)
             with self.subTest(ticks=ticks, readable=readable), \
                  mock.patch.object(network_fence.time, "monotonic", return_value=10), \
-                 mock.patch.object(network_fence, "_process_stat", return_value=replacement), \
+                 mock.patch.object(network_fence, "_leader_stat", return_value=replacement), \
                  mock.patch.object(network_fence.select, "select", return_value=(readable, [], [])), \
                  mock.patch.object(network_fence, "_process_namespace_refs_drained_once",
                                    side_effect=Denied("fence-proc-fds-changed")) as scan:
@@ -166,7 +203,7 @@ class ProcessNamespaceChurnTests(unittest.TestCase):
         for reason in ("fence-namespace-socket-live", "fence-socket-namespace-unavailable"):
             with self.subTest(reason=reason), \
                  mock.patch.object(network_fence.time, "monotonic", return_value=10), \
-                 mock.patch.object(network_fence, "_process_stat") as process_stat, \
+                 mock.patch.object(network_fence, "_leader_stat") as process_stat, \
                  mock.patch.object(network_fence, "_process_namespace_refs_drained_once",
                                    side_effect=Denied(reason)) as scan:
                 with self.assertRaisesRegex(Denied, reason):
@@ -181,7 +218,7 @@ class ProcessNamespaceChurnTests(unittest.TestCase):
         ]:
             with self.subTest(expected=expected), \
                  mock.patch.object(network_fence.time, "monotonic", side_effect=ticks), \
-                 mock.patch.object(network_fence, "_process_stat", return_value=self.before), \
+                 mock.patch.object(network_fence, "_leader_stat", return_value=self.before), \
                  mock.patch.object(network_fence.select, "select", return_value=([], [], [])), \
                  mock.patch.object(network_fence, "_process_namespace_refs_drained_once",
                                    side_effect=Denied("fence-proc-task-changed")) as scan:

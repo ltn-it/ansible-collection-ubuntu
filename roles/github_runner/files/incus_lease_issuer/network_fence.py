@@ -780,8 +780,9 @@ def _removed_observed(policy, owner, record):
     return metadata
 
 
-def _process_stat(fd, pid):
-    value = kernel.worker.parse_proc_stat(kernel.bounded_file(fd, "stat", kernel.worker.MAX_STAT_BYTES))
+def _process_stat(fd, pid, *, allow_terminal=False):
+    value = kernel.worker.parse_proc_stat(kernel.bounded_file(fd, "stat", kernel.worker.MAX_STAT_BYTES),
+                                          allow_terminal=allow_terminal)
     require(value.pid == pid, "fence-proc-identity")
     return value
 
@@ -995,6 +996,25 @@ def _require_drained_socket_namespace(borrowed, observed, namespace):
 _PROC_CENSUS_CHURN = {"fence-proc-fds-changed", "fence-proc-changed", "fence-proc-task-changed"}
 
 
+def _check_terminal_group(process, pidfd, before):
+    """Only the default group PIDFD can establish whole-group exit."""
+    require(bool(select.select([pidfd], [], [], 0)[0]), "fence-proc-terminal-group-unproven")
+    after = _process_stat(process, before.pid, allow_terminal=True)
+    require(after == before and os.path.samestat(os.fstat(process), os.stat(f"/proc/{before.pid}"))
+            and bool(select.select([pidfd], [], [], 0)[0]), "fence-proc-terminal-group-unproven")
+
+
+def _leader_stat(process, pidfd, pid, *, expected_start=None):
+    value = _process_stat(process, pid, allow_terminal=True)
+    if value.state in kernel.worker.TERMINAL_STATES:
+        require(expected_start is None or value.start_ticks == expected_start,
+                "fence-proc-terminal-group-unproven")
+        _check_terminal_group(process, pidfd, value)
+        # A complete new census must replace the partial observation.
+        raise Denied("fence-proc-group-exited")
+    return value
+
+
 @identity._diagnostic_step("namespace-census")
 def _namespace_refs_drained(witness_fd, info, cookie):
     """Reacquire whole observations after churn under the original deadline."""
@@ -1010,7 +1030,7 @@ def _namespace_refs_drained(witness_fd, info, cookie):
         except (FileNotFoundError, ProcessLookupError):
             pass  # Discard every partial observation; all FDs close in finally.
         except Denied as error:
-            if str(error) not in _PROC_CENSUS_CHURN:
+            if str(error) != "fence-proc-group-exited" and str(error) not in _PROC_CENSUS_CHURN:
                 raise
     # Keep the typed hold for callers. Record only the constant for this exit.
     identity._diagnostic_failed("namespace-census", Denied("fence-proc-acquire-unstable"))
@@ -1042,8 +1062,8 @@ def _namespace_refs_drained_once(witness_fd, info, cookie, deadline):
                 process = os.open(entry.name, engine.DIR, dir_fd=proc)
                 pidfd = -1
                 try:
-                    before = _process_stat(process, pid)
                     pidfd = os.pidfd_open(pid, 0)
+                    before = _leader_stat(process, pidfd, pid)
                     _process_namespace_refs_drained(process, pidfd, before, witness_fd, target, cookie, deadline)
                 finally:
                     if pidfd >= 0:
@@ -1063,7 +1083,7 @@ def _process_namespace_refs_drained(process, pidfd, before, witness_fd, target, 
         except (FileNotFoundError, ProcessLookupError, Denied) as error:
             if attempt == 3 or (isinstance(error, Denied) and str(error) not in _PROC_CENSUS_CHURN):
                 raise
-            current = _process_stat(process, before.pid)
+            current = _leader_stat(process, pidfd, before.pid, expected_start=before.start_ticks)
             if current.start_ticks != before.start_ticks or select.select([pidfd], [], [], 0)[0]:
                 raise
 
@@ -1081,12 +1101,16 @@ def _process_namespace_refs_drained_once(process, pidfd, before, witness_fd, tar
         for tid in tids:
             task = os.open(tid, engine.DIR, dir_fd=tasks)
             try:
-                task_before = _process_stat(task, int(tid))
+                task_pid = int(tid)
+                leader = task_pid == pid
+                task_before = (_leader_stat(process, pidfd, pid, expected_start=before.start_ticks)
+                               if leader else _process_stat(task, task_pid))
                 namespace = os.stat("ns/net", dir_fd=task)
                 require((namespace.st_dev, namespace.st_ino) != target, "fence-namespace-task-live")
-                if int(tid) != pid:
-                    _thread_file_table_drained(task, int(tid), pid, deadline)
-                task_after = _process_stat(task, int(tid))
+                if not leader:
+                    _thread_file_table_drained(task, task_pid, pid, deadline)
+                task_after = (_leader_stat(process, pidfd, pid, expected_start=before.start_ticks)
+                              if leader else _process_stat(task, task_pid))
                 require((task_before.pid, task_before.start_ticks) == (task_after.pid, task_after.start_ticks),
                         "fence-proc-task-changed")
             finally:
@@ -1103,7 +1127,7 @@ def _process_namespace_refs_drained_once(process, pidfd, before, witness_fd, tar
                         _require_drained_socket(borrowed, observed, cookie)
                 finally:
                     os.close(borrowed)
-        after = _process_stat(process, pid)
+        after = _leader_stat(process, pidfd, pid, expected_start=before.start_ticks)
         os.lseek(tasks, 0, os.SEEK_SET)
         after_tids = sorted(os.listdir(tasks))
         require((before.pid, before.start_ticks) == (after.pid, after.start_ticks)
