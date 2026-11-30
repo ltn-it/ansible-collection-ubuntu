@@ -686,6 +686,8 @@ class RootConfigurationTests(unittest.TestCase):
         phases = []
         factory_returned = False
         native_checks = []
+        host_available = True
+        lose_host_after_sealing = False
         create_configuration = factory.create_run_configuration
         read_native = factory._native
 
@@ -697,7 +699,14 @@ class RootConfigurationTests(unittest.TestCase):
 
         def check_native(*args, **kwargs):
             self.assertFalse(factory_returned, "RPC repeated the factory's final host check")
-            native_checks.append(kwargs.get("check_host_resources", True))
+            checks_host = kwargs.get("check_host_resources", True)
+            native_checks.append(checks_host)
+            if checks_host and len(phases) == 1 and native_checks.count(True) == 3:
+                raise Denied("bootstrap-native-expired")
+            if checks_host and not host_available:
+                raise Denied("forbidden former host resource")
+            if checks_host and lose_host_after_sealing and any(self.directory.glob("*/sealed-inventory.json")):
+                raise Denied("former host resource appeared before configuration handoff")
             return read_native(*args, **kwargs)
 
         def round_trip(snapshot):
@@ -740,24 +749,48 @@ class RootConfigurationTests(unittest.TestCase):
              mock.patch.object(acquisition, "_tree", side_effect=read_tree), mock.patch.object(acquisition, "_native", return_value=native):
             snapshot = round_trip(None)
             self.assertEqual(snapshot["type"], "snapshot-ready")
-            self.assertEqual(native_checks.count(True), 3)
+            self.assertEqual(native_checks.count(True), 2)
             self.assertFalse(native_checks[0])
-            self.assertTrue(native_checks[-1])
+            self.assertFalse(native_checks[-1])
             self.assertEqual(list(self.directory.iterdir()), [])
             self.assertEqual(list(bindings.iterdir()), [])
+            native_checks.clear()
+            self.assertEqual(round_trip(None), snapshot)
+            self.assertEqual(native_checks.count(True), 2)
+            self.assertTrue(native_checks[-1])
             failed = round_trip("0" * 64)
             self.assertEqual(failed["disposition"], "unknown-hold")
             self.assertEqual(list(self.directory.iterdir()), [])
+            host_available = False
+            denied = round_trip(snapshot["snapshot"])
+            self.assertEqual(denied["disposition"], "unknown-hold")
+            self.assertEqual(list(self.directory.iterdir()), [])
+            self.assertEqual(list(bindings.iterdir()), [])
+            host_available = True
+            native_checks.clear()
+            lose_host_after_sealing = True
+            denied = round_trip(snapshot["snapshot"])
+            self.assertEqual(denied["disposition"], "unknown-hold")
+            self.assertNotIn("configuration", denied)
+            self.assertEqual(native_checks.count(True), 2)
+            self.assertEqual(list(bindings.iterdir()), [])
+            sealed, = self.directory.iterdir()
+            original, _ = factory._read_complete(sealed)
+            original_stamps = factory._inventory(sealed)
+            lose_host_after_sealing = False
             native_checks.clear()
             ready = round_trip(snapshot["snapshot"])
             self.assertEqual(ready["type"], "intake-ready")
-            self.assertEqual(native_checks.count(True), 3)
+            self.assertEqual(native_checks.count(True), 2)
             self.assertFalse(native_checks[0])
             self.assertTrue(native_checks[-1])
             result = factory.resolve_configuration(self.bootstrap, self.selector, ready["configuration"])
             self.assertEqual(result.manifest_sha256, ready["configuration"])
+            self.assertEqual(result, original)
+            self.assertEqual(factory._inventory(sealed), original_stamps)
             self.assertEqual(len(list(bindings.iterdir())), 1)
             self.assertEqual(writer.call_count, 1)
+        self.assertEqual(len(phases), 6)
         self.assertEqual(len(set(phases)), 3)
         with ledger.Ledger(self.helper.store_path, clock=factory.time.time) as store:
             self.assertEqual(store.lease_ids(), ())
@@ -820,6 +853,45 @@ class RootConfigurationTests(unittest.TestCase):
         with self.assertRaises(Denied):
             factory.create_run_configuration(observer, self.helper.server, self.bootstrap, self.selector,
                 token, "synthetic-job-token", self.snapshot)
+        read_complete = factory._read_complete
+        for schema in (38, 39):
+            # Keep the real sealed catalogue and the registered socket proof.
+            # Model the provider and historical host observations independently.
+            descriptor = {"schema": schema, "qualification": {"sha256": "a" * 64}}
+            key = "native_run_configuration_catalogue"
+            qualified = (descriptor, {"retirement": {"catalogues": {key: {}}}, "catalogues": {key: {}}}, None, ())
+            scoped = replace(self.bootstrap, canonical_bytes=ledger.canonical(
+                self.bootstrap.value | {"operating_continuation": descriptor}))
+            order = []
+
+            def read(directory):
+                order.append("configuration")
+                return read_complete(directory)
+
+            def check_host(*_):
+                order.append("host")
+                if schema == 39:
+                    raise Denied("predecessor resources drifted")
+
+            with (self.subTest(schema=schema),
+                  mock.patch.object(factory, "load_bootstrap", return_value=scoped),
+                  mock.patch.object(factory, "_continuation_receipt", return_value=qualified),
+                  mock.patch.object(factory, "_read_complete", side_effect=read),
+                  mock.patch.object(factory, "_continuation_origin_absent", side_effect=check_host),
+                  mock.patch.object(factory, "_native",
+                                    return_value=(observer.worker, observer.identity, factory._controls(scoped),
+                                                  observer.job_started_at)) as native):
+                candidate = factory.verify_bootstrap_native(self.helper.server, scoped, self.selector,
+                    challenge["nonce"], token, "synthetic-job-token", purpose="observer")
+                self.assertIs(native.call_args.kwargs["check_host_resources"], schema == 38)
+                if schema == 39:
+                    with self.assertRaisesRegex(Denied, "^run-configuration-lookup-held$"):
+                        factory.find_existing_configuration(scoped, self.selector, candidate)
+                    self.assertEqual(order, ["configuration", "host"])
+                else:
+                    self.assertEqual(factory.find_existing_configuration(scoped, self.selector, candidate), result)
+                    self.assertEqual(order, ["host", "configuration", "host"])
+        self.assertEqual(factory._inventory(Path(result.directory)), inventory)
         self.helper.server.close()
         with self.assertRaises(Denied):
             factory.find_existing_configuration(self.bootstrap, self.selector, observer)
