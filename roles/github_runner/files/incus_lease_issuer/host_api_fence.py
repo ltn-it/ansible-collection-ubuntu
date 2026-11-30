@@ -400,7 +400,7 @@ def bind_creator(path, expected, prepared, store, worker, config, effect_id):
             left, right = namespace._links(private, prepared)
             require((info.st_dev, info.st_ino, left, right) == tuple(effect["fence"][key] for key in
                     ("netns_device", "netns_inode", "host_ifindex", "peer_ifindex")), "host-api-creator-drift")
-        namespace._commit_creation_checkpoint(
+        namespace._commit_ledger_checkpoint(
             lambda: store.bind_host_api_fence(prepared.lease_id, effect_id, **baseline))
         require(_bound(path, expected, config) == policy, "host-api-policy-drift")
         return baseline
@@ -418,6 +418,7 @@ def _owned(policy, prepared, store, *, removed=False):
     return baseline, creates[0]["fence"]
 
 
+@identity._diagnostic_step("host-api-grant")
 def grant(path, expected, prepared, store, worker, config, effect_id):
     """Paired host send within EXISTING fence-renew intent, never close it.
 
@@ -447,16 +448,22 @@ def grant(path, expected, prepared, store, worker, config, effect_id):
         latest = namespace._fresh(prepared, store, worker, config)
         require(latest["authorizations"][-1] == record["authorizations"][-1], "host-api-authorization-drift")
         namespace._signed(prepared, store, worker, config)
-        deadline, remaining = namespace._remaining(latest)
-        # Five-second command bound plus the one-second JSON floor/readback
-        # reserve. This only shortens access; absolute authority is unchanged.
-        ttl = remaining - 6
-        require(ttl > 0, "host-api-authorization-budget")
-        issued = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
-        metadata = {"baseline_sha256": baseline["baseline_sha256"], "host_ifindex": pair[0], "peer_ipv4": peer,
-                    "authorization_sha256": ledger.digest(latest["authorizations"][-1]), "allow_expires_at": deadline,
-                    "issued_boot_ns": issued, "expires_boot_ns": issued + ttl * 1000000000}
-        store.bind_host_api_authorization(prepared.lease_id, effect_id, **metadata)
+        def bind():
+            deadline, remaining = namespace._remaining(latest)
+            # Reserve the kernel command bound and the rounded timer readback.
+            # Recompute after a busy checkpoint without extending authority.
+            ttl = remaining - 6
+            require(ttl > 0, "host-api-authorization-budget")
+            issued = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+            metadata = {"baseline_sha256": baseline["baseline_sha256"], "host_ifindex": pair[0], "peer_ipv4": peer,
+                        "authorization_sha256": ledger.digest(latest["authorizations"][-1]), "allow_expires_at": deadline,
+                        "issued_boot_ns": issued, "expires_boot_ns": issued + ttl * 1000000000}
+            store.bind_host_api_authorization(prepared.lease_id, effect_id, **metadata)
+            return metadata, ttl
+
+        metadata, ttl = namespace._commit_ledger_checkpoint(bind)
+        deadline = metadata["allow_expires_at"]
+        require(time.time() < deadline, "host-api-authorization-budget")
         raw = ("replace rule inet " + policy.table + " gate handle " + str(gate) + " meta time < " + str(deadline)
                + " accept\nflush set inet " + policy.table + " admitted\nadd element inet " + policy.table
                + " admitted { " + str(pair[0]) + " . " + peer + " timeout " + str(ttl) + "s }\n").encode("ascii")

@@ -1,0 +1,5 @@
+---
+bugfixes:
+  - Wait briefly for a concurrent ledger reader before committing a paired Incus host firewall grant.
+    Recheck authorization time at the checkpoint, issue the kernel update once, and preserve the
+    allowlisted grant failure category in private runtime diagnostics.

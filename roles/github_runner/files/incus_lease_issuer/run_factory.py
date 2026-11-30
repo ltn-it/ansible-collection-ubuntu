@@ -145,7 +145,7 @@ def load_bootstrap(path, expected_sha256, *, heartbeat=False):
                         runtime["initial_transition_timeout_seconds"])
     runtime_rpc._validate_early_renewal(runtime)
     continuation = value.get("operating_continuation")
-    if type(continuation) is dict and continuation.get("schema") in {25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39}:
+    if type(continuation) is dict and continuation.get("schema") in {25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40}:
         require(runtime.get("renewal_lead_seconds") == runtime_rpc.EARLY_RENEWAL_LEAD_SECONDS,
                 "bootstrap-twenty-fifth-renewal-policy")
     require(type(runtime["capture"]) is dict, "bootstrap-runtime-capture")
@@ -289,7 +289,9 @@ def _continuation_receipt(value):
     receipt = identity.decode_json(raw)
     require(raw == ledger.canonical(receipt), "continuation-qualification-canonical")
     require(type(receipt) is dict, "continuation-qualification-object")
-    if descriptor["schema"] == 39 or receipt.get("schema") == 39:
+    if descriptor["schema"] == 40 or receipt.get("schema") == 40:
+        require(descriptor["schema"] == receipt.get("schema") == 40, "continuation-fortieth-receipt-kind")
+    elif descriptor["schema"] == 39 or receipt.get("schema") == 39:
         require(descriptor["schema"] == receipt.get("schema") == 39, "continuation-thirty-ninth-receipt-kind")
     elif descriptor["schema"] == 38 or receipt.get("schema") == 38:
         require(descriptor["schema"] == receipt.get("schema") == 38, "continuation-thirty-eighth-receipt-kind")
@@ -854,6 +856,7 @@ def _continuation_origin_observations(bootstrap, qualified):
     schema = descriptor["schema"]
     previous_bank = None
     retirement = None
+    fortieth_catalogues = None
     thirty_ninth_catalogues = None
     thirty_eighth_catalogues = None
     thirty_sixth_catalogues = None
@@ -878,6 +881,11 @@ def _continuation_origin_observations(bootstrap, qualified):
     fourteenth_catalogues = None
     thirteenth_catalogues = None
     twelfth_catalogues = None
+    if schema == 40:
+        _revalidate_fortieth_retirement(receipt, bootstrap.value["ledger_path"], descriptor["successor"])
+        fortieth_catalogues = receipt["retirement"]["catalogues"]
+        receipt = receipt["previous_qualification"]
+        schema = 39
     if schema == 39:
         _revalidate_sealed_intake_only_prelease(
             receipt, bootstrap.value["ledger_path"], 38, operating_cells.THIRTY_NINTH_RUN,
@@ -1066,7 +1074,7 @@ def _continuation_origin_observations(bootstrap, qualified):
                         revalidating=True, defer_catalogues=True,
                         successor=descriptor["successor"]) == receipt["retirement"],
                     "continuation-ninth-retired-partial-drift")
-        retired = (thirty_ninth_catalogues or thirty_eighth_catalogues or thirty_sixth_catalogues
+        retired = (fortieth_catalogues or thirty_ninth_catalogues or thirty_eighth_catalogues or thirty_sixth_catalogues
                    or thirty_fourth_catalogues or thirty_third_catalogues or thirty_second_catalogues or thirty_first_catalogues or thirtieth_catalogues
                    or twenty_ninth_catalogues or twenty_eighth_catalogues
                    or twenty_sixth_catalogues or twenty_fifth_catalogues
@@ -1803,6 +1811,84 @@ def _revalidate_seventeenth_retirement(retirement, previous, successor_bank=None
 
 def _revalidate_eighteenth_retirement(retirement, previous, successor_bank=None, successor=None):
     return _revalidate_oci_retirement(retirement, previous, successor_bank, successor, bound_exit=True)
+
+
+def _revalidate_fortieth_retirement(receipt, successor_bank, successor):
+    """Revalidate the separate retirement of the exact failed C39 VM."""
+    from . import startup_retirement
+
+    retirement = receipt["retirement"]
+    reference, bank = retirement["original_bootstrap"], retirement["original_bank"]
+    original = retirement["original_record"]
+    old = load_bootstrap(reference["path"], reference["sha256"])
+    previous = _continuation_receipt(old.value)
+    require(old.file_stamp[:2] == (reference["device"], reference["inode"])
+            and old.value["ledger_path"] == bank["path"] != successor_bank
+            and previous is not None and previous[0]["schema"] == 39
+            and previous[1] == receipt["previous_qualification"], "continuation-fortieth-preserved-bootstrap")
+    caller = previous[0]["successor"]
+    source, reusable, run, job = (operating_cells.FORTIETH_MAIN, operating_cells.THIRTY_NINTH_SUCCESSOR_REUSABLE,
+                                  operating_cells.FORTIETH_RUN, operating_cells.FORTIETH_CHECKS[0])
+    require((caller["source_sha"], caller["reusable_sha"], caller["run_id"], caller["run_attempt"])
+            == (source, reusable, run, 1), "continuation-fortieth-original-run")
+    _, configuration, sealed = _retired_original_entries(
+        old, retirement["entries"], source, reusable, run, job, revalidating=True)
+    registry = policy_registry.load_registry(configuration.registry_path, configuration.registry_sha256)
+    selector = policy_registry.profile_selector("heavy", "keycloak-heavy", "ubuntu-24.04")
+    selected = registry.select(selector)
+    require(sealed["invocation"]["selector"] == selector and selected.ledger_path == bank["path"],
+            "continuation-fortieth-original-selector")
+    lease = original["lease_id"]
+    with ledger._observe_historical_bank(bank["path"], bank["device"], bank["inode"]), ledger.Ledger(bank["path"]) as store:
+        if successor_bank is not None:
+            fd = installation._open_directory(successor_bank)
+            try:
+                info = os.fstat(fd)
+                require((info.st_dev, info.st_ino) != (bank["device"], bank["inode"]), "continuation-fortieth-bank-alias")
+            finally:
+                os.close(fd)
+        proof, _, stamp = installation._file(str(store.path / "state.json"), MAX_POLICY, private=True)
+        require(proof.sha256 == bank["state_file_sha256"] and store.lease_ids() == (lease,)
+                and bank["state_file_identity"] == {"device": proof.device, "inode": proof.inode, "stamp": list(stamp)},
+                "continuation-fortieth-original-bank")
+        record = store.read(lease)
+        terminal = record["native_terminal"]
+        require(ledger.digest(record) == original["sha256"]
+                and (terminal["run_id"], terminal["job_id"], terminal["conclusion"]) == (run, job, "failure")
+                and store.read_policy(record["policy_sha256"])["retention_seconds"] == 0,
+                "continuation-fortieth-original-record")
+        unfinished = [(key, row["operation"], row["state"]) for key, row in record["effects"].items()
+                      if row["state"] != "verified"]
+        renewal = record["effects"][original["fence_intent"]]
+        require(unfinished == [(original["fence_intent"], "fence-renew", "intent")]
+                and "fence_authorization" in renewal and "host_api_authorization" not in renewal
+                and all(sum(row["operation"] == name and row["state"] == "verified"
+                            for row in record["effects"].values()) == 1 for name in ("engine-stop", "fence-disable")),
+                "continuation-fortieth-original-renewal")
+        owner = cell_contract.owned_cell_for_cleanup(registry, selector, store, lease)
+        config, _, _ = preparation._config(configuration.preparation_config_path, configuration.preparation_config_sha256)
+        archive = retirement["archive"]
+        path = startup_retirement._post_engine_archive_path(owner)
+        require(str(path) == archive["path"], "continuation-fortieth-original-archive")
+        with startup_retirement._post_engine_evidence_quota(config, path):
+            startup_retirement._read_post_engine_archive(store, lease, archive["sha256"], path)
+        for journal in retirement["journals"].values():
+            directory = Path(journal["path"])
+            require(directory.parent == Path(old.path).parent, "continuation-fortieth-journal-path")
+            fd = installation._open_directory(str(directory))
+            try:
+                expected = journal["members"]
+                require(set(expected) == run_intake._entries(fd), "continuation-fortieth-journal-inventory")
+                for leaf, digest in expected.items():
+                    item, raw, _ = installation._file(str(directory / leaf), 32768, private=True, keep=True)
+                    require(item.sha256 == digest and raw == ledger.canonical(identity.decode_json(raw)) + b"\n",
+                            "continuation-fortieth-journal-drift")
+                require(set(expected) == run_intake._entries(fd), "continuation-fortieth-journal-inventory")
+            finally:
+                os.close(fd)
+        fence = record["effects"][owner.creators["fence-create"]["id"]]["fence"]
+        _twenty_ninth_resources_absent(configuration, selected, lease, record, fence, successor_bank, successor)
+        require(store.read(lease) == record, "continuation-fortieth-original-drift")
 
 
 def _revalidate_twenty_ninth_retirement(receipt, successor_bank, successor=None):
@@ -2585,6 +2671,10 @@ def _revalidate_thirtieth_intake_prefix(prefix):
 def _continuation_native_histories(get, descriptor, receipt, *, allow_resume=None):
     """Join independent reads. Resume one transient family within the same proof."""
     generation = descriptor["schema"]
+    fortieth = receipt if generation == 40 else None
+    if fortieth is not None:
+        receipt = fortieth["previous_qualification"]
+        generation = 39
     thirty_ninth = receipt if generation == 39 else None
     if thirty_ninth is not None:
         receipt = thirty_ninth["previous_qualification"]
@@ -2826,6 +2916,9 @@ def _continuation_native_histories(get, descriptor, receipt, *, allow_resume=Non
     if thirty_ninth is not None:
         families.append((_continuation_thirty_ninth_native, {}, thirty_ninth["native_thirty_ninth"],
                          "continuation-thirty-ninth-native-drift"))
+    if fortieth is not None:
+        families.append((_continuation_fortieth_native, {}, fortieth["native_fortieth"],
+                         "continuation-fortieth-native-drift"))
     with ThreadPoolExecutor(max_workers=4) as executor:
         # The ninth family has ten dependent reads. Start it in the first
         # batch while retaining the four-reader limit and validation order.
@@ -2875,7 +2968,7 @@ def _native(connected, selected, nonce, token, api_token, *, check_origin=True, 
         base = selected.bootstrap.value["source_identity"]
         require(worker.runner_id == base["runner_id"] and worker.uid == base["service_uid"], "bootstrap-native-worker")
         continuation = selected.bootstrap.value.get("operating_continuation") or {}
-        queue_deadline = history_resume_until if continuation.get("schema") in {35, 36, 37, 38, 39} else None
+        queue_deadline = history_resume_until if continuation.get("schema") in {35, 36, 37, 38, 39, 40} else None
         who, workflow = identity.verify_github_workflow_assignment(token, selected.identity, audience=ledger.AUDIENCE + nonce,
             peer_uid=worker.uid, access_token=api_token, clock=time.time, queued_parent_retry_until=queue_deadline)
         reader = identity.HTTPSReader()
@@ -2982,7 +3075,7 @@ def verify_bootstrap_native(connected, bootstrap, selector, nonce, token, api_to
         # observer also starts with private reads, then checks the full host
         # after catalogue resolution and again before returning a receipt.
         continuation = bootstrap.value.get("operating_continuation") or {}
-        private_observation = purpose == "observer" and continuation.get("schema") == 39
+        private_observation = purpose == "observer" and continuation.get("schema") in {39, 40}
         worker, who, controls, started = _native(connected, selected, nonce, token, api_token,
             check_host_resources=not (split_intake or private_observation), history_resume_until=challenge["expires_at"])
         require(worker == before, "bootstrap-native-drift")
@@ -3264,7 +3357,7 @@ def _current_configuration_catalogue(bootstrap, root, *, check_origin_before_rea
             retired = receipt["catalogues"]["native_run_configuration_catalogue"]
         elif descriptor["schema"] == 10:
             retired = receipt["previous_qualification"]["retirement"]["catalogues"]["native_run_configuration_catalogue"]
-        elif descriptor["schema"] in {5, 6, 9, 11, 12, 13, 14, 15, 17, 18, 19, 21, 22, 23, 24, 25, 26, 28, 29, 30, 31, 33, 34, 35, 36, 37, 38}:
+        elif descriptor["schema"] in {5, 6, 9, 11, 12, 13, 14, 15, 17, 18, 19, 21, 22, 23, 24, 25, 26, 28, 29, 30, 31, 33, 34, 35, 36, 37, 38, 40}:
             retired = receipt["retirement"]["catalogues"]["native_run_configuration_catalogue"]
         elif descriptor["schema"] == 27:
             retired = receipt["previous_qualification"]["retirement"]["catalogues"]["native_run_configuration_catalogue"]
@@ -3319,7 +3412,7 @@ def _find_existing_configuration(bootstrap, selector, observer_proof, *, purpose
         found = []
         who = observer_proof.identity
         continuation = bootstrap.value.get("operating_continuation") or {}
-        private_observation = purpose == "observer" and continuation.get("schema") == 39
+        private_observation = purpose == "observer" and continuation.get("schema") in {39, 40}
         for result, receipt in _current_configuration_catalogue(bootstrap, root,
                 check_origin_before_read=not private_observation):
             row = receipt["invocation"]
@@ -4341,3 +4434,8 @@ def _continuation_thirty_eighth_native(get):
 def _continuation_thirty_ninth_native(get):
     return _terminal_family(get, operating_cells.THIRTY_NINTH_RUN, operating_cells.THIRTY_NINTH_CHECKS,
                             operating_cells.thirty_ninth_native_projection)
+
+
+def _continuation_fortieth_native(get):
+    return _terminal_family(get, operating_cells.FORTIETH_RUN, operating_cells.FORTIETH_CHECKS,
+                            operating_cells.fortieth_native_projection)

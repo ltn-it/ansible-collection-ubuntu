@@ -118,6 +118,8 @@ def continuation_origin():
 
 
 def validate_continuation_descriptor(value, workflow_sha256, reusable_sha):
+    if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 40:
+        return _validate_fortieth_descriptor(value, workflow_sha256, reusable_sha)
     if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 39:
         return _validate_thirty_ninth_descriptor(value, workflow_sha256, reusable_sha)
     """Pure exact descriptor shape; Root file/native/absence proofs are separate."""
@@ -289,6 +291,8 @@ ORIGIN_NO_INTAKE = "6019bd8ca2ee3b2784ed90a9c759a7585170a8e385f259e1f4727b308355
 
 
 def validate_continuation_qualification(value):
+    if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 40:
+        return _validate_fortieth_qualification(value)
     if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 39:
         return _validate_thirty_ninth_qualification(value)
     """Root-private historical evidence only, never current native authority."""
@@ -3682,3 +3686,53 @@ def _validate_thirty_ninth_qualification(value):
             and PurePosixPath(bootstrap["path"]).parent == PurePosixPath(bank["path"]).parent,
             "continuation-thirty-ninth-original-locators")
     return identities
+
+
+FORTIETH_MAIN = "2db7fb14e69b76643e166f38682c70a63d8e9d3f"
+FORTIETH_RUN = 46468601804
+FORTIETH_CHECKS = (142032758682, 142045193488)
+FORTIETH_GRAPH = "c57cffea3649ccd9dc2aef6ff860801b8f34ef732ec281b1bca3d688837f15b1"
+FORTIETH_BOOTSTRAP = "ad09fc9e724d0d82290c2edb0a582ada4e60e4a28c9e6e88e7aa2fae14bf3d63"
+FORTIETH_QUALIFICATION = "6f93075b6e5da0ca1be5393427699788893cfdb618d297938dbf972aa32a0589"
+FORTIETH_LEASE = "5f98b063f09a042078409d175f7e969b"
+FORTIETH_REASON = "terminal-original-vm-failure-after-host-fence-with-separate-retirement"
+
+
+def fortieth_native_projection(run, inventory, checks):
+    return _terminal_native_projection(run, inventory, checks, THIRTY_NINTH_SUCCESSOR_REUSABLE,
+                                       FORTIETH_GRAPH, FORTIETH_CHECKS, FORTIETH_MAIN)
+
+
+def _validate_fortieth_qualification(value):
+    engine_policy._keys(value, {"schema", "purpose", "native_fortieth", "previous_qualification", "retirement"})
+    require(value["purpose"] == FORTIETH_REASON and ledger.digest(value) == FORTIETH_QUALIFICATION
+            and ledger.digest(value["native_fortieth"]) == FORTIETH_GRAPH, "continuation-fortieth-history")
+    previous = value["previous_qualification"]
+    require(previous["schema"] == 39, "continuation-fortieth-previous-schema")
+    identities = _validate_thirty_ninth_qualification(previous)
+    retirement = engine_policy._keys(value["retirement"], {"original_bootstrap", "original_bank", "original_record",
+                                                          "entries", "catalogues", "archive", "journals"})
+    require(retirement["original_bootstrap"]["sha256"] == FORTIETH_BOOTSTRAP
+            and retirement["original_record"]["lease_id"] == FORTIETH_LEASE,
+            "continuation-fortieth-original-scope")
+    _validate_closed_vm_catalogues(retirement, previous["catalogues"])
+    return identities
+
+
+FORTIETH_SUCCESSOR_REUSABLE = "ffe0b95fbe55e007bbf26c5f1ed1e8d056999b94"
+FORTIETH_SUCCESSOR_WORKFLOW = "738bcc7001d5b730f9860a00f7c8e11a53d4c85ef285c216cdfb9c3efb7b802b"
+
+
+def _validate_fortieth_descriptor(value, workflow_sha256, reusable_sha):
+    engine_policy._keys(value, {"schema", "reason", "qualification", "successor"})
+    ref = engine_policy._keys(value["qualification"], {"path", "sha256"})
+    engine_policy._path(ref["path"])
+    require(value["reason"] == FORTIETH_REASON and ref["sha256"] == FORTIETH_QUALIFICATION,
+            "continuation-fortieth-qualification")
+    successor = value["successor"]
+    _validate_pinned_operating_successor(successor, workflow_sha256, reusable_sha,
+        first_parent=FORTIETH_MAIN, expected_workflow=FORTIETH_SUCCESSOR_WORKFLOW,
+        expected_reusable=FORTIETH_SUCCESSOR_REUSABLE, reason="continuation-fortieth-successor")
+    require(successor["source_sha"] != FORTIETH_MAIN and successor["run_id"] > FORTIETH_RUN,
+            "continuation-fortieth-replay")
+    return value

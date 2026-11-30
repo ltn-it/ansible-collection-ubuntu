@@ -49,14 +49,17 @@ _DIAGNOSTIC_STAGES = frozenset({
     "native-current", "native-histories", "intake-stage", "intake-discovery",
     "snapshot-acquisition", "snapshot-readback", "observer", "observer-lookup",
     "observer-native", "runtime-selected", "continuation-origin", "continuation-commit",
-    "namespace-census", "collector-finish", "fence-create", "engine-spawn", "runtime-native-heartbeat",
+    "namespace-census", "collector-finish", "fence-create", "host-api-grant", "engine-spawn", "runtime-native-heartbeat",
     "runtime-native-heartbeat-finish", "runtime-native-heartbeat-consume", "runtime-heartbeat-refresh",
     "runtime-ledger-open", "runtime-challenge-issue",
 })
 _DIAGNOSTIC_REASONS = frozenset({
+    "host-api-authorization-budget", "host-api-authorization-drift", "host-api-baseline-handle-drift",
     "host-api-baseline-busy", "host-api-baseline-not-empty", "host-api-creator-drift",
     "host-api-creator-unbound", "host-api-endpoint-binding", "host-api-endpoint-not-local",
     "host-api-host-namespace-drift", "host-api-kernel-slot-busy", "host-api-policy-drift",
+    "host-api-grant-not-live", "host-api-paired-namespace-not-live", "host-api-grant-replay",
+    "invalid-host-api-authorization", "fence-authorization-expired",
     "fence-command-failed", "fence-command-timeout", "fence-worker-not-live",
     "fence-proc-acquire-unstable", "fence-proc-bounds", "fence-pidfd-getfd",
     "dead-or-invalid-process", "invalid-proc-stat", "invalid-proc-file", "proc-read-limit",
