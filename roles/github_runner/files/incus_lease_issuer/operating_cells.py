@@ -123,6 +123,8 @@ def validate_continuation_descriptor(value, workflow_sha256, reusable_sha):
         return _validate_thirty_third_descriptor(value, workflow_sha256, reusable_sha)
     if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 34:
         return _validate_thirty_fourth_descriptor(value, workflow_sha256, reusable_sha)
+    if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 38:
+        return _validate_thirty_eighth_descriptor(value, workflow_sha256, reusable_sha)
     if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 37:
         return _validate_thirty_seventh_descriptor(value, workflow_sha256, reusable_sha)
     if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 36:
@@ -228,7 +230,7 @@ def validate_continuation_commit(commit_native, value, caller_sha, run_id, reusa
                     27: TWENTY_SEVENTH_MAIN, 28: TWENTY_EIGHTH_MAIN, 29: TWENTY_NINTH_MAIN,
                     30: THIRTIETH_MAIN, 31: THIRTY_FIRST_MAIN, 32: THIRTY_SECOND_MAIN, 33: THIRTY_THIRD_MAIN,
                     34: THIRTY_FOURTH_MAIN, 35: THIRTY_FIFTH_MAIN, 36: THIRTY_SIXTH_MAIN,
-                    37: THIRTY_SEVENTH_MAIN}
+                    37: THIRTY_SEVENTH_MAIN, 38: THIRTY_EIGHTH_MAIN}
     require(type(parents) is list and 1 <= len(parents) <= 2
             and all(type(p) is dict and type(p.get("sha")) is str and re.fullmatch("[0-9a-f]{40}", p["sha"])
                     for p in parents) and parents[0]["sha"] == predecessors[value["schema"]]
@@ -290,6 +292,8 @@ def validate_continuation_qualification(value):
         return _validate_thirty_third_qualification(value)
     if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 34:
         return _validate_thirty_fourth_qualification(value)
+    if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 38:
+        return _validate_thirty_eighth_qualification(value)
     if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 37:
         return _validate_thirty_seventh_qualification(value)
     if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 36:
@@ -3562,4 +3566,66 @@ def _validate_thirty_seventh_qualification(value):
             "continuation-thirty-seventh-original-locators")
     require(retired["catalogues"] == previous["retirement"]["catalogues"],
             "continuation-thirty-seventh-no-native-intake")
+    return identities
+
+
+THIRTY_EIGHTH_MAIN = "de0b7d70ddc9f365d1b875dcdaa9370e764c84c1"
+THIRTY_EIGHTH_RUN = 46325136298
+THIRTY_EIGHTH_CHECKS = (141544127832, 141550368205)
+THIRTY_EIGHTH_GRAPH = "ada745bb20b6fbc580dc81ce6823716cdb3ca8b8052e79d348ac76a82b924aa9"
+THIRTY_EIGHTH_BOOTSTRAP = "0738f4252a5093a88b62e691a6b1cd4e1ae61b47bbc5a02a7c72fa65f2fd646c"
+THIRTY_EIGHTH_LEASE = "0a1036d5f8898b70c0d2903751219795"
+THIRTY_EIGHTH_CLOSED_RECORD = "90451300b429ce4effa2444be1e42778e7f15fcceb213e7977984edf91cc3a20"
+THIRTY_EIGHTH_ARCHIVE = "1e84a14d784f2aa1e3127a605fe980cabd670b28e71d36eb32a3ff50e1be8d3b"
+THIRTY_EIGHTH_TERMINAL = "24c0cf137430f889b035e98a089c8e1f96e6e92d4b3d6694a4fc14702a3c4cbc"
+THIRTY_EIGHTH_QUALIFICATION = "781550c25dab4039e9385acc8d542c9c4446222e41e1a558385235aea3bca57e"
+THIRTY_EIGHTH_REASON = "terminal-original-push-after-native-vm-cleanup"
+THIRTY_EIGHTH_SUCCESSOR_REUSABLE = "d9b9aede8a89ce3eb1537b01ffd62972e1226280"
+THIRTY_EIGHTH_SUCCESSOR_WORKFLOW = "aa38b1c49ba8afd784eacedda2d04a9fb3fd41fa6ed79ccabf8b8ea911b72e05"
+
+
+def thirty_eighth_native_projection(run, inventory, checks):
+    return _terminal_native_projection(run, inventory, checks, THIRTY_SEVENTH_SUCCESSOR_REUSABLE,
+                                       THIRTY_EIGHTH_GRAPH, THIRTY_EIGHTH_CHECKS, THIRTY_EIGHTH_MAIN)
+
+
+def _validate_thirty_eighth_descriptor(value, workflow_sha256, reusable_sha):
+    cell_contract._commit(THIRTY_EIGHTH_SUCCESSOR_REUSABLE)
+    engine_policy._hash(THIRTY_EIGHTH_SUCCESSOR_WORKFLOW)
+    engine_policy._keys(value, {"schema", "reason", "qualification", "successor"})
+    ref = engine_policy._keys(value["qualification"], {"path", "sha256"})
+    engine_policy._path(ref["path"])
+    require(value["reason"] == THIRTY_EIGHTH_REASON and ref["sha256"] == THIRTY_EIGHTH_QUALIFICATION,
+            "continuation-thirty-eighth-qualification")
+    successor = value["successor"]
+    _validate_pinned_operating_successor(successor, workflow_sha256, reusable_sha,
+        first_parent=THIRTY_EIGHTH_MAIN, expected_workflow=THIRTY_EIGHTH_SUCCESSOR_WORKFLOW,
+        expected_reusable=THIRTY_EIGHTH_SUCCESSOR_REUSABLE, reason="continuation-thirty-eighth-successor")
+    require(successor["source_sha"] != THIRTY_EIGHTH_MAIN and successor["run_id"] > THIRTY_EIGHTH_RUN,
+            "continuation-thirty-eighth-replay")
+    return value
+
+
+def _validate_thirty_eighth_qualification(value):
+    engine_policy._keys(value, {"schema", "purpose", "native_thirty_eighth", "previous_qualification", "retirement"})
+    require(value["purpose"] == THIRTY_EIGHTH_REASON and ledger.digest(value) == THIRTY_EIGHTH_QUALIFICATION
+            and ledger.digest(value["native_thirty_eighth"]) == THIRTY_EIGHTH_GRAPH,
+            "continuation-thirty-eighth-history")
+    previous = value["previous_qualification"]
+    require(previous["schema"] == 37, "continuation-thirty-eighth-previous-schema")
+    identities = _validate_thirty_seventh_qualification(previous)
+    retired = engine_policy._keys(value["retirement"], {"original_bootstrap", "original_bank",
+                                                        "closed_record_sha256", "entries", "catalogues"})
+    bootstrap = engine_policy._keys(retired["original_bootstrap"], {"path", "sha256", "device", "inode"})
+    bank = engine_policy._keys(retired["original_bank"], {"path", "device", "inode", "state_file_sha256"})
+    for locator in (bootstrap, bank):
+        engine_policy._path(locator["path"])
+        for coordinate in ("device", "inode"):
+            engine_policy._integer(locator[coordinate], 1, 2**63 - 1)
+    engine_policy._hash(bank["state_file_sha256"])
+    require(bootstrap["sha256"] == THIRTY_EIGHTH_BOOTSTRAP
+            and retired["closed_record_sha256"] == THIRTY_EIGHTH_CLOSED_RECORD
+            and PurePosixPath(bootstrap["path"]).parent == PurePosixPath(bank["path"]).parent,
+            "continuation-thirty-eighth-original-locators")
+    _validate_closed_vm_catalogues(retired, previous["retirement"]["catalogues"])
     return identities
