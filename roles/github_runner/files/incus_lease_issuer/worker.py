@@ -26,6 +26,7 @@ MAX_ARG_BYTES = 8192
 MAX_SNAPSHOTS = 4096
 MAX_DEPTH = 64
 LIVE_STATES = frozenset("RSDTtWPI")
+TERMINAL_STATES = frozenset("ZX")
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
 
 
@@ -55,7 +56,7 @@ class ProcStat:
     start_ticks: int
 
 
-def parse_proc_stat(raw: bytes) -> ProcStat:
+def parse_proc_stat(raw: bytes, *, allow_terminal=False) -> ProcStat:
     """Bounded /proc/PID/stat parser: comm is not a whitespace-delimited field.
 
     After the final closing comm delimiter, the tail starts at field3. PPID is
@@ -78,7 +79,8 @@ def parse_proc_stat(raw: bytes) -> ProcStat:
     require(0 < len(comm) <= 256 and positive(pid), "invalid-proc-stat")
     tail = text[closing + 2:].split(" ")
     require(20 <= len(tail) <= 64 and all(tail), "invalid-proc-stat")
-    require(len(tail[0]) == 1 and tail[0] in LIVE_STATES, "dead-or-invalid-process")
+    states = LIVE_STATES | TERMINAL_STATES if allow_terminal else LIVE_STATES
+    require(tail[0] in states, "dead-or-invalid-process")
     require(all(re.fullmatch(r"-?(?:0|[1-9][0-9]{0,19})", part) for part in tail[1:]),
             "invalid-proc-stat")
     ppid, start = decimal(tail[1], zero=True), decimal(tail[19])

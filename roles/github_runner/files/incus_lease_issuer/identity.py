@@ -59,6 +59,8 @@ _DIAGNOSTIC_REASONS = frozenset({
     "host-api-host-namespace-drift", "host-api-kernel-slot-busy", "host-api-policy-drift",
     "fence-command-failed", "fence-command-timeout", "fence-worker-not-live",
     "fence-proc-acquire-unstable", "fence-proc-bounds", "fence-pidfd-getfd",
+    "dead-or-invalid-process", "invalid-proc-stat", "invalid-proc-file", "proc-read-limit",
+    "fence-proc-tasks", "fence-proc-terminal-group-unproven", "cleanup-consumers-fd-table-unavailable",
     "fence-namespace-task-live", "fence-namespace-fd-live", "fence-namespace-socket-live",
     "fence-socket-namespace-unavailable", "fence-socket-namespace-type", "fence-socket-cookie",
     "fence-thread-file-table-observation", "fence-thread-private-fds-live", "fence-thread-fd-table-changed",

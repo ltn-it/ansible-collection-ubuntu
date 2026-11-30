@@ -145,7 +145,7 @@ def load_bootstrap(path, expected_sha256, *, heartbeat=False):
                         runtime["initial_transition_timeout_seconds"])
     runtime_rpc._validate_early_renewal(runtime)
     continuation = value.get("operating_continuation")
-    if type(continuation) is dict and continuation.get("schema") in {25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37}:
+    if type(continuation) is dict and continuation.get("schema") in {25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38}:
         require(runtime.get("renewal_lead_seconds") == runtime_rpc.EARLY_RENEWAL_LEAD_SECONDS,
                 "bootstrap-twenty-fifth-renewal-policy")
     require(type(runtime["capture"]) is dict, "bootstrap-runtime-capture")
@@ -289,7 +289,9 @@ def _continuation_receipt(value):
     receipt = identity.decode_json(raw)
     require(raw == ledger.canonical(receipt), "continuation-qualification-canonical")
     require(type(receipt) is dict, "continuation-qualification-object")
-    if descriptor["schema"] == 37 or receipt.get("schema") == 37:
+    if descriptor["schema"] == 38 or receipt.get("schema") == 38:
+        require(descriptor["schema"] == receipt.get("schema") == 38, "continuation-thirty-eighth-receipt-kind")
+    elif descriptor["schema"] == 37 or receipt.get("schema") == 37:
         require(descriptor["schema"] == receipt.get("schema") == 37, "continuation-thirty-seventh-receipt-kind")
     elif descriptor["schema"] == 36 or receipt.get("schema") == 36:
         require(descriptor["schema"] == receipt.get("schema") == 36, "continuation-thirty-sixth-receipt-kind")
@@ -850,6 +852,7 @@ def _continuation_origin_observations(bootstrap, qualified):
     schema = descriptor["schema"]
     previous_bank = None
     retirement = None
+    thirty_eighth_catalogues = None
     thirty_sixth_catalogues = None
     thirty_fourth_catalogues = None
     thirty_third_catalogues = None
@@ -872,6 +875,12 @@ def _continuation_origin_observations(bootstrap, qualified):
     fourteenth_catalogues = None
     thirteenth_catalogues = None
     twelfth_catalogues = None
+    if schema == 38:
+        _revalidate_closed_vm(receipt["retirement"], receipt["previous_qualification"],
+                              bootstrap.value["ledger_path"], descriptor["successor"], native_cleanup=True)
+        thirty_eighth_catalogues = receipt["retirement"]["catalogues"]
+        receipt = receipt["previous_qualification"]
+        schema = 37
     if schema == 37:
         retired = receipt["retirement"]
         origin = {"previous_bootstrap": retired["original_bootstrap"], "previous_bank": retired["original_bank"],
@@ -1046,7 +1055,8 @@ def _continuation_origin_observations(bootstrap, qualified):
                         revalidating=True, defer_catalogues=True,
                         successor=descriptor["successor"]) == receipt["retirement"],
                     "continuation-ninth-retired-partial-drift")
-        retired = (thirty_sixth_catalogues or thirty_fourth_catalogues or thirty_third_catalogues or thirty_second_catalogues or thirty_first_catalogues or thirtieth_catalogues
+        retired = (thirty_eighth_catalogues or thirty_sixth_catalogues
+                   or thirty_fourth_catalogues or thirty_third_catalogues or thirty_second_catalogues or thirty_first_catalogues or thirtieth_catalogues
                    or twenty_ninth_catalogues or twenty_eighth_catalogues
                    or twenty_sixth_catalogues or twenty_fifth_catalogues
                    or twenty_fourth_catalogues or twenty_third_catalogues
@@ -1107,7 +1117,13 @@ def _revalidate_closed_vm(retirement, previous, successor_bank, successor, *, na
     from . import cleanup_storage, engine_executor, incus_admin, incus_mutation, network_fence, startup_retirement
 
     constants = operating_cells
-    if native_cleanup and previous["schema"] == 33:
+    if native_cleanup and previous["schema"] == 37:
+        bootstrap_sha, generation = constants.THIRTY_EIGHTH_BOOTSTRAP, 37
+        source, run_id, reusable, job = (constants.THIRTY_EIGHTH_MAIN, constants.THIRTY_EIGHTH_RUN,
+                                        constants.THIRTY_SEVENTH_SUCCESSOR_REUSABLE, constants.THIRTY_EIGHTH_CHECKS[0])
+        lease_id, archive_sha = constants.THIRTY_EIGHTH_LEASE, constants.THIRTY_EIGHTH_ARCHIVE
+        native_terminal_sha = constants.THIRTY_EIGHTH_TERMINAL
+    elif native_cleanup and previous["schema"] == 33:
         bootstrap_sha, generation = constants.THIRTY_FOURTH_BOOTSTRAP, 33
         source, run_id, reusable, job = (constants.THIRTY_FOURTH_MAIN, constants.THIRTY_FOURTH_RUN,
                                         constants.THIRTY_THIRD_SUCCESSOR_REUSABLE, constants.THIRTY_FOURTH_CHECKS[0])
@@ -2558,6 +2574,10 @@ def _revalidate_thirtieth_intake_prefix(prefix):
 def _continuation_native_histories(get, descriptor, receipt, *, allow_resume=None):
     """Join independent reads. Resume one transient family within the same proof."""
     generation = descriptor["schema"]
+    thirty_eighth = receipt if generation == 38 else None
+    if thirty_eighth is not None:
+        receipt = thirty_eighth["previous_qualification"]
+        generation = 37
     thirty_seventh = receipt if generation == 37 else None
     if thirty_seventh is not None:
         receipt = thirty_seventh["previous_qualification"]
@@ -2785,6 +2805,9 @@ def _continuation_native_histories(get, descriptor, receipt, *, allow_resume=Non
     if thirty_seventh is not None:
         families.append((_continuation_thirty_seventh_native, {}, thirty_seventh["native_thirty_seventh"],
                          "continuation-thirty-seventh-native-drift"))
+    if thirty_eighth is not None:
+        families.append((_continuation_thirty_eighth_native, {}, thirty_eighth["native_thirty_eighth"],
+                         "continuation-thirty-eighth-native-drift"))
     with ThreadPoolExecutor(max_workers=4) as executor:
         # The ninth family has ten dependent reads. Start it in the first
         # batch while retaining the four-reader limit and validation order.
@@ -2834,7 +2857,7 @@ def _native(connected, selected, nonce, token, api_token, *, check_origin=True, 
         base = selected.bootstrap.value["source_identity"]
         require(worker.runner_id == base["runner_id"] and worker.uid == base["service_uid"], "bootstrap-native-worker")
         continuation = selected.bootstrap.value.get("operating_continuation") or {}
-        queue_deadline = history_resume_until if continuation.get("schema") in {35, 36, 37} else None
+        queue_deadline = history_resume_until if continuation.get("schema") in {35, 36, 37, 38} else None
         who, workflow = identity.verify_github_workflow_assignment(token, selected.identity, audience=ledger.AUDIENCE + nonce,
             peer_uid=worker.uid, access_token=api_token, clock=time.time, queued_parent_retry_until=queue_deadline)
         reader = identity.HTTPSReader()
@@ -3215,7 +3238,7 @@ def _current_configuration_catalogue(bootstrap, root, *, check_origin_before_rea
             retired = receipt["catalogues"]["native_run_configuration_catalogue"]
         elif descriptor["schema"] == 10:
             retired = receipt["previous_qualification"]["retirement"]["catalogues"]["native_run_configuration_catalogue"]
-        elif descriptor["schema"] in {5, 6, 9, 11, 12, 13, 14, 15, 17, 18, 19, 21, 22, 23, 24, 25, 26, 28, 29, 30, 31, 33, 34, 35, 36, 37}:
+        elif descriptor["schema"] in {5, 6, 9, 11, 12, 13, 14, 15, 17, 18, 19, 21, 22, 23, 24, 25, 26, 28, 29, 30, 31, 33, 34, 35, 36, 37, 38}:
             retired = receipt["retirement"]["catalogues"]["native_run_configuration_catalogue"]
         elif descriptor["schema"] == 27:
             retired = receipt["previous_qualification"]["retirement"]["catalogues"]["native_run_configuration_catalogue"]
@@ -4279,3 +4302,8 @@ def _continuation_thirty_sixth_native(get):
 def _continuation_thirty_seventh_native(get):
     return _terminal_family(get, operating_cells.THIRTY_SEVENTH_RUN, operating_cells.THIRTY_SEVENTH_CHECKS,
                             operating_cells.thirty_seventh_native_projection)
+
+
+def _continuation_thirty_eighth_native(get):
+    return _terminal_family(get, operating_cells.THIRTY_EIGHTH_RUN, operating_cells.THIRTY_EIGHTH_CHECKS,
+                            operating_cells.thirty_eighth_native_projection)
