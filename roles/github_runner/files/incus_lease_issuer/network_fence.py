@@ -1000,7 +1000,9 @@ def _check_terminal_group(process, pidfd, before):
     """Only the default group PIDFD can establish whole-group exit."""
     require(bool(select.select([pidfd], [], [], 0)[0]), "fence-proc-terminal-group-unproven")
     after = _process_stat(process, before.pid, allow_terminal=True)
-    require(after == before and os.path.samestat(os.fstat(process), os.stat(f"/proc/{before.pid}"))
+    same_process = (after.pid, after.start_ticks) == (before.pid, before.start_ticks)
+    require(same_process and after.state in kernel.worker.TERMINAL_STATES
+            and os.path.samestat(os.fstat(process), os.stat(f"/proc/{before.pid}"))
             and bool(select.select([pidfd], [], [], 0)[0]), "fence-proc-terminal-group-unproven")
 
 

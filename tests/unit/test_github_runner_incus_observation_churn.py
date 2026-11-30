@@ -158,6 +158,23 @@ class TerminalProcessCensusTests(unittest.TestCase):
         named.assert_called_once_with("/proc/702")
         self.assertEqual(poll.call_args_list, [mock.call([9], [], [], 0)] * 2)
 
+    def test_reparented_terminal_group_preserves_the_pinned_identity(self):
+        after = network_fence.kernel.worker.ProcStat(702, "child", "Z", 42, 19374)
+        with mock.patch.object(network_fence, "_process_stat", return_value=after), \
+             mock.patch.object(network_fence.select, "select", return_value=([9], [], [])), \
+             mock.patch.object(os, "fstat", return_value=self.stamp), \
+             mock.patch.object(os, "stat", return_value=self.stamp):
+            network_fence._check_terminal_group(8, 9, self.before)
+
+    def test_same_identity_with_a_live_state_cannot_confirm_group_exit(self):
+        after = network_fence.kernel.worker.ProcStat(702, "child", "S", 1, 19374)
+        with mock.patch.object(network_fence, "_process_stat", return_value=after), \
+             mock.patch.object(network_fence.select, "select", return_value=([9], [], [])), \
+             mock.patch.object(os, "fstat", return_value=self.stamp), \
+             mock.patch.object(os, "stat", return_value=self.stamp):
+            with self.assertRaisesRegex(Denied, "^fence-proc-terminal-group-unproven$"):
+                network_fence._check_terminal_group(8, 9, self.before)
+
     @unittest.skipUnless(sys.platform == "linux" and hasattr(os, "pidfd_open"), "requires Linux pidfds")
     def test_unreaped_group_does_not_invalidate_initial_scan(self):
         with subprocess.Popen([sys.executable, "-c", "pass"]) as child:
