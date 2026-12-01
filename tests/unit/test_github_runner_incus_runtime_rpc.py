@@ -327,6 +327,87 @@ class RootRuntimeTests(unittest.TestCase):
         self.assertEqual(result["disposition"], "denied-before-intent")
         self.assertEqual((self.store.path / "state.json").read_bytes(), original)
 
+    def _heartbeat_with_pre_consume_lock(self, *, release, expire=False):
+        self.value["authentication_timeout_seconds"] = 20
+        self.seal()
+        before = self.store.read(self.lease)
+        lock_path = self.store.path / "lock"
+        lock_identity = lock_path.stat()
+        flock = fcntl.flock
+        finish = runtime_rpc.admission._finish_runtime_heartbeat
+        proofs, conflicts = [], []
+        mock_time = mock.Mock(wraps=time)
+        mock_time.monotonic.side_effect = (
+            lambda: proofs[0].until if expire and conflicts else time.monotonic()
+        )
+
+        with lock_path.open("rb") as owner:
+            def hold_after_finish(*args):
+                proof = finish(*args)
+                proofs.append(proof)
+                flock(owner, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                return proof
+
+            def observe(fd, flags):
+                try:
+                    return flock(fd, flags)
+                except BlockingIOError:
+                    if proofs and flags == fcntl.LOCK_EX | fcntl.LOCK_NB and os.path.samestat(
+                        lock_identity, os.fstat(fd)
+                    ):
+                        conflicts.append(flags)
+                        if release:
+                            flock(owner, fcntl.LOCK_UN)
+                    raise
+
+            with (
+                self.fixture.kernel(),
+                mock.patch.object(fcntl, "flock", side_effect=observe),
+                mock.patch.object(runtime_rpc.admission, "time", mock_time),
+                mock.patch.object(runtime_rpc.admission, "_finish_runtime_heartbeat", side_effect=hold_after_finish),
+                mock.patch.object(runtime_rpc.admission, "_consume_runtime_heartbeat",
+                                  wraps=runtime_rpc.admission._consume_runtime_heartbeat) as consume,
+            ):
+                result, replies = self.invoke("heartbeat")
+
+        self.assertEqual(len(proofs), 1)
+        self.assertTrue(conflicts, "the native heartbeat must hit the real exclusive Ledger lock")
+        after = self.store.read(self.lease)
+        self.assertEqual(after["expires_at"], before["expires_at"])
+        return result, replies, before, after, consume.call_count
+
+    def test_heartbeat_recovers_from_short_pre_consume_ledger_lock(self):
+        result, replies, before, after, consumed = self._heartbeat_with_pre_consume_lock(release=True)
+        self.assertEqual([reply["type"] for reply in replies], ["challenge", "result"])
+        self.assertEqual(result["operation"], "heartbeat")
+        self.assertEqual(consumed, 1)
+        self.assertEqual(after["authorizations"][:-1], before["authorizations"])
+        self.assertEqual(len(after["authorizations"]), len(before["authorizations"]) + 1)
+        new_effects = [effect for key, effect in after["effects"].items() if key not in before["effects"]]
+        self.assertCountEqual(
+            [(effect["operation"], effect["state"]) for effect in new_effects],
+            [("context-refresh", "verified"), ("fence-renew", "verified")],
+        )
+        self.assertEqual(len(self.fixture.nft_calls), 1)
+
+    def test_heartbeat_denies_persistent_pre_consume_ledger_lock(self):
+        result, replies, before, after, consumed = self._heartbeat_with_pre_consume_lock(release=False)
+        self.assertEqual([reply["type"] for reply in replies], ["challenge", "failure"])
+        self.assertEqual(result["type"], "failure")
+        self.assertEqual(consumed, 0)
+        self.assertEqual(after, before)
+        self.assertEqual((self.fixture.context / "binding.json").read_bytes(), self.fixture.old_raw)
+        self.assertEqual(self.fixture.nft_calls, [])
+
+    def test_heartbeat_rechecks_proof_expired_during_pre_consume_ledger_lock(self):
+        result, replies, before, after, consumed = self._heartbeat_with_pre_consume_lock(release=True, expire=True)
+        self.assertEqual([reply["type"] for reply in replies], ["challenge", "failure"])
+        self.assertEqual(result["type"], "failure")
+        self.assertEqual(consumed, 1, "an expired proof must be checked under the newly acquired lock")
+        self.assertEqual(after, before)
+        self.assertEqual((self.fixture.context / "binding.json").read_bytes(), self.fixture.old_raw)
+        self.assertEqual(self.fixture.nft_calls, [])
+
     def _invoke_with_post_authorization_lock(self, held, blocked, *, release=True, expire=False):
         self.value["authentication_timeout_seconds"] = 20
         self.seal()

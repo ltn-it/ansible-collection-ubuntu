@@ -566,7 +566,7 @@ class Ledger:
                 pass
 
     @contextlib.contextmanager
-    def _transaction(self, *, read_only=False):
+    def _transaction(self, *, read_only=False, lock_wait=None):
         require(self.fd >= 0, "ledger-closed")
         info = os.fstat(self.fd)
         self._private(info, directory=True)
@@ -590,13 +590,17 @@ class Ledger:
                 require(os.path.samestat(lock, os.stat("lock", dir_fd=self.fd, follow_symlinks=False)),
                         "ledger-history-lock-drift")
                 return
-            try:
-                # Watchdog reads and historical admission can inspect the
-                # same state together. Only state changes require exclusivity.
-                mode = fcntl.LOCK_SH if read_only else fcntl.LOCK_EX
-                fcntl.flock(fd, mode | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise Denied("ledger-busy") from None
+            # Watchdog reads and historical admission can inspect the same
+            # state together. Only state changes require exclusivity.
+            mode = fcntl.LOCK_SH if read_only else fcntl.LOCK_EX
+            while True:
+                try:
+                    fcntl.flock(fd, mode | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    error = Denied("ledger-busy")
+                    if lock_wait is None or not lock_wait.retry(error):
+                        raise error from None
             state = self._load()
             before = canonical(state)
             yield state
@@ -1112,7 +1116,9 @@ class Ledger:
         """Consume the same-socket proof inside the original ledger transaction."""
         from . import admission, identity
 
-        with self._transaction() as state:
+        # Wait only for lock acquisition. Validate and consume the same
+        # proof once, inside the acquired lock, with the original deadlines.
+        with self._transaction(lock_wait=_ShortLockWait()) as state:
             worker, who = admission._consume_runtime_heartbeat(proof, connected, selected)
             now = self._now()
             require(minimum_validity < who.valid_until - now, "runtime-renewal-budget")
