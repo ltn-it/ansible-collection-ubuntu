@@ -327,6 +327,93 @@ class RootRuntimeTests(unittest.TestCase):
         self.assertEqual(result["disposition"], "denied-before-intent")
         self.assertEqual((self.store.path / "state.json").read_bytes(), original)
 
+    def _invoke_with_post_authorization_lock(self, held, blocked, *, release=True, expire=False):
+        self.value["authentication_timeout_seconds"] = 20
+        self.seal()
+        before = self.store.read(self.lease)
+        lock_path = self.store.path / "lock"
+        lock_identity = lock_path.stat()
+        flock = fcntl.flock
+        commit = ledger.Ledger._commit_runtime_heartbeat
+        now = ledger.Ledger._now
+        blocked_flags = {mode | fcntl.LOCK_NB for mode in blocked}
+        conflicts = []
+        committed = []
+
+        with lock_path.open("rb") as owner:
+            def hold_after_native_commit(store, *args):
+                result = commit(store, *args)
+                committed.append(store.read(self.lease))
+                flock(owner, held | fcntl.LOCK_NB)
+                return result
+
+            def observe(fd, flags):
+                try:
+                    return flock(fd, flags)
+                except BlockingIOError:
+                    if committed and flags in blocked_flags \
+                            and os.path.samestat(lock_identity, os.fstat(fd)):
+                        conflicts.append(flags)
+                        if release:
+                            flock(owner, fcntl.LOCK_UN)
+                    raise
+
+            def current_time(store):
+                if expire and conflicts:
+                    return committed[0]["authorizations"][-1]["valid_until"] - self.value["heartbeat_lead_seconds"]
+                return now(store)
+
+            with self.fixture.kernel(), mock.patch.object(fcntl, "flock", side_effect=observe), \
+                 mock.patch.object(ledger.Ledger, "_now", current_time), \
+                 mock.patch.object(ledger.Ledger, "_commit_runtime_heartbeat", hold_after_native_commit):
+                result, replies = self.invoke("heartbeat")
+
+        self.assertTrue(conflicts, "the real Linux ledger lock must collide after commit")
+        self.assertEqual(len(committed), 1)
+        self.assertEqual(len(committed[0]["authorizations"]), len(before["authorizations"]) + 1)
+        self.assertEqual(committed[0]["effects"], before["effects"])
+        after = self.store.read(self.lease)
+        self.assertEqual(after["authorizations"], committed[0]["authorizations"])
+        self.assertEqual(after["expires_at"], before["expires_at"])
+        return result, replies, before, after
+
+    def _assert_heartbeat_finishes_after_post_authorization_lock(self, held, blocked):
+        result, replies, before, after = self._invoke_with_post_authorization_lock(held, blocked)
+        self.assertEqual([reply["type"] for reply in replies], ["challenge", "result"])
+        self.assertEqual(result["operation"], "heartbeat")
+        new_effects = {key: value for key, value in after["effects"].items() if key not in before["effects"]}
+        self.assertEqual({e["operation"]: e["state"] for e in new_effects.values()},
+                         {"context-refresh": "verified", "fence-renew": "verified"})
+        self.assertEqual(len(new_effects), 2)
+        self.assertEqual(len(self.fixture.nft_calls), 1)
+        self.assertEqual(len(self.fixture.host_sends), 2)
+
+    def test_heartbeat_finishes_after_busy_post_authorization_read(self):
+        self._assert_heartbeat_finishes_after_post_authorization_lock(fcntl.LOCK_EX, (fcntl.LOCK_SH, fcntl.LOCK_EX))
+
+    def test_heartbeat_finishes_after_busy_context_intent_lock(self):
+        self._assert_heartbeat_finishes_after_post_authorization_lock(fcntl.LOCK_SH, (fcntl.LOCK_EX,))
+
+    def test_persistent_post_authorization_lock_keeps_original_context_and_fence(self):
+        result, replies, before, after = self._invoke_with_post_authorization_lock(
+            fcntl.LOCK_SH, (fcntl.LOCK_EX,), release=False)
+        self.assertEqual([reply["type"] for reply in replies], ["challenge", "failure"])
+        self.assertEqual(result["type"], "failure")
+        self.assertEqual(after["effects"], before["effects"])
+        self.assertEqual((self.fixture.context / "binding.json").read_bytes(), self.fixture.old_raw)
+        self.assertEqual(self.fixture.nft_calls, [])
+        self.assertEqual(len(self.fixture.host_sends), 1)
+
+    def test_heartbeat_rechecks_remaining_authority_after_the_context_intent_lock_wait(self):
+        result, replies, before, after = self._invoke_with_post_authorization_lock(
+            fcntl.LOCK_SH, (fcntl.LOCK_EX,), expire=True)
+        self.assertEqual([reply["type"] for reply in replies], ["challenge", "failure"])
+        self.assertEqual(result["type"], "failure")
+        self.assertEqual(after["effects"], before["effects"])
+        self.assertEqual((self.fixture.context / "binding.json").read_bytes(), self.fixture.old_raw)
+        self.assertEqual(self.fixture.nft_calls, [])
+        self.assertEqual(len(self.fixture.host_sends), 1)
+
     def test_heartbeat_proof_expiring_after_ledger_lock_entry_cannot_renew(self):
         self.value["authentication_timeout_seconds"] = 20
         self.seal()
