@@ -1030,6 +1030,27 @@ class OperatingCellTests(unittest.TestCase):
                 with self.assertRaisesRegex(Denied, "continuation-forty-first-successor"):
                     cells.validate_continuation_commit(native, wrong, caller, run, controller)
 
+    def test_forty_second_commit_requires_the_verified_preintake_parent(self):
+        controller = cells.FORTY_SECOND_SUCCESSOR_REUSABLE
+        workflow = cells.FORTY_SECOND_SUCCESSOR_WORKFLOW
+        caller = "3" * 40
+        run = cells.FORTY_SECOND_RUN + 1
+        successor = {"run_id": run, "run_attempt": 1, "source_sha": caller,
+                     "first_parent": cells.FORTY_SECOND_MAIN, "reusable_sha": controller,
+                     "source_workflow_sha256": workflow}
+        descriptor = {"schema": 42, "reason": cells.FORTY_SECOND_REASON, "successor": successor,
+                      "qualification": {"path": "/private/qualification.json", "sha256": cells.FORTY_SECOND_QUALIFICATION}}
+        native = {"sha": caller, "parents": [{"sha": cells.FORTY_SECOND_MAIN}, {"sha": "4" * 40}]}
+        cells.validate_continuation_commit(native, descriptor, caller, run, controller)
+        with self.assertRaisesRegex(Denied, "continuation-first-parent"):
+            cells.validate_continuation_commit(native | {"parents": native["parents"][::-1]}, descriptor,
+                                               caller, run, controller)
+        for field, drift in (("run_attempt", 2), ("reusable_sha", "8" * 40),
+                             ("source_workflow_sha256", "9" * 64)):
+            with self.subTest(field=field), self.assertRaisesRegex(Denied, "continuation-forty-second-successor"):
+                cells.validate_continuation_commit(native, descriptor | {"successor": successor | {field: drift}},
+                                                   caller, run, controller)
+
     def test_business_roles_guard_remains_required_in_existing_parser(self):
         _, native, who = fixture()
         matrix = {key: "supported" for key in cell_contract.MATRIX_KEYS}

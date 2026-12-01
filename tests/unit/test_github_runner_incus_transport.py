@@ -471,6 +471,49 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class GitHubHistoryReaderTests(unittest.TestCase):
+    def test_exact_history_reads_share_verified_tls_within_the_worker(self):
+        response = mock.MagicMock(status=200)
+        response.__enter__.return_value = response
+        response.read.return_value = b'{"value":1}'
+        path = "/actions/runs/123/attempts/1/jobs?per_page=100&page=1"
+        with mock.patch.object(identity.http.client, "HTTPSConnection") as constructor:
+            connection = constructor.return_value
+            connection.getresponse.return_value = response
+            with identity.github_history_reader("ltn-it/example", FAKE_ACCESS_TOKEN) as read:
+                self.assertEqual(read(path), {"value": 1})
+                self.assertEqual(read(path), {"value": 1})
+                with self.assertRaisesRegex(identity.Denied, "^https-origin-denied$"):
+                    read("/check-runs/1/../../other")
+                connection.close.assert_not_called()
+            constructor.assert_called_once()
+            self.assertEqual(constructor.call_args.args, ("api.github.com",))
+            self.assertEqual(constructor.call_args.kwargs["timeout"], 6)
+            context = constructor.call_args.kwargs["context"]
+            self.assertTrue(context.check_hostname)
+            self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+            self.assertEqual(connection.request.call_count, 2)
+            for args, kwargs in connection.request.call_args_list:
+                self.assertEqual(args, ("GET", "/repos/ltn-it/example" + path))
+                self.assertEqual(kwargs["headers"]["Authorization"], "Bearer " + FAKE_ACCESS_TOKEN)
+            connection.close.assert_called_once()
+
+    def test_disconnect_is_classified_and_redirect_is_never_followed(self):
+        redirect = mock.MagicMock(status=302)
+        redirect.__enter__.return_value = redirect
+        with mock.patch.object(identity.http.client, "HTTPSConnection") as constructor:
+            connection = constructor.return_value
+            connection.getresponse.side_effect = [http.client.RemoteDisconnected(), redirect]
+            with identity.github_history_reader("ltn-it/example", FAKE_ACCESS_TOKEN) as read:
+                with self.assertRaisesRegex(identity.Denied, "^https-transient-read-failed$"):
+                    read("/check-runs/123")
+                with self.assertRaisesRegex(identity.Denied, "^https-redirect-denied$"):
+                    read("/check-runs/123")
+            self.assertEqual(connection.request.call_count, 2)
+            self.assertEqual(connection.close.call_count, 3)
+            redirect.read.assert_not_called()
+
+
 class JoinedNativeIdentityTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
