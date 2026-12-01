@@ -3,13 +3,14 @@
 This internal factory is not a dispatcher, operating grant or live service.
 All cooperating Root admission/recovery/cancel callers must use the same
 preparation lock; their integration remains separate. No socket refeed, supplied
-Worker, caller policy, automatic retry, rollback or hard-deadline extension.
+Worker, caller policy, request replay, rollback or hard-deadline extension.
 The durable authorization append can precede a process crash before publication
 intent; its consumed nonce/JTI and original context remain Root reconciliation
 evidence, never permission to replay that request or renew the old context.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager, ExitStack
 from dataclasses import asdict, dataclass
 import os
 
@@ -89,6 +90,22 @@ class RootRefresher:
             raise RefreshDenied("refresh-denied") from None
 
 
+@contextmanager
+def _context_intent_transaction(store, *, native):
+    """Wait briefly for this bank lock, before any intent or publication."""
+    wait = ledger._ShortLockWait() if native else None
+    with ExitStack() as stack:
+        while True:
+            try:
+                state = stack.enter_context(store._transaction())
+            except Denied as error:
+                if wait is None or not wait.retry(error):
+                    raise
+            else:
+                break
+        yield state
+
+
 def _refresh_locked(session, connected_socket, registry, selector, store, lease_id, *, authorize_native=None,
                     minimum_validity=None):
     from . import root_session
@@ -133,17 +150,22 @@ def _refresh_locked(session, connected_socket, registry, selector, store, lease_
             native_proof = authorize_native()
             require(asdict(native_proof.worker) == before["worker"], "refresh-native-worker")
             store._commit_runtime_heartbeat(lease_id, native_proof, connected_socket, selected, minimum_validity)
-        after = store.read(lease_id)
-        attempted = after != before
-        require(after["authorizations"][:-1] == before["authorizations"]
-                and len(after["authorizations"]) == len(before["authorizations"]) + 1
-                and after["identity"] == before["identity"] and after["worker"] == before["worker"]
-                and after["effects"] == before["effects"] and after["expires_at"] == before["expires_at"],
-                "refresh-admission-result")
-        auth = after["authorizations"][-1]
-        target = "context:" + selected.cell_sha256 + ":" + auth["token_id_sha256"]
-        effect = store.begin(lease_id, "context-refresh", target)
-        attempted = True
+        # Re-read the committed authorization and persist its one context
+        # intent under the same lock. Never reauthenticate or repeat a write.
+        with _context_intent_transaction(store, native=authorize_native is not None) as state:
+            after = store._lease(state, lease_id)
+            attempted = after != before
+            require(after["authorizations"][:-1] == before["authorizations"]
+                    and len(after["authorizations"]) == len(before["authorizations"]) + 1
+                    and after["identity"] == before["identity"] and after["worker"] == before["worker"]
+                    and after["effects"] == before["effects"] and after["expires_at"] == before["expires_at"],
+                    "refresh-admission-result")
+            auth = after["authorizations"][-1]
+            if authorize_native is not None:
+                require(minimum_validity < auth["valid_until"] - store._now(), "runtime-renewal-budget")
+            target = "context:" + selected.cell_sha256 + ":" + auth["token_id_sha256"]
+            effect = store._begin(state, lease_id, "context-refresh", target)
+            attempted = True
         try:
             prepared = cell_contract.prepare_cell(registry, selector, store, lease_id)
             require(prepared.engine_descriptor_path == descriptor and prepared.engine_descriptor_bytes == engine_raw
