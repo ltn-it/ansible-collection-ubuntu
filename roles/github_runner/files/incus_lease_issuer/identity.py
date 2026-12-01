@@ -20,6 +20,7 @@ import os
 import re
 import socket
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -33,6 +34,7 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 ISSUER = "https://token.actions.githubusercontent.com"
 JWKS_URL = ISSUER + "/.well-known/jwks"
 API = "https://api.github.com"
+HISTORY_HTTPS_TIMEOUT = 6
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 REPOSITORY = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*\Z")
 WORKFLOW = re.compile(r"\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml\Z")
@@ -568,6 +570,54 @@ class HTTPSReader:
                 else:
                     code = "https-read-failed"
                 raise Denied(code) from None
+
+
+@contextmanager
+def github_history_reader(repository, bearer):
+    """Keep independent TLS connections for concurrent fixed-repository history reads."""
+    require(type(repository) is str and REPOSITORY.fullmatch(repository), "https-origin-denied")
+    require(type(bearer) is str and 0 < len(bearer) <= 16384
+            and not any(c in bearer for c in "\r\n\x00"), "invalid-api-credential")
+    context = ssl.create_default_context()
+    connections = []
+    connection_lock = threading.Lock()
+    worker = threading.local()
+    prefix = "/repos/" + repository
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "lit-incus-identity/1",
+               "X-GitHub-Api-Version": "2022-11-28", "Authorization": "Bearer " + bearer}
+
+    def read(path):
+        require(type(path) is str and re.fullmatch(
+            r"/(?:actions/runs/[1-9][0-9]*(?:/attempts/[1-9][0-9]*/jobs\?per_page=100&page=[1-9][0-9]*)?"
+            r"|check-runs/[1-9][0-9]*|git/commits/[0-9a-f]{40})", path), "https-origin-denied")
+        connection = getattr(worker, "connection", None)
+        if connection is None:
+            connection = http.client.HTTPSConnection(
+                "api.github.com", timeout=HISTORY_HTTPS_TIMEOUT, context=context)
+            worker.connection = connection
+            with connection_lock:
+                connections.append(connection)
+        try:
+            connection.request("GET", prefix + path, headers=headers)
+            with connection.getresponse() as response:
+                require(response.status not in {301, 302, 303, 307, 308}, "https-redirect-denied")
+                require(response.status == 200, "https-status")
+                raw = response.read(8388609)
+                require(len(raw) <= 8388608, "https-body-limit")
+            return decode_json(raw)
+        except Denied:
+            connection.close()
+            raise
+        except (OSError, http.client.HTTPException) as error:
+            connection.close()
+            code = "https-transient-read-failed" if HTTPSReader._transient_transport(error) else "https-read-failed"
+            raise Denied(code) from None
+
+    try:
+        yield read
+    finally:
+        for connection in connections:
+            connection.close()
 
 
 @_diagnostic_step("native-assignment")
