@@ -1,0 +1,4 @@
+---
+bugfixes:
+  - Record the Incus context refresh intent with the committed authorization under one ledger lock.
+    Brief lock contention before that checkpoint can recover within the existing authorization budget.
