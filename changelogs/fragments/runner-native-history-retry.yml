@@ -1,0 +1,5 @@
+---
+bugfixes:
+  - >-
+    Reduce GitHub history validation time by reusing verified TLS connections and immediately
+    retrying at most one transient read within the existing authorization window.

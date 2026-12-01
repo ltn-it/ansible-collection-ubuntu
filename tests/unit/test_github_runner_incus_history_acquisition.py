@@ -125,15 +125,16 @@ class HistoryAcquisitionTests(unittest.TestCase):
             paths = [p for name, p in expected if name == label]
             self.assertEqual([p for p in actual if p in set(paths)], paths)
 
-    def test_transient_history_resume_keeps_every_other_verified_family(self):
+    def test_transient_history_retries_only_the_failed_get(self):
         prefix = "/actions/runs/" + str(cells.SEVENTH_RUN)
+        transient = prefix + "/attempts/1/jobs?per_page=100&page=1"
         first = collections.Counter()
         lock = threading.Lock()
 
         def get(path):
             with lock:
                 first[path] += 1
-                if path == prefix and first[path] == 1:
+                if path == transient and first[path] == 1:
                     raise Denied("https-transient-read-failed")
             return self.get(path)
 
@@ -141,9 +142,10 @@ class HistoryAcquisitionTests(unittest.TestCase):
             state = self.wrapped(stack, barrier=True)
             self.assertTrue(f._continuation_native_histories(
                 get, self.descriptor, self.receipt, allow_resume=lambda: True))
-        self.assertEqual(first[prefix], 2)
+        self.assertEqual(first[prefix], 1)
+        self.assertEqual(first[transient], 3)  # Two original stability reads and one retry.
         self.assertEqual(state["active"], 0)
-        self.assertCountEqual(state["finished"], NAMES + ["seventh"])
+        self.assertCountEqual(state["finished"], NAMES)
 
     def test_history_resume_is_denied_on_expiry_permanent_or_repeated_failure(self):
         prefix = "/actions/runs/" + str(cells.SEVENTH_RUN)
@@ -166,6 +168,28 @@ class HistoryAcquisitionTests(unittest.TestCase):
                         get, self.descriptor, self.receipt, allow_resume=lambda: allowed)
                 self.assertEqual(len(calls), count)
 
+    def test_transient_get_is_retried_before_unrelated_history_consumes_its_window(self):
+        transient = "/actions/runs/" + str(cells.SEVENTH_RUN)
+        unrelated = "/actions/runs/" + str(cells.SIXTH_RUN)
+        retried = threading.Event()
+        expired = threading.Event()
+        calls = collections.Counter()
+
+        def get(path):
+            calls[path] += 1
+            if path == transient:
+                if calls[path] == 1:
+                    raise Denied("https-transient-read-failed")
+                retried.set()
+            elif path == unrelated and not retried.wait(timeout=1):
+                expired.set()
+            return self.get(path)
+
+        self.assertTrue(f._continuation_native_histories(
+            get, self.descriptor, self.receipt, allow_resume=lambda: not expired.is_set()))
+        self.assertEqual(calls[transient], 2)
+        self.assertFalse(expired.is_set())
+
     def test_resume_refuses_two_transient_families(self):
         runs = {"/actions/runs/" + str(value) for value in (cells.SEVENTH_RUN, cells.SIXTH_RUN)}
         calls = []
@@ -178,7 +202,8 @@ class HistoryAcquisitionTests(unittest.TestCase):
 
         with self.assertRaisesRegex(Denied, "https-transient-read-failed"):
             f._continuation_native_histories(get, self.descriptor, self.receipt, allow_resume=lambda: True)
-        self.assertCountEqual(calls, runs)
+        self.assertEqual(set(calls), runs)
+        self.assertEqual(len(calls), 3)
 
     def test_resumed_history_rechecks_job_anchor_and_deadline_before_host_proof(self):
         from incus_lease_issuer import runtime_entry
@@ -422,6 +447,9 @@ class HistoryAcquisitionTests(unittest.TestCase):
         with self.subTest(schema=39):
             self.assert_continuation_native_family_drift_rejected(39, (*through_c38, "thirty_ninth"),
                                                                   check_all_drift=True)
+        with self.subTest(schema=42):
+            self.assert_continuation_native_family_drift_rejected(
+                42, (*through_c38, "thirty_ninth", "fortieth", "forty_first", "forty_second"))
 
     def assert_continuation_native_family_drift_rejected(self, schema, phases, *, check_all_drift=False):
         receipt = self.receipt
