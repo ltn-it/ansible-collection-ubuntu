@@ -1,0 +1,6 @@
+---
+bugfixes:
+  - >-
+    github_runner - Retry a brief ledger lock collision only while committing
+    the final pre-consume heartbeat checkpoint. Preserve single-use proof
+    consumption and recheck the existing authorization deadline before writing.
