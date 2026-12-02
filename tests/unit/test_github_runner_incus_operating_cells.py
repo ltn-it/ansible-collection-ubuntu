@@ -1125,6 +1125,81 @@ class OperatingCellTests(unittest.TestCase):
                 with self.assertRaisesRegex(Denied, "continuation-forty-third-successor"):
                     cells.validate_continuation_commit(native, wrong, caller, run, controller)
 
+    def test_forty_fourth_qualification_preserves_exact_closed_c43_vm_and_catalogues(self):
+        native = {"test_projection": True}
+        owners = {"intake": "native_intake_catalogue", "configuration": "native_run_configuration_catalogue"}
+        historical = "a" * 64
+        catalogues = {name: {historical: "b" * 64} for name in owners.values()}
+        previous = {"schema": 43, "retirement": {"catalogues": catalogues}}
+        entries = {kind: {"name": key * 64, "device": 1, "inode": index, "receipt_sha256": "c" * 64,
+                          "inventory_sha256": "d" * 64}
+                   for index, (kind, key) in enumerate((("intake", "e"), ("configuration", "f")), start=4)}
+        qualification = {
+            "schema": 44, "purpose": cells.FORTY_FOURTH_REASON, "native_forty_fourth": native,
+            "previous_qualification": previous,
+            "retirement": {
+                "original_bootstrap": {"path": "/private/original/bootstrap.json", "device": 1, "inode": 2,
+                                       "sha256": cells.FORTY_FOURTH_BOOTSTRAP},
+                "original_bank": {"path": "/private/original/ledger", "device": 1, "inode": 3,
+                                  "state_file_sha256": "e" * 64},
+                "closed_record_sha256": cells.FORTY_FOURTH_CLOSED_RECORD,
+                "entries": entries,
+                "catalogues": {name: catalogues[name] | {entries[kind]["name"]: entries[kind]["inventory_sha256"]}
+                               for kind, name in owners.items()},
+            },
+        }
+
+        def validate(value):
+            with patch.object(cells, "FORTY_FOURTH_QUALIFICATION", ledger.digest(value)):
+                return cells.validate_continuation_qualification(value)
+
+        with (patch.object(cells, "FORTY_FOURTH_GRAPH", ledger.digest(native)),
+              patch.object(cells, "_validate_forty_third_qualification", return_value=(1, 2)) as prior):
+            self.assertEqual(validate(qualification), (1, 2))
+            prior.assert_called_once_with(previous)
+            with self.assertRaisesRegex(Denied, "continuation-forty-fourth-previous-schema"):
+                validate(qualification | {"previous_qualification": previous | {"schema": 42}})
+            for drift in (
+                {"original_bootstrap": qualification["retirement"]["original_bootstrap"] | {"sha256": "0" * 64}},
+                {"closed_record_sha256": "0" * 64},
+            ):
+                changed = qualification | {"retirement": qualification["retirement"] | drift}
+                with self.subTest(field=next(iter(drift))), self.assertRaisesRegex(
+                        Denied, "continuation-forty-fourth-original-locators"):
+                    validate(changed)
+            for kind, name in owners.items():
+                for missing in (historical, entries[kind]["name"]):
+                    changed = deepcopy(qualification)
+                    del changed["retirement"]["catalogues"][name][missing]
+                    with self.subTest(kind=kind, missing=missing), self.assertRaisesRegex(Denied, "catalogue-extension"):
+                        validate(changed)
+
+    def test_forty_fourth_commit_binds_closed_c43_parent_attempt_and_published_inputs(self):
+        controller = cells.FORTY_FOURTH_SUCCESSOR_REUSABLE
+        workflow = cells.FORTY_FOURTH_SUCCESSOR_WORKFLOW
+        caller = "3" * 40
+        run = cells.FORTY_FOURTH_RUN + 1
+        successor = {"run_id": run, "run_attempt": 1, "source_sha": caller,
+                     "first_parent": cells.FORTY_FOURTH_MAIN, "reusable_sha": controller,
+                     "source_workflow_sha256": workflow}
+        descriptor = {
+            "schema": 44, "reason": cells.FORTY_FOURTH_REASON,
+            "qualification": {"path": "/private/qualification.json", "sha256": cells.FORTY_FOURTH_QUALIFICATION},
+            "successor": successor,
+        }
+        parents = [{"sha": cells.FORTY_FOURTH_MAIN}, {"sha": "4" * 40}]
+        native = {"sha": caller, "parents": parents}
+        cells.validate_continuation_commit(native, descriptor, caller, run, controller)
+        with self.assertRaisesRegex(Denied, "continuation-first-parent"):
+            cells.validate_continuation_commit(native | {"parents": parents[::-1]}, descriptor,
+                                               caller, run, controller)
+        for field, untrusted in (("run_attempt", 2), ("reusable_sha", "8" * 40),
+                                 ("source_workflow_sha256", "9" * 64)):
+            with self.subTest(field=field):
+                wrong = descriptor | {"successor": successor | {field: untrusted}}
+                with self.assertRaisesRegex(Denied, "continuation-forty-fourth-successor"):
+                    cells.validate_continuation_commit(native, wrong, caller, run, controller)
+
     def test_business_roles_guard_remains_required_in_existing_parser(self):
         _, native, who = fixture()
         matrix = {key: "supported" for key in cell_contract.MATRIX_KEYS}
