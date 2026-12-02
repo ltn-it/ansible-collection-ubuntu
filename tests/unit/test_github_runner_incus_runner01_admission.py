@@ -64,6 +64,7 @@ class FixedAdmissionTests(unittest.TestCase):
                                          fixed.MANAGEMENT_PATH, management_source, "workflow_dispatch", "completed", "success")
         self.dispatcher = native_run(fixed.SUPPLEMENTARY, fixed.SUPPLEMENTARY_REPO_ID, 112, self.enrollment.dispatcher_workflow_id,
                                      fixed.FIXED_PATH, source, "workflow_dispatch", "in_progress", None)
+        self.dispatcher["display_title"] = "G06 Runner01 / admission 111"
         self.build_run = native_run(fixed.SUPPLEMENTARY, fixed.SUPPLEMENTARY_REPO_ID, 113, 214182490,
                                     ".github/workflows/collection-ci.yml", source, "push", "completed", "failure")
         self.build_artifact = native_artifact(114, self.build_run, "collection-candidate-" + source, 8, "6" * 64)
@@ -143,6 +144,11 @@ class FixedAdmissionTests(unittest.TestCase):
         with self.assertRaisesRegex(identity.Denied, "g06-receipt-archive-members"):
             self.verify(management=self.observe_management(self.record, extra=True))
 
+    def test_native_dispatcher_title_must_name_the_protected_management_run(self):
+        for title in (None, "G06 Runner01 / admission 112", "G06 Runner01 / admission 0111"):
+            with self.subTest(title=title), self.assertRaisesRegex(identity.Denied, "g06-native-dispatcher-locator"):
+                self.verify(dispatcher=self.dispatcher | {"display_title": title})
+
     def test_untrusted_locator_management_permission_and_closure_tampering_are_denied(self):
         observed = self.observe_management(self.record)
         with self.assertRaisesRegex(identity.Denied, "management-locator"):
@@ -200,6 +206,9 @@ class FixedAdmissionTests(unittest.TestCase):
                 fixed.closure_checkpoint(admission, replace(who, job_id=999), policy, observed)
             with self.assertRaisesRegex(identity.Denied, "live-resource-absence"):
                 fixed.closure_checkpoint(admission, who, policy, replace(observed, resource_absence_sha256=""))
+            with self.assertRaisesRegex(identity.Denied, "g06-native-dispatcher-locator"):
+                fixed.closure_checkpoint(admission, who, policy, replace(
+                    observed, run=self.dispatcher | {"display_title": "G06 Runner01 / admission 112"}))
 
     @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0 and Path("/run/proof").is_dir(),
                          "requires private Root Linux proof directory")

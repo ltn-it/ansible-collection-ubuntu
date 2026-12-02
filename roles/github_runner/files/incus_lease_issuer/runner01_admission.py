@@ -187,6 +187,11 @@ def _operator_for_run(run):
     return actor
 
 
+def _require_dispatcher_locator(run, management_run_id):
+    require(run.get("display_title") == f"G06 Runner01 / admission {management_run_id}",
+            "g06-native-dispatcher-locator")
+
+
 def _artifact(value, *, run_id, repo_id, sha, artifact_id, name, digest, size_limit):
     require(type(value) is dict and _id(value.get("id"), "g06-native-artifact-id") == artifact_id
             and value.get("name") == name and value.get("expired") is False
@@ -383,6 +388,7 @@ def _join_admission(enrollment, prior, raw, record, management_run_id, dispatche
                 workflow_id=enrollment.dispatcher_workflow_id, path=FIXED_PATH, sha=source,
                 event="workflow_dispatch", status="in_progress", conclusion=None)
     _operator_for_run(dispatcher)
+    _require_dispatcher_locator(dispatcher, management_run_id)
     require(type(dispatcher_branch) is dict and dispatcher_branch.get("name") == "main"
             and dispatcher_branch.get("protected") is True and type(dispatcher_branch.get("commit")) is dict
             and dispatcher_branch["commit"].get("sha") == source, "g06-dispatcher-main")
@@ -569,6 +575,7 @@ def _terminal_jobs(admission, who, readback):
                     workflow_id=admission.dispatcher_workflow_id, path=FIXED_PATH, sha=admission.source_sha,
                     event="workflow_dispatch", status="in_progress", conclusion=None)
         _operator_for_run(run)
+    _require_dispatcher_locator(readback.run, admission.management_run_id)
     rows = _job_inventory(readback.jobs)
     match = dict(run_id=admission.dispatcher_run_id, sha=admission.source_sha)
     requester = _one_job(rows, CLOSURE_JOB, **match)
