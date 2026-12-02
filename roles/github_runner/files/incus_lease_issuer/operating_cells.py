@@ -980,7 +980,7 @@ def four_history_continuation_qualification(previous_qualification, run, invento
 
 
 def validate(value, native, who):
-    require(type(native) is identity.Policy, "operating-native-policy")
+    require(type(native) in (identity.Policy, identity.FixedRunner01Policy), "operating-native-policy")
     native.validate()
     require(native.repository == "ltn-it/ansible-collection-supplementary"
             and native.repository_id == 1103407173 and native.reusable_repository == "ltn-it/modulix-validation"

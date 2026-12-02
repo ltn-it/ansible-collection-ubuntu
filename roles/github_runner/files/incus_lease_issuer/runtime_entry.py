@@ -83,9 +83,11 @@ def _spawn_adoption():
 def _anchor():
     proof, raw, stamp = installation._file(ANCHOR, 16384, private=True, keep=True)
     value = identity.decode_json(raw)
-    require(type(value.get("schema")) is int and value["schema"] in {1, 2}, "runtime-entry-anchor-schema")
-    path_key, sha_key = (("bootstrap_path", "bootstrap_sha256") if value["schema"] == 2
-                         else ("config_path", "config_sha256"))
+    require(type(value.get("schema")) is int and value["schema"] in {1, 2, 3}, "runtime-entry-anchor-schema")
+    path_key, sha_key = {
+        1: ("config_path", "config_sha256"), 2: ("bootstrap_path", "bootstrap_sha256"),
+        3: ("fixed_gateway_path", "fixed_gateway_sha256"),
+    }[value["schema"]]
     engine_policy._keys(value, {"schema", path_key, sha_key})
     engine_policy._path(value[path_key])
     engine_policy._hash(value[sha_key])
@@ -112,7 +114,11 @@ def serve_inherited():
         def check_anchor():
             require(_anchor() == (value, proof, stamp), "runtime-entry-anchor-drift")
 
-        if value["schema"] == 2:
+        if value["schema"] == 3:
+            from . import fixed_gateway
+
+            dispatcher = fixed_gateway.Gateway(value["fixed_gateway_path"], value["fixed_gateway_sha256"], check_anchor)
+        elif value["schema"] == 2:
             dispatcher = runtime_rpc.BootstrapRuntimeRPC(value["bootstrap_path"], value["bootstrap_sha256"],
                                                         check_anchor=check_anchor)
         else:
@@ -121,7 +127,7 @@ def serve_inherited():
         handed_off = True
         outcome = dispatcher.handle(connected)
         if outcome.get("type") in {"result", "snapshot-ready", "intake-ready", "final-receipt",
-                                   "operating-receipt", "operating-terminal"}:
+                                   "operating-receipt", "operating-terminal", "suite-closure"}:
             return 0
         if outcome.get("type") == "terminal" and outcome.get("capture", {}).get("state") == "verified":
             return 0

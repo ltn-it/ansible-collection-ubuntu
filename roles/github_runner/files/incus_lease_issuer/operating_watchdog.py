@@ -268,7 +268,7 @@ def _page(bindings, names, maximum, config):
         os.close(state)
 
 
-def tick(root_config_path, expected_sha256):
+def tick(root_config_path, expected_sha256, *, fixed_gateway=None):
     require(os.geteuid() == 0, "watchdog-root-required")
     bindings = spool = None
     try:
@@ -285,6 +285,24 @@ def tick(root_config_path, expected_sha256):
             require(all(re.fullmatch("binding-[0-9a-f]{64}\\.json", name) for name in names), "watchdog-binding-name")
             page = _page(bindings, names, config["max_entries"], config)
             events = []
+            if fixed_gateway is not None:
+                # The fixed lane is visited directly from its root-owned
+                # anchor even if the original worker has gone away.
+                from . import operating_custody
+
+                runtime = fixed_gateway._runtime._config
+                gateway_digest = fixed_gateway._enrolled.sha256
+                result = operating_custody.tick_runtime(runtime.path, runtime.sha256, gateway_digest,
+                                                       fixed_gateway=fixed_gateway)
+                require(type(result) is dict and type(result.get("events")) is list
+                        and len(result["events"]) <= 256, "watchdog-fixed-result")
+                for event in result["events"]:
+                    event_fields(event)
+                    require((event["source_machine_id"], event["source_boot_id"])
+                            == (config["source_machine_id"], config["source_boot_id"])
+                            and event["runtime_config_sha256"] == runtime.sha256
+                            and event["snapshot_manifest_sha256"] == gateway_digest, "watchdog-fixed-result-binding")
+                    events.append(_record(spool, event))
             pending, runtime_paths = [], set()
             for name in page:
                 match = re.fullmatch("binding-([0-9a-f]{64})\\.json", name)
@@ -354,18 +372,40 @@ def tick(root_config_path, expected_sha256):
 ANCHOR = "/etc/lit/incus-lease-issuer/operating-watchdog-anchor.json"
 
 
+def _anchor():
+    proof, raw, stamp = installation._file(ANCHOR, 16384, private=True, keep=True)
+    value = identity.decode_json(raw)
+    require(type(value) is dict and type(value.get("schema")) is int and value["schema"] in {1, 2}
+            and ledger.canonical(value) == raw, "watchdog-entry-anchor")
+    keys = {"schema", "config_path", "config_sha256"}
+    require(value.keys() == keys | ({"fixed_gateway_path", "fixed_gateway_sha256"} if value["schema"] == 2 else set()),
+            "watchdog-entry-anchor")
+    installation._absolute(value["config_path"])
+    return value, proof, stamp
+
+
 def main():
     """Fixed installed timer entry; no caller-supplied locator or authority."""
     import sys
     try:
         require(os.geteuid() == 0 and len(sys.argv) == 1, "watchdog-entry-root")
-        _, raw, _ = installation._file(ANCHOR, 16384, private=True, keep=True)
-        value = identity.decode_json(raw)
-        require(type(value) is dict and set(value) == {"schema", "config_path", "config_sha256"}
-                and type(value["schema"]) is int and value["schema"] == 1
-                and ledger.canonical(value) == raw, "watchdog-entry-anchor")
-        installation._absolute(value["config_path"])
-        tick(value["config_path"], value["config_sha256"])
+        loaded = _anchor()
+        value = loaded[0]
+        if value["schema"] == 1:
+            tick(value["config_path"], value["config_sha256"])
+        else:
+            from . import fixed_gateway, runtime_entry
+
+            runtime = runtime_entry._anchor()
+            expected = {"schema": 3, "fixed_gateway_path": value["fixed_gateway_path"],
+                        "fixed_gateway_sha256": value["fixed_gateway_sha256"]}
+            require(runtime[0] == expected, "watchdog-fixed-runtime-anchor")
+
+            def check():
+                require(runtime_entry._anchor() == runtime and _anchor() == loaded, "watchdog-fixed-anchor-drift")
+
+            gateway = fixed_gateway.Gateway(expected["fixed_gateway_path"], expected["fixed_gateway_sha256"], check)
+            tick(value["config_path"], value["config_sha256"], fixed_gateway=gateway)
         return 0
     except Exception:
         return 1  # No paths, provider payload, credential or traceback logs.

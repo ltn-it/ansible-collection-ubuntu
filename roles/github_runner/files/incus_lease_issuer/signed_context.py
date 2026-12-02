@@ -162,7 +162,7 @@ def _expected(store, lease_id, worker, policy, binding, directory, token, now):
     require(type(now) is int and now > 0 and type(store) is ledger.Ledger and store.owner_uid == 0,
             "context-root-ledger")
     require(type(worker) is ledger.Worker and type(policy) is ContextPolicy
-            and type(policy.identity) is identity.Policy, "context-trusted-input")
+            and type(policy.identity) in (identity.Policy, identity.FixedRunner01Policy), "context-trusted-input")
     worker.validate()
     policy.identity.validate()
     require(policy.identity.required_native_job_name is not None, "context-native-cell-job")
@@ -281,6 +281,17 @@ class RootSigner:
         require(expected == payload, "final-receipt-provenance-drift")
         token = signing + "." + _base(key.sign(signing.encode("ascii")))
         return {"schema": 1, "receipt": payload, "signature": token}
+
+    def issue_runner01_closure(self, admission, who, policy, observe):
+        """Sign a fixed-suite projection, sampled twice by the trusted Root adapter."""
+        from . import runner01_admission
+
+        before = runner01_admission.closure_checkpoint(admission, who, policy, observe())
+        key = self._load()
+        after = runner01_admission.closure_checkpoint(admission, who, policy, observe())
+        require(before == after, "g06-closure-readback-drift")
+        payload = runner01_admission._closure_payload(after)
+        return payload, key.sign(runner01_admission.CLOSURE_DOMAIN + payload)
 
 
 def _decode_signed(token, pinned_public_key):

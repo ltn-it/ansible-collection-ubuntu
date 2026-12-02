@@ -300,10 +300,10 @@ def _heartbeat_bank_reads(bootstrap):
 class RuntimeRPC:
     """Root-fixed factory; no transport/command/Worker/policy request hooks."""
     def __init__(self, root_config_path, expected_config_sha256, *, derived_configuration=None,
-                 g06_no_wait_scope_sha256=None):
+                 g06_no_wait_scope_sha256=None, fixed_gateway=None):
         _root()
         self._derived_configuration = derived_configuration
-        require(g06_no_wait_scope_sha256 is None or (derived_configuration is not None
+        require(g06_no_wait_scope_sha256 is None or ((derived_configuration is not None or fixed_gateway is not None)
                 and type(g06_no_wait_scope_sha256) is str and ledger.HEX.fullmatch(g06_no_wait_scope_sha256)),
                 "runtime-g06-no-minimum-wait-scope")
         self._g06_no_wait_scope_sha256 = g06_no_wait_scope_sha256
@@ -315,6 +315,11 @@ class RuntimeRPC:
                     and derived_configuration.runtime_config_sha256 == expected_config_sha256, "runtime-derived-config")
         self._config = _configuration(root_config_path, expected_config_sha256)
         self._registry = policy_registry.load_registry(self._config.registry_path, self._config.registry_sha256)
+        self._fixed_gateway = fixed_gateway
+        fixed_policies = [p for p in self._registry.policies.values() if type(p.identity) is identity.FixedRunner01Policy]
+        require((not fixed_policies and fixed_gateway is None)
+                or (len(fixed_policies) == len(self._registry.policies) and fixed_gateway is not None
+                    and derived_configuration is None), "g06-fixed-gateway-registry")
         self._check()
 
     def _check(self):
@@ -419,6 +424,9 @@ class RuntimeRPC:
                 worker = admission._validate_worker(
                     collector.finish_worker_acquisition(acquisition, connected, selected.collector), selected)
                 require(worker == first_worker, "runtime-peer-drift")
+            gate = None
+            if self._fixed_gateway is not None and operation == "run":
+                gate = self._fixed_gateway.preflight(self._registry, selector)
             if pre_challenge_reads is not None:
                 require(operation == "heartbeat" and self._derived_configuration is not None,
                         "runtime-derived-heartbeat-read-scope")
@@ -452,7 +460,7 @@ class RuntimeRPC:
             deferred_native = operation == "run" and self._derived_configuration is not None
             heartbeat = operation == "heartbeat"
             native = None
-            if not deferred_native:
+            if not (deferred_native or (operation == "run" and self._fixed_gateway is not None)):
                 try:
                     if heartbeat:
                         native = admission._observe_runtime_heartbeat(connected, selected, request["nonce"],
@@ -475,6 +483,13 @@ class RuntimeRPC:
                         self._registry, selector, store, session=session)
                     native = admission.verify_runtime_native(connected, selected, request["nonce"], request["token"], request["api_token"])
                     del request["token"], request["api_token"]
+                if operation == "run" and self._fixed_gateway is not None:
+                    from . import capacity
+
+                    capacity.require_capacity(self._config.path, self._config.sha256,
+                                              self._registry, selector, store, session=session)
+                    native = admission.verify_runtime_native(connected, selected, request["nonce"], request["token"], request["api_token"])
+                    del request["token"], request["api_token"]
                 # The original five-second native capability must STILL be
                 # live after pre-admission reads. No timing allowance, token
                 # expiry or running lease is silently stretched by preflight.
@@ -483,6 +498,8 @@ class RuntimeRPC:
                     require(current_worker == worker and admission._controls(selected)[0] == controls, "runtime-peer-drift")
                     self._require_origin(who, selector)
                 if operation == "run":
+                    if self._fixed_gateway is not None:
+                        self._fixed_gateway.admit(gate, selected, who, store, session)
                     require(self._config.heartbeat_lead_seconds < who.valid_until - int(time.time()),
                             "runtime-renewal-budget")
                 if operation == "run":
@@ -738,10 +755,45 @@ class BootstrapRuntimeRPC:
     No private per-run preparation is represented as a lease or running cell.
     The global base policy, signer, ledger and anchor are never republished.
     """
-    def __init__(self, bootstrap_path, bootstrap_sha256, *, check_anchor=None):
+    def __init__(self, bootstrap_path, bootstrap_sha256, *, check_anchor=None, fixed_closure=None):
         self._bootstrap_path = bootstrap_path
         self._bootstrap_sha256 = bootstrap_sha256
         self._check_anchor = check_anchor
+        # Installed fixed-lane adapter only. Legacy anchor loaders cannot
+        # supply this provider and remain on their exact schema.
+        self._fixed_closure = fixed_closure
+
+    def _observe_fixed_suite(self, connected, message):
+        import base64
+        from . import runner01_admission as fixed
+
+        require(self._fixed_closure is not None, "g06-fixed-closure-disabled")
+        require(set(message) == {"schema", "cell", "operation", "admission_run_id"}
+                and type(message["schema"]) is int and message["schema"] == 2
+                and message["cell"] == fixed.CLOSURE_CELL, "g06-closure-wire-request")
+        locator = fixed._id(message["admission_run_id"], "g06-closure-locator")
+        # Provider owns the active fixed-run binding, typed preparation lock,
+        # Worker challenge and fresh native same-socket job authorization.
+        with self._fixed_closure.open(connected, locator) as observer:
+            challenge = observer.challenge()
+            _write(connected, {"schema": 2, "type": "challenge", "operation": fixed.CLOSURE_OPERATION,
+                               "phase": "observer", **challenge})
+            request = _authentication(connected, fixed.CLOSURE_OPERATION, challenge["nonce"],
+                                      observer.authentication_timeout_seconds)
+            who, policy = observer.authorize(request["nonce"], request["token"], request["api_token"])
+            fixed.require_current_job(observer.admission, who, policy)
+            payload, signature = observer.signer.issue_runner01_closure(
+                observer.admission, who, policy, observer.observe)
+            current, current_policy = observer.revalidate(request["nonce"], request["token"], request["api_token"])
+            require(current == who and current_policy == policy, "g06-closure-current-job-drift")
+            if self._check_anchor is not None:
+                self._check_anchor()
+            del request["token"], request["api_token"]
+            outcome = {"schema": 2, "type": "suite-closure", "operation": fixed.CLOSURE_OPERATION,
+                       "cell": fixed.CLOSURE_CELL, "payload": base64.b64encode(payload).decode("ascii"),
+                       "signature": signature.hex()}
+            _write(connected, outcome)
+            return outcome
 
     def _binding(self, configuration):
         from . import operating_watchdog
@@ -835,6 +887,11 @@ class BootstrapRuntimeRPC:
         try:
             admission._socket(connected)
             message = _read(connected, 1024, IO_SECONDS)
+            if message.get("operation") == "observe-suite-closure":
+                operation = "observe-suite-closure"
+                if self._check_anchor is not None:
+                    self._check_anchor()
+                return self._observe_fixed_suite(connected, message)
             require(set(message) in ({"schema", "cell", "operation"}, {"schema", "cell", "operation", "configuration"},
                                      {"schema", "cell", "operation", "snapshot"})
                     and type(message.get("schema")) is int and message["schema"] == 2
