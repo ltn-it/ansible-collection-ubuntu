@@ -6,8 +6,9 @@ from pathlib import Path
 import secrets
 import time
 
-from . import (admission, cell_contract, cleanup_storage, engine_executor, engine_policy, generation_acquisition, identity,
-               incus_admin, incus_mutation, installation, ledger, network_fence, operating_custody,
+from . import (admission, cell_contract, cleanup_storage, engine_executor, engine_policy, finalization,
+               generation_acquisition, identity,
+               installation, ledger, network_fence, operating_custody,
                policy_registry, root_session, runner01_admission as fixed, runtime_rpc, signed_context,
                startup_retirement)
 from .identity import require
@@ -324,16 +325,10 @@ def _observer_auth(connected, selected, worker, policy, operation, ttl):
     return request, _current(connected, selected, worker, policy, request)
 
 
-def _absence(registry, selector, store, lease, record, config):
-    """Live read of every scoped resource for the exact closed lease."""
-    owner = cell_contract.owned_cell_for_cleanup(registry, selector, store, lease)
+def _engine_absence(owner, store, lease, record, config):
+    """Live absence for a closed lease with a verified engine start."""
     target = owner.incus
-    certificates = [row["target"].removeprefix("certificate:") for row in record["effects"].values()
-                    if row["operation"] == "certificate-create" and row["state"] == "verified"]
-    require(len(certificates) == 1, "g06-fixed-absence-certificate")
-    client = incus_admin.RootIncusAdmin(incus_admin.AdminTarget(config.incus_socket_path,
-        target["project"], target["network"], "default", target["pool"], tuple(certificates)))
-    cleanup = incus_mutation.RootIncusCleanup(client, owner, store)
+    client, cleanup = finalization.RootFinalizer._post_engine_transport(config, owner, store)
     observed = {kind: cleanup.readback(kind) for kind in ("project", "profile", "bridge")}
     require(all(row.get("state") == "absent_observed" for row in observed.values())
             and cleanup.certificates_absent()
@@ -351,8 +346,62 @@ def _absence(registry, selector, store, lease, record, config):
     cleanup_storage._no_consumers(descriptor, owner.engine_descriptor_path, lease, (), time.monotonic() + seconds,
                                   set(), ())
     require(store.read(lease) == record, "g06-fixed-absence-drift")
-    return {"incus": observed, "certificate": "absent", "volumes": [], "worker_paths": "absent", "fence": fence,
-            "slice": "absent"}
+    return {"incus": observed, "certificate_scope_absent": True, "project_volumes": [], "fence": fence,
+            "slice": "absent", "local_consumer_census": "verified"}, cleanup
+
+
+def _closed_partial_evidence(registry, selector, store, lease, record, config):
+    owner = cell_contract.partial_preparation_owner(registry, selector, store, lease)
+    locator = finalization.RootFinalizer._pre_vm_archive(store, lease, record)
+    require(locator is not None, "g06-fixed-closure-partial-archive")
+    directory, archive_digest = locator
+    resources = startup_retirement.observe_before_context(owner, store, config, closed=True)
+    bound = record["partial_preparation_custody"]["pre_vm_retirement"]
+    require(startup_retirement.readback_confirmed(directory, lease, record, bound, resources=resources),
+            "g06-fixed-closure-partial-readback")
+    return resources, {"private_manifest_sha256": archive_digest}
+
+
+def _closed_post_engine_evidence(owner, store, lease, record, config, resources, cleanup):
+    """Authenticate the stored pre-close witness with read-only live absence."""
+    startup_retirement._post_engine_opt_in(store, record, owner.selector)
+    path = startup_retirement._post_engine_archive_path(owner)
+    with startup_retirement._post_engine_evidence_quota(config, path):
+        permit = startup_retirement._locate_post_engine_permit(store, lease, path)
+        require(permit is not None and permit["scope_sha256"] == ledger.digest(owner.incus)
+                and permit["policy_sha256"] == record["policy_sha256"]
+                and permit["observed_at"] <= record["closed_at"], "g06-fixed-closure-post-engine-permit")
+        journal = startup_retirement._read_post_engine_cleanup_journal(
+            store, lease, permit["archive_sha256"], path, closed=True)
+    resources = resources | {"default_image_sha256": finalization.RootFinalizer._check_post_engine_default_image(
+        record, cleanup, permit)}
+    readback_path = str(startup_retirement._post_engine_readback_path(store, lease))
+    proof = installation._file(readback_path, 65536, private=True)
+    saved = startup_retirement._read_post_engine_readback(store, lease, proof[0].sha256)
+    expected = journal | {"state": "verified-absence", "permit_sha256": permit["permit_sha256"],
+                          "resources_sha256": ledger.digest(resources)}
+    require(saved == expected and installation._file(readback_path, 65536, private=True) == proof,
+            "g06-fixed-closure-post-engine-readback")
+    return resources, {"private_manifest_sha256": permit["archive_sha256"], "absence_sha256": proof[0].sha256}
+
+
+def _closure_evidence(session, registry, selector, store, lease, record, config):
+    require(record["state"] == "closed", "g06-fixed-closure-custody")
+    if "partial_preparation_custody" in record:
+        result = _closed_partial_evidence(registry, selector, store, lease, record, config)
+    else:
+        owner = cell_contract.owned_cell_for_cleanup(registry, selector, store, lease)
+        resources, cleanup = _engine_absence(owner, store, lease, record, config)
+        if record.get("custody") is not None:
+            _, digest = startup_retirement.preserve_custody_failure(session, owner, store, record, released=True)
+            result = resources, {"private_manifest_sha256": digest}
+        elif record.get("uploaded_evidence") is not None:
+            digest = engine_policy._hash(record["uploaded_evidence"].get("digest_sha256"))
+            result = resources, {"native_evidence_sha256": digest}
+        else:
+            result = _closed_post_engine_evidence(owner, store, lease, record, config, resources, cleanup)
+    require(store.read(lease) == record, "g06-fixed-absence-drift")
+    return result
 
 
 class SuiteObserver:
@@ -402,15 +451,9 @@ class SuiteObserver:
                 matches = [selector for selector, policy in registry.policies.items()
                            if policy.cell_sha256 == record["cell_sha256"]]
                 require(len(matches) == 1 and record["state"] == "closed", "g06-fixed-closure-custody")
-                observed[lease] = _absence(registry, matches[0], store, lease, record, config)
+                observed[lease], archives[lease] = _closure_evidence(
+                    self.session, registry, matches[0], store, lease, record, config)
                 records.append(record)
-                if record.get("custody") is not None:
-                    owner = cell_contract.owned_cell_for_cleanup(registry, matches[0], store, lease)
-                    _, archive = startup_retirement.preserve_custody_failure(self.session, owner, store,
-                                                                                record, released=True)
-                    archives[lease] = {"private_manifest_sha256": archive}
-                else:
-                    archives[lease] = {"native_evidence_sha256": record["uploaded_evidence"]["digest_sha256"]}
             require(store.lease_ids() == leases and tuple(store.read(lease) for lease in leases) == tuple(records),
                     "g06-fixed-closure-bank-drift")
             bank, _, _ = installation._file(str(store.path / "state.json"), 256 * 1024 * 1024, private=True)

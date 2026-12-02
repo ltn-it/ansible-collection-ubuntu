@@ -982,9 +982,11 @@ def four_history_continuation_qualification(previous_qualification, run, invento
 def validate(value, native, who):
     require(type(native) in (identity.Policy, identity.FixedRunner01Policy), "operating-native-policy")
     native.validate()
+    fixed = type(native) is identity.FixedRunner01Policy
     require(native.repository == "ltn-it/ansible-collection-supplementary"
             and native.repository_id == 1103407173 and native.reusable_repository == "ltn-it/modulix-validation"
-            and native.workflow_id == 214182490 and native.workflow_path == ".github/workflows/collection-ci.yml",
+            and (fixed or (native.workflow_id == 214182490
+                           and native.workflow_path == ".github/workflows/collection-ci.yml")),
             "operating-source-domain")
     engine_policy._keys(value, {"schema", "kind", "candidate", "controller", "operating", "github", "engine", "incus"})
     require(type(value["schema"]) is int and value["schema"] == 1 and value["kind"] == "operating",
@@ -995,6 +997,8 @@ def validate(value, native, who):
     require(operating["target"] == TARGET and operating["image"] == IMAGE, "operating-platform")
     require(type(who) is dict and type(who.get("run_id")) is int and 0 < who["run_id"] < 2**63,
             "operating-run")
+    if fixed:
+        require(who["run_id"] == native.fixed_runner01_run_id, "operating-fixed-run-binding")
     expected = native.required_native_job_name
     suffix = "Operating custody / " + case
     require(type(expected) is str and (expected == suffix or expected.endswith(" / " + suffix)),

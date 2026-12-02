@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 import zipfile
@@ -16,6 +17,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "roles/github_runner/files"))
 from incus_lease_issuer import fixed_gateway, generation_acquisition as acquisition, identity, ledger, runner01_admission as fixed  # noqa: E402
+from incus_lease_issuer import cell_contract, generation_publisher, startup_retirement  # noqa: E402
 
 
 def sha(raw):
@@ -221,6 +223,52 @@ class FixedAdmissionTests(unittest.TestCase):
                 gateway._claim(replace(admitted, receipt_sha256="a" * 64))
             with self.assertRaisesRegex(identity.Denied, "already-consumed"):
                 fixed.consume(admitted, claims_identity=who, policy=policy, state_dir=state)
+
+
+@unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0 and Path("/run/proof").is_dir(),
+                     "requires private Root Linux proof directory")
+class GatewayPartialClosureTests(unittest.TestCase):
+    def test_closed_pre_engine_failure_requires_archived_original_and_matching_live_absence(self):
+        lease = "1" * 32
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/run/proof")))
+        archive = root / "startup-retirement" / lease
+        generation_publisher._mkdir(archive.parent)
+        generation_publisher._mkdir(archive)
+        effect = {"operation": "project-create", "target": "project:proof", "state": "verified"}
+        original = {"state": "prepared", "identity": {"run_id": 112}, "worker": {"uid": 2402},
+                    "cell_sha256": "1" * 64, "policy_sha256": "2" * 64, "native_terminal": {"conclusion": "failure"},
+                    "effects": {"3" * 32: effect}}
+        members = {"original": original, "terminal": original["native_terminal"], "failure": {"schema": 1},
+                   "inventory": {"project": "proof"}}
+        manifest = {name: generation_publisher._json(archive / (name + ".json"), value)
+                    for name, value in members.items()}
+        digest = generation_publisher._json(archive / "manifest.json", manifest)
+        retired = {"archive_sha256": digest, "original_sha256": manifest["original"],
+                   "inventory_sha256": manifest["inventory"]}
+        record = original | {"state": "closed", "closed_at": 200,
+            "partial_preparation_custody": {"pre_vm_retirement": retired},
+            "effects": original["effects"] | {"4" * 32: effect | {"operation": "project-delete"}}}
+        resources = {"resources": {"project": {"state": "absent_observed"}}}
+        readback = {"schema": 1, "lease_id": lease, "closed_record_sha256": ledger.digest(record),
+                    "archive_sha256": digest, "resources": resources, "native_acceptance": False}
+        generation_publisher._json(archive / "verified-absent.json", readback)
+        store = SimpleNamespace(path=root / "bank", read=mock.Mock(return_value=record))
+        arguments = (mock.sentinel.session, mock.sentinel.registry, "operating-failure",
+                     store, lease, record, mock.sentinel.config)
+        with (mock.patch.object(cell_contract, "partial_preparation_owner", return_value=mock.sentinel.owner) as owner,
+              mock.patch.object(cell_contract, "owned_cell_for_cleanup") as engine_owner,
+              mock.patch.object(startup_retirement, "observe_before_context", return_value=resources) as observe):
+            self.assertEqual(fixed_gateway._closure_evidence(*arguments),
+                             (resources, {"private_manifest_sha256": digest}))
+            owner.assert_called_once_with(mock.sentinel.registry, "operating-failure", store, lease)
+            observe.assert_called_once_with(mock.sentinel.owner, store, mock.sentinel.config, closed=True)
+            engine_owner.assert_not_called()
+            observe.return_value = {"resources": {"project": {"state": "required_fields_match"}}}
+            with self.assertRaisesRegex(identity.Denied, "startup-retirement-archived-readback-drift"):
+                fixed_gateway._closure_evidence(*arguments)
+            (archive / "verified-absent.json").unlink()
+            with self.assertRaisesRegex(identity.Denied, "g06-fixed-closure-partial-readback"):
+                fixed_gateway._closure_evidence(*arguments)
 
 
 if __name__ == "__main__":
