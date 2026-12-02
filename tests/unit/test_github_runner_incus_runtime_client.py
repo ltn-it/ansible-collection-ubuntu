@@ -67,7 +67,8 @@ def terminal(operation="run"):
             "cleanup": {"state": "hold"}, "receipt_sha256": "c" * 64}
 
 
-def full_evidence(*, failed=False, corrupt=False, missing_recording=False, wrong_policy=False, pending=False):
+def full_evidence(*, failed=False, corrupt=False, missing_recording=False, wrong_policy=False,
+                  pending=False, long_member=False):
     totals = {"tests": 1, "failures": int(failed), "errors": 0, "skipped": 0}
     lifecycle = {"schema_version": 1, "scenario": "fixture_heavy", "target": "ubuntu24.04", "run_attempt": "1",
                  "test_exit_code": int(failed), "capture_exit_code": 0, "destroy_exit_code": 0,
@@ -96,6 +97,12 @@ def full_evidence(*, failed=False, corrupt=False, missing_recording=False, wrong
             "repository": manifest["repository"], "commit_sha": manifest["commit_sha"], "workflow_run_id": "501",
             "workflow_attempt": "1", "roles": ["example"], "profiles": ["heavy"], "scenarios": ["fixture_heavy"],
             "targets": ["ubuntu24.04"], "tool_versions": {}, "application_versions": {}}).encode()
+    if long_member:
+        original[
+            "dependencies/keycloak-heavy/ubuntu-24.04/"
+            "keycloak-heavy-46869592573-1-ubuntu-24-e3c780a5f9ac484306535ff0-"
+            "20261202T144259871094744-container-image-digests.json"
+        ] = b'{"schema":1}'
     if missing_recording:
         del original["allure-results/recording.webm"]
     manifest["checksums"] = {"algorithm": "sha256", "file": "checksums/SHA256SUMS", "entry_count": len(original) + 1}
@@ -116,7 +123,8 @@ def full_evidence(*, failed=False, corrupt=False, missing_recording=False, wrong
             "required_junit": True, "required_allure": True,
             **({"root_finalization": "pending"} if pending else {})}).encode()})
     result = io.BytesIO()
-    with tarfile.open(fileobj=result, mode="w:gz", format=tarfile.USTAR_FORMAT) as archive:
+    archive_format = tarfile.GNU_FORMAT if long_member else tarfile.USTAR_FORMAT
+    with tarfile.open(fileobj=result, mode="w:gz", format=archive_format) as archive:
         for name, raw in sorted(members.items()):
             member = tarfile.TarInfo(name)
             member.size, member.mode, member.uid, member.gid = len(raw), 0o600, 0, 0
@@ -577,6 +585,20 @@ class RootRuntimeClientTests(unittest.TestCase):
         self.assertTrue((package / "junit/probe.xml").is_file())
         self.assertTrue((package / "checksums/SHA256SUMS").is_file())
         self.assertFalse((package / "normalized").exists())
+        client._package_inventory(str(package), result["_evidence_files"])
+
+    def test_complete_long_gnu_member_is_accepted_without_pax_metadata(self):
+        self.payload = full_evidence(pending=True, long_member=True)
+        result = client.run_cell("registered-cell")
+        self.assertIs(result["evidence_policy_complete"], True)
+        self.assertIs(result["execution_passed"], True)
+        package = Path(result["package_directory"])
+        long_name = (
+            "dependencies/keycloak-heavy/ubuntu-24.04/"
+            "keycloak-heavy-46869592573-1-ubuntu-24-e3c780a5f9ac484306535ff0-"
+            "20261202T144259871094744-container-image-digests.json"
+        )
+        self.assertEqual((package / long_name).read_bytes(), b'{"schema":1}')
         client._package_inventory(str(package), result["_evidence_files"])
 
     def test_cli_zero_requires_full_semantics_actual_exit_and_verified_root_cleanup(self):
