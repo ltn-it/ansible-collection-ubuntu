@@ -287,8 +287,7 @@ class Gateway:
                 config_ref = SimpleNamespace(runtime_config_path=self._runtime._config.path,
                                              runtime_config_sha256=self._runtime._config.sha256)
                 kind = "operating-receipt"
-                receipt = runtime_rpc._operating_closed_receipt(config_ref, registry, selector, store, lease)
-                require(type(receipt) is dict and receipt.get("state") == "closed", "g06-fixed-observation-not-closed")
+                receipt = _wait_operating_closed_receipt(config_ref, registry, selector, store, lease, end)
         require(_current(connected, selected, worker, policy, request) == who, "g06-fixed-observation-drift")
         self._check()
         frame = {"schema": 2, "type": kind, "operation": operation, "cell": selector, "receipt": receipt}
@@ -323,6 +322,18 @@ def _observer_auth(connected, selected, worker, policy, operation, ttl):
     request = runtime_rpc._authentication(connected, operation, challenge["nonce"], ttl)
     require(int(time.time()) < challenge["expires_at"], "g06-fixed-observer-expired")
     return request, _current(connected, selected, worker, policy, request)
+
+
+def _wait_operating_closed_receipt(configuration, registry, selector, store, lease, end):
+    """Wait for the watchdog to release its lock after durable closure."""
+    while time.monotonic() < end:
+        receipt = runtime_rpc._operating_closed_receipt(configuration, registry, selector, store, lease)
+        if receipt is not None:
+            require(time.monotonic() < end, "g06-fixed-observation-receipt-held")
+            require(type(receipt) is dict and receipt.get("state") == "closed", "g06-fixed-observation-not-closed")
+            return receipt
+        time.sleep(min(1, max(0, end - time.monotonic())))
+    raise identity.Denied("g06-fixed-observation-receipt-held")
 
 
 def _engine_absence(owner, store, lease, record, config):

@@ -1,6 +1,7 @@
 """Synthetic fixed-suite proof and custody tests without credentials or network."""
 from copy import deepcopy
 from dataclasses import replace
+import fcntl
 import hashlib
 import io
 import os
@@ -18,6 +19,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "roles/github_runner/files"))
 from incus_lease_issuer import fixed_gateway, generation_acquisition as acquisition, identity, ledger, runner01_admission as fixed  # noqa: E402
 from incus_lease_issuer import cell_contract, generation_publisher, startup_retirement  # noqa: E402
+from incus_lease_issuer import finalization, operating_custody, preparation, runtime_rpc  # noqa: E402
 
 
 def sha(raw):
@@ -278,6 +280,56 @@ class GatewayPartialClosureTests(unittest.TestCase):
             (archive / "verified-absent.json").unlink()
             with self.assertRaisesRegex(identity.Denied, "g06-fixed-closure-partial-readback"):
                 fixed_gateway._closure_evidence(*arguments)
+
+
+@unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0 and Path("/run/proof").is_dir(),
+                     "requires private Root Linux proof directory")
+class GatewayOperatingReceiptLockTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/run/proof")))
+        lock = root / "preparation.lock"
+        generation_publisher._write(lock, b"")
+        self.lock = self.enterContext(lock.open("rb"))
+        fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        prep = SimpleNamespace(path=str(root / "prep.json"), sha256="1" * 64, lock_path=str(lock))
+        runtime = SimpleNamespace(runtime_config_path=str(root / "runtime.json"), runtime_config_sha256="2" * 64)
+        self.enterContext(mock.patch.object(preparation, "_config", return_value=(prep, object(), (3,))))
+        self.enterContext(mock.patch.object(operating_custody, "_preparation_reference",
+                                            return_value=(prep.path, prep.sha256)))
+        self.enterContext(mock.patch.object(runtime_rpc, "_configuration", return_value=runtime))
+        self.enterContext(mock.patch.object(cell_contract, "owned_cell_for_cleanup", return_value=mock.sentinel.owner))
+        self.evidence = self.enterContext(mock.patch.object(finalization, "_operating_evidence",
+                                                            return_value={"schema": 1}))
+        record = {"state": "closed", "policy_sha256": "3" * 64, "effects": {}}
+        self.store = SimpleNamespace(read=mock.Mock(return_value=record),
+                                     read_policy=mock.Mock(return_value={"retention_seconds": 0}))
+        self.arguments = (runtime, mock.sentinel.registry, "operating-failure", self.store, "3" * 32)
+        self.clock = 100
+        self.enterContext(mock.patch.object(fixed_gateway.time, "monotonic", side_effect=lambda: self.clock))
+
+    def test_reads_closed_receipt_after_real_preparation_lock_contention(self):
+        def unlock(seconds):
+            self.evidence.assert_not_called()
+            self.store.read.assert_not_called()
+            self.clock += seconds
+            fcntl.flock(self.lock, fcntl.LOCK_UN)
+
+        with mock.patch.object(fixed_gateway.time, "sleep", side_effect=unlock) as wait:
+            receipt = fixed_gateway._wait_operating_closed_receipt(*self.arguments, self.clock + 5)
+        self.assertEqual(receipt, {"schema": 1, "state": "closed"})
+        wait.assert_called_once_with(1)
+        self.evidence.assert_called_once()
+
+    def test_contended_receipt_stops_at_deadline_without_reading_evidence(self):
+        def advance(seconds):
+            self.clock += seconds
+
+        with (mock.patch.object(fixed_gateway.time, "sleep", side_effect=advance) as wait,
+              self.assertRaisesRegex(identity.Denied, "g06-fixed-observation-receipt-held")):
+            fixed_gateway._wait_operating_closed_receipt(*self.arguments, self.clock + 1.5)
+        self.assertEqual(wait.call_args_list, [mock.call(1), mock.call(0.5)])
+        self.evidence.assert_not_called()
+        self.store.read.assert_not_called()
 
 
 if __name__ == "__main__":
