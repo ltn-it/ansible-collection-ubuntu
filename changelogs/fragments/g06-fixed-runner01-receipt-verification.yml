@@ -1,2 +1,5 @@
+---
 minor_changes:
-  - github_runner - Add isolated fixed-suite verification for protected Runner01 admission, original Collection CI artifact provenance and signed suite custody.
+  - >-
+    github_runner - Add isolated fixed-suite verification for protected Runner01
+    admission, original Collection CI artifact provenance and signed suite custody.
