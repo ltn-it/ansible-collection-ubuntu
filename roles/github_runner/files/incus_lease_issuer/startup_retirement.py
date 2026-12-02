@@ -487,8 +487,9 @@ def _read_post_engine_archive(store, lease_id, expected_sha256, archive):
     return receipt
 
 
-def _read_post_engine_cleanup_journal(store, lease_id, archive_sha256, archive, *, complete=True):
+def _read_post_engine_cleanup_journal(store, lease_id, archive_sha256, archive, *, complete=True, closed=False):
     """Accept only verified cleanup entries for the exact archived creators."""
+    require(not closed or complete, "post-engine-closed-complete-required")
     _, raw, _ = installation._file(str(archive / "original.json"), MAX_ARCHIVE_MEMBER, private=True, keep=True)
     original = identity.decode_json(raw)
     immediate = ledger.G06_NO_WAIT_MARKER in store.read_policy(original["policy_sha256"])
@@ -516,12 +517,13 @@ def _read_post_engine_cleanup_journal(store, lease_id, archive_sha256, archive, 
             and creators | prior_withdrawals <= operations <= creators | prior_withdrawals | preparation
             and all(effect["state"] == "verified" for effect in original_effects.values()),
             "post-engine-cleanup-original-scope")
-    effects = record["effects"]
-    require(record | {"effects": original_effects} == original
-            and all(effects.get(identifier) == effect for identifier, effect in original_effects.items()),
-            "post-engine-cleanup-original-drift")
     expected = {(ledger.CREATES[effect["operation"]], effect["target"])
                 for effect in original_effects.values() if effect["operation"] in creators}
+    journal_record = _post_engine_preclose_journal(record, original["state"]) if closed else record
+    effects = journal_record["effects"]
+    require(journal_record | {"effects": original_effects} == original
+            and all(effects.get(identifier) == effect for identifier, effect in original_effects.items()),
+            "post-engine-cleanup-original-drift")
     completed = [effect for identifier, effect in effects.items() if identifier not in original_effects]
     observed = {(effect["operation"], effect["target"]) for effect in completed}
     require(len(expected) == len(creators) and len(observed) == len(completed)
@@ -534,10 +536,47 @@ def _read_post_engine_cleanup_journal(store, lease_id, archive_sha256, archive, 
 
     receipt = {"schema": 1, "state": "awaiting-independent-absence", "lease_id": lease_id,
             "archive_sha256": archive_sha256, "original_sha256": ledger.digest(original),
-            "journal_sha256": ledger.digest(record), "native_acceptance": False}
+            "journal_sha256": ledger.digest(journal_record), "native_acceptance": False}
     if not complete:
         receipt.update(state="verified-cleanup-progress", cleanup_started=bool(completed))
     return receipt
+
+
+def _post_engine_preclose_journal(record, original_state):
+    """Reconstruct only the fields changed by durable Ledger.close()."""
+    require(record["state"] == "closed" and original_state in {"prepared", "cancelled"}
+            and type(record.get("closed_at")) is int and record["closed_at"] > 0,
+            "post-engine-closed-record")
+    journal_record = dict(record)
+    journal_record.pop("closed_at")
+    journal_record["state"] = original_state
+    effects = {}
+    resolved = set()
+    for identifier, effect in record["effects"].items():
+        require("cleanup_postcheck" not in effect and effect["at"] <= record["closed_at"],
+                "post-engine-closed-effect")
+        resolution = effect.get("cleanup_postcheck_resolution")
+        if resolution is None:
+            effects[identifier] = effect
+            continue
+        operation = effect["operation"]
+        require(operation in {"engine-release", "context-delete"} and operation not in resolved
+                and type(resolution) is dict and resolution.get("kind") == "fresh-root-readback"
+                and resolution.get("original_budget_success") is False
+                and type(effect.get("cleanup_observation")) is dict
+                and type(resolution.get("nonce")) is str and ledger.ID.fullmatch(resolution["nonce"])
+                and effect["cleanup_observation"].get("nonce") == resolution["nonce"],
+                "post-engine-closed-witness")
+        original_effect = dict(effect)
+        del original_effect["cleanup_postcheck_resolution"]
+        original_effect["cleanup_postcheck"] = resolution["nonce"]
+        require(ledger.digest(original_effect) == resolution.get("original_receipt_sha256"),
+                "post-engine-closed-witness-digest")
+        effects[identifier] = original_effect
+        resolved.add(operation)
+    require(resolved == {"engine-release", "context-delete"}, "post-engine-closed-witness-incomplete")
+    journal_record["effects"] = effects
+    return journal_record
 
 
 def _post_engine_readback_path(store, lease_id):
@@ -809,7 +848,7 @@ def publish_readback(directory, receipt):
     _publish_record(Path(directory) / "verified-absent.json", receipt)
 
 
-def readback_confirmed(directory, lease_id, record, evidence):
+def readback_confirmed(directory, lease_id, record, evidence, *, resources=None):
     path = directory + "/verified-absent.json"
     if not os.path.lexists(path):
         return False
@@ -820,5 +859,6 @@ def readback_confirmed(directory, lease_id, record, evidence):
             and type(value["schema"]) is int and value["schema"] == 1 and record["state"] == "closed"
             and value["lease_id"] == lease_id and value["closed_record_sha256"] == ledger.digest(record)
             and value["archive_sha256"] == evidence["archive_sha256"] and value["native_acceptance"] is False
+            and (resources is None or value["resources"] == resources)
             and raw == ledger.canonical(value), "startup-retirement-archived-readback-drift")
     return True

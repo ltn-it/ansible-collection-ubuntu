@@ -147,12 +147,19 @@ def observe_native_terminal(registry, selector, store, lease_id, *, api_token=No
     repo = run.get("repository", {})
     owner = repo.get("owner", {})
     require(run.get("id") == who["run_id"] and type(run.get("run_attempt")) is int and run["run_attempt"] == 1
-            and run.get("event") == "push" and run.get("head_branch") == "main"
+            and run.get("event") == ("workflow_dispatch" if type(policy) is identity.FixedRunner01Policy else "push")
+            and run.get("head_branch") == "main"
             and run.get("head_sha") == policy.caller_sha == who["caller_sha"]
             and run.get("workflow_id") == policy.workflow_id and run.get("path") == policy.workflow_path
             and repo.get("id") == policy.repository_id and repo.get("full_name") == policy.repository
             and repo.get("private") is False and owner.get("id") == policy.owner_id,
             "custody-native-run")
+    if type(policy) is identity.FixedRunner01Policy:
+        require(who["run_id"] == policy.fixed_runner01_run_id
+                and type(run.get("head_repository")) is dict
+                and run["head_repository"].get("id") == policy.repository_id
+                and type(job.get("runner_group_id")) is int and job["runner_group_id"] == 8,
+                "custody-fixed-runner01-assignment")
     actors = [run.get(key, {}) for key in ("actor", "triggering_actor")]
     require(all(type(actor.get("id")) is int and actor["id"] in policy.actor_ids
                 and actor.get("type") == "User" for actor in actors) and actors[0] == actors[1],
@@ -456,7 +463,7 @@ def _retire_opted_in_engine_failure(finalizer, registry, selector, store, lease_
     return True
 
 
-def tick_runtime(root_config_path, expected_sha256, snapshot_manifest_sha256):
+def tick_runtime(root_config_path, expected_sha256, snapshot_manifest_sha256, *, fixed_gateway=None):
     """One bounded independent pass over this immutable runtime's leases.
 
     Only the original live supervisor owns process wait/reap. Its absence never
@@ -476,7 +483,16 @@ def tick_runtime(root_config_path, expected_sha256, snapshot_manifest_sha256):
             lease_id=lease_id, kind=kind, state_sha256=ledger.digest(state), observed_at=int(time.time())))
 
     try:
-        runtime = runtime_rpc.RuntimeRPC(root_config_path, expected_sha256)
+        if fixed_gateway is None:
+            runtime = runtime_rpc.RuntimeRPC(root_config_path, expected_sha256)
+        else:
+            from . import fixed_gateway as enrolled_gateway
+
+            require(type(fixed_gateway) is enrolled_gateway.Gateway, "custody-fixed-gateway")
+            fixed_gateway._check()
+            runtime = fixed_gateway._runtime
+            require((runtime._config.path, runtime._config.sha256) == (root_config_path, expected_sha256)
+                    and fixed_gateway._enrolled.sha256 == snapshot_manifest_sha256, "custody-fixed-gateway-binding")
     except Exception:
         alarm("supervisor-observation-held", None, {"state": "bounded-runtime-observation-held"})
         return {"state": "HELD", "events": events, "native_acceptance": False}

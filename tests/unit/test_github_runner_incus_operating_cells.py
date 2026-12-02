@@ -128,6 +128,26 @@ class OperatingCellTests(unittest.TestCase):
         with self.assertRaises(Denied): cells.validate(original, replace(native, repository_id=1269461997), who)
         with self.assertRaises(Denied): cells.validate(original, native, {"run_id": True})
 
+    def test_fixed_operating_domain_is_separate_and_binds_the_admitted_run(self):
+        value, legacy, who = fixture()
+        path = ".github/workflows/g06-runner01.yml"
+        fixed = identity.FixedRunner01Policy(**(vars(legacy) | {
+            "workflow_id": 321,
+            "workflow_path": path,
+            "reusable_path": path,
+            "required_native_job_name": "Runner01 suite / Operating custody / failure",
+            "fixed_runner01_run_id": who["run_id"],
+        }))
+        self.assertEqual(cells.environment(value, fixed, who)["GITHUB_RUN_ID"], "501")
+        with self.assertRaisesRegex(Denied, "operating-fixed-run-binding"):
+            cells.validate(value, fixed, {"run_id": 502})
+        with self.assertRaisesRegex(Denied, "operating-source-domain"):
+            cells.validate(value, replace(legacy, workflow_path=path), who)
+        with self.assertRaisesRegex(Denied, "operating-source-domain"):
+            cells.validate(value, replace(legacy, workflow_id=fixed.workflow_id), who)
+        with self.assertRaisesRegex(Denied, "invalid-policy-fixed-runner01"):
+            cells.validate(value, replace(fixed, workflow_path=legacy.workflow_path), who)
+
     def test_plain_fixed_image_and_vm_vs_project_reservations_cannot_be_overridden(self):
         original, native, who = fixture()
         for image in ("quality:" + cells.IMAGE, "images:ubuntu/24.04", "9" * 64, ""):

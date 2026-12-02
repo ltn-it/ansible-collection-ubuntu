@@ -115,13 +115,14 @@ def _collector(value):
     return result
 
 
-def _identity(base, native_name):
+def _identity(base, native_name, *, fixed_run_id=None):
     _keys(base, IDENTITY_KEYS)
     actors = base["actor_ids"]
     require(type(actors) is list and 0 < len(actors) <= 32
             and all(type(actor) is int and 0 < actor < 2 ** 63 for actor in actors)
             and len(set(actors)) == len(actors), "registry-actors")
-    result = identity.Policy(
+    policy_type = identity.Policy if fixed_run_id is None else identity.FixedRunner01Policy
+    result = policy_type(
         repository=_text(base["repository"], 256), repository_id=_number(base["repository_id"]),
         owner_id=_number(base["owner_id"]), caller_sha=_text(base["caller_sha"], 40),
         workflow_id=_number(base["workflow_id"]), workflow_path=_text(base["workflow_path"], 256),
@@ -130,7 +131,8 @@ def _identity(base, native_name):
         runner_id=_number(base["runner_id"]), runner_name=_text(base["runner_name"], 256),
         service_uid=_number(base["service_uid"]), actor_ids=frozenset(actors),
         subject=_text(base["subject"], 2048), visibility=_text(base["visibility"], 16),
-        required_native_job_name=_text(native_name, 1024))
+        required_native_job_name=_text(native_name, 1024),
+        **({} if fixed_run_id is None else {"fixed_runner01_run_id": _number(fixed_run_id)}))
     result.validate()
     return result
 
@@ -156,8 +158,11 @@ def load_registry(root_path, expected_sha256):
     try:
         before, raw, stamp = _read(root_path, expected_sha256)
         value = identity.decode_json(raw)
-        _keys(value, {"schema", "collector", "identity", "ledger_path", "api_read_token_path", "cells"})
-        require(type(value["schema"]) is int and value["schema"] == 1, "registry-schema")
+        require(type(value) is dict and type(value.get("schema")) is int and value["schema"] in {1, 2}, "registry-schema")
+        fixed = value["schema"] == 2
+        _keys(value, {"schema", "collector", "identity", "ledger_path", "api_read_token_path", "cells"}
+              | ({"fixed_run_id"} if fixed else set()))
+        fixed_run_id = _number(value["fixed_run_id"]) if fixed else None
         shared = _collector(value["collector"])
         ledger_path = _path(value["ledger_path"])
         api_token = None if value["api_read_token_path"] is None else _path(value["api_read_token_path"])
@@ -170,7 +175,7 @@ def load_registry(root_path, expected_sha256):
             for selector, cell in cells.items():
                 require(type(selector) is str and SELECTOR.fullmatch(selector), "registry-selector")
                 _keys(cell, {"native_job_name", "cell_config_path", "cell_sha256", "custody_policy_sha256", "deadline"})
-                native = _identity(value["identity"], cell["native_job_name"])
+                native = _identity(value["identity"], cell["native_job_name"], fixed_run_id=fixed_run_id)
                 path, digest = _path(cell["cell_config_path"]), _hash(cell["cell_sha256"])
                 custody = _hash(cell["custody_policy_sha256"])
                 require(native.required_native_job_name not in names and path not in configs, "registry-cell-alias")

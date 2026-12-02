@@ -36,7 +36,8 @@ EXECUTABLE = "/usr/libexec/lightning-it/incus-runtime-client"
 HEX = re.compile(r"[0-9a-f]{64}\Z")
 LEASE = re.compile(r"[0-9a-f]{32}\Z")
 SELECTOR = re.compile(r"[a-z][a-z0-9_.-]{0,127}\Z")
-OBSERVER_OPS = frozenset({"observe-profile", "observe-operating"})
+SUITE_CLOSURE = "observe-suite-closure"
+OBSERVER_OPS = frozenset({"observe-profile", "observe-operating", SUITE_CLOSURE})
 OPS = frozenset({"run", "heartbeat", "status", "cancel", "recover", "record-upload"}) | OBSERVER_OPS
 _CONFIGURATIONS = {}  # Public Root-sealed locators only; never credentials.
 _RENEWAL_LEADS = {}  # Bounds declared by the verified Root intake receipt.
@@ -265,17 +266,23 @@ def _failure(reply, operation):
     raise _BeforeIntent("incus-runtime-client-denied")
 
 
-def _authenticate(selector, operation, lease_id=None, *, artifact=None, snapshot=None):
+def _authenticate(selector, operation, lease_id=None, *, artifact=None, snapshot=None, admission_run_id=None):
     require(sys.platform == "linux" and type(selector) is str and SELECTOR.fullmatch(selector) and operation in OPS)
     require((operation in {"heartbeat", "status", "cancel"} and type(lease_id) is str and LEASE.fullmatch(lease_id))
             or (operation in {"run", "recover", "record-upload"} | OBSERVER_OPS and lease_id is None))
+    require(_integer(admission_run_id, 1, 2**63 - 1) if operation == SUITE_CLOSURE else admission_run_id is None)
+    enrolled = os.environ.get("G06_MANAGEMENT_ADMISSION_RUN_ID")
+    if enrolled is not None:
+        require(re.fullmatch(r"[1-9][0-9]{0,18}", enrolled) is not None and _integer(int(enrolled), 1))
+        require(admission_run_id is None or admission_run_id == int(enrolled))
+        admission_run_id = int(enrolled)
     authentication, connection, sent = _authentication(), None, False
     try:
         api_token = authentication._secret(os.environ.get("GITHUB_TOKEN"))
         connection = _connect()
         connected = connection[0]
         locator = _CONFIGURATIONS.get(selector) if operation not in OBSERVER_OPS else None
-        split_intake = operation == "run" and locator is None and connection[1][3]
+        split_intake = operation == "run" and locator is None and connection[1][3] and admission_run_id is None
         require(snapshot is None or (split_intake and type(snapshot) is str and HEX.fullmatch(snapshot)))
         message = {"schema": 2, "cell": selector, "operation": operation}
         if locator is not None:
@@ -283,6 +290,8 @@ def _authenticate(selector, operation, lease_id=None, *, artifact=None, snapshot
             message["configuration"] = locator
         elif split_intake:
             message["snapshot"] = snapshot
+        if admission_run_id is not None:
+            message["admission_run_id"] = admission_run_id
         connected.sendall(_frame(message, 1024))
         # Root collects complete installed/process evidence before issuing its
         # nonce. Reuse the existing auth idle wait; frame/nonce deadlines stay fixed.
@@ -1198,6 +1207,48 @@ def observe_operating(case):
             _close(connection)
 
 
+def observe_suite_closure(admission_run_id):
+    """Export the two opaque Root-signed files for the exact current run."""
+    selector = "g06-runner01-suite"
+    connection = _authenticate(selector, SUITE_CLOSURE, admission_run_id=admission_run_id)
+    try:
+        reply = _authenticated_reply(connection[0], idle_seconds=FINAL_OBSERVATION_IDLE_SECONDS)
+        _failure(reply, SUITE_CLOSURE)
+        require(set(reply) == {"schema", "type", "operation", "cell", "payload", "signature"}
+                and type(reply["schema"]) is int and reply["schema"] == 2 and reply["type"] == "suite-closure"
+                and reply["operation"] == SUITE_CLOSURE and reply["cell"] == selector
+                and connection[0].recv(1) == b"")
+        _stable(connection)
+        require(type(reply["payload"]) is str and 0 < len(reply["payload"]) <= 21848
+                and type(reply["signature"]) is str and re.fullmatch(r"[a-f0-9]{128}", reply["signature"]))
+        payload = base64.b64decode(reply["payload"], validate=True)
+        signature = bytes.fromhex(reply["signature"])
+        value = json.loads(payload)
+        require(type(value) is dict and value.get("state") == "closed" and value.get("resources_absent") is True
+                and _integer(value.get("run_id"), 1) and str(value["run_id"]) == os.environ.get("GITHUB_RUN_ID")
+                and type(value.get("attempt")) is int and value["attempt"] == 1
+                and os.environ.get("GITHUB_RUN_ATTEMPT") == "1"
+                and type(value.get("source_sha")) is str and value["source_sha"] == os.environ.get("GITHUB_SHA")
+                and 0 < len(payload) <= 16384)
+        directory, path = _destination(secrets.token_hex(16))
+        try:
+            for name, raw in (("g06-runner01-closure.json", payload), ("g06-runner01-closure.sig", signature)):
+                fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=directory)
+                try:
+                    require(os.write(fd, raw) == len(raw))
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+        artifact = f"g06-runner01-closure-{value['run_id']}-1"
+        _command_output(f"root-closure-directory={path}\nroot-closure-artifact={artifact}\n".encode())
+        return {"schema": 2, "state": "closed", "run_id": value["run_id"], "root_closure_artifact": artifact}
+    finally:
+        _close(connection)
+
+
 def main(argv=None):
     class Parser(argparse.ArgumentParser):
         def error(self, _message):
@@ -1220,6 +1271,8 @@ def main(argv=None):
     for command in ("run-operating", "observe-operating"):
         operating = sub.add_parser(command, add_help=False)
         operating.add_argument("--case", required=True)
+    closure = sub.add_parser(SUITE_CLOSURE, add_help=False)
+    closure.add_argument("--admission-run-id", required=True, type=int)
     recovery = sub.add_parser("recover", add_help=False)
     recovery.add_argument("--selector", required=True)
     for command in ("status", "cancel"):
@@ -1231,7 +1284,7 @@ def main(argv=None):
         limit = 11 if supplied and supplied[0] == "record-upload" else (7 if supplied and supplied[0] in {"run-profile", "observe-profile"} else 5)
         require(len(supplied) <= limit and all(supplied.count(flag) <= 1 for flag in
             ("--selector", "--lease-id", "--profile", "--scenario", "--target", "--artifact-id", "--artifact-digest",
-             "--case", "--require-capability")))
+             "--case", "--require-capability", "--admission-run-id")))
         args = parser.parse_args(supplied)
         if args.command == "check":
             result = check(args.require_capability)
@@ -1241,6 +1294,8 @@ def main(argv=None):
             result = observe_operating(args.case)
         elif args.command == "observe-profile":
             result = observe_profile(args.profile, args.scenario, args.target)
+        elif args.command == SUITE_CLOSURE:
+            result = observe_suite_closure(args.admission_run_id)
         elif args.command == "record-upload":
             result = record_upload(profile_selector(args.profile, args.scenario, args.target), args.artifact_id, args.artifact_digest)
             print(json.dumps(result, sort_keys=True, separators=(",", ":"), allow_nan=False))

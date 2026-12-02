@@ -269,12 +269,23 @@ def _archive_bytes(fd, digest, size):
     return bytes(raw)
 
 
-def _validate_archives(proven, *, artifact_fd, source_fd, controller_fd):
+def _validate_archives(proven, *, artifact_fd, source_fd, controller_fd, fixed_admission=None):
     """Revalidate inert archive content; no publication or identity assertion."""
     require(os.geteuid() == 0, "intake-root-required")
     try:
-        require(type(proven) is acquisition.Acquisition
-                and type(proven.artifact) is acquisition.ArtifactRequest, "intake-acquisition")
+        require(type(proven) is acquisition.Acquisition, "intake-acquisition")
+        if fixed_admission is None:
+            require(type(proven.artifact) is acquisition.ArtifactRequest, "intake-acquisition")
+        else:
+            from . import runner01_admission
+
+            require(type(fixed_admission) is runner01_admission.VerifiedAdmission
+                    and type(proven.artifact) is acquisition.FixedCandidateArtifactRequest
+                    and proven.artifact == fixed_admission.candidate_artifact
+                    and proven.source.repository == acquisition.SUPPLEMENTARY
+                    and proven.source.commit_sha == fixed_admission.source_sha
+                    and proven.controller.repository == acquisition.VALIDATION
+                    and proven.controller.commit_sha == fixed_admission.gateway_sha, "intake-fixed-acquisition")
         fds = (artifact_fd, source_fd, controller_fd)
         identities = [(os.fstat(fd).st_dev, os.fstat(fd).st_ino) for fd in fds]
         stamps = [installation._stamp(os.fstat(fd)) for fd in fds]
