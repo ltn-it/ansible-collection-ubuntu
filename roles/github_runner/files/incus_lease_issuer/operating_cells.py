@@ -118,6 +118,8 @@ def continuation_origin():
 
 
 def validate_continuation_descriptor(value, workflow_sha256, reusable_sha):
+    if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 44:
+        return _validate_forty_fourth_descriptor(value, workflow_sha256, reusable_sha)
     if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 43:
         return _validate_forty_third_descriptor(value, workflow_sha256, reusable_sha)
     if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 42:
@@ -242,7 +244,7 @@ def validate_continuation_commit(commit_native, value, caller_sha, run_id, reusa
                     34: THIRTY_FOURTH_MAIN, 35: THIRTY_FIFTH_MAIN, 36: THIRTY_SIXTH_MAIN,
                     37: THIRTY_SEVENTH_MAIN, 38: THIRTY_EIGHTH_MAIN, 39: THIRTY_NINTH_MAIN,
                     40: FORTIETH_MAIN, 41: FORTY_FIRST_MAIN, 42: FORTY_SECOND_MAIN,
-                    43: FORTY_THIRD_MAIN}
+                    43: FORTY_THIRD_MAIN, 44: FORTY_FOURTH_MAIN}
     require(type(parents) is list and 1 <= len(parents) <= 2
             and all(type(p) is dict and type(p.get("sha")) is str and re.fullmatch("[0-9a-f]{40}", p["sha"])
                     for p in parents) and parents[0]["sha"] == predecessors[value["schema"]]
@@ -299,6 +301,8 @@ ORIGIN_NO_INTAKE = "6019bd8ca2ee3b2784ed90a9c759a7585170a8e385f259e1f4727b308355
 
 
 def validate_continuation_qualification(value):
+    if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 44:
+        return _validate_forty_fourth_qualification(value)
     if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 43:
         return _validate_forty_third_qualification(value)
     if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 42:
@@ -3930,5 +3934,67 @@ def _validate_forty_third_qualification(value):
             and retired["closed_record_sha256"] == FORTY_THIRD_CLOSED_RECORD
             and PurePosixPath(bootstrap["path"]).parent == PurePosixPath(bank["path"]).parent,
             "continuation-forty-third-original-locators")
+    _validate_closed_vm_catalogues(retired, previous["retirement"]["catalogues"])
+    return identities
+
+
+FORTY_FOURTH_MAIN = "30054e9409b7a32175ccde30411319b456b1f5e9"
+FORTY_FOURTH_RUN = 46780641462
+FORTY_FOURTH_CHECKS = (143122162199, 143221720226)
+FORTY_FOURTH_GRAPH = "52189bf94c255e70b6c6841d81bde600722b992d91bb6090ab6e3c6afec947b2"
+FORTY_FOURTH_BOOTSTRAP = "5b6099cfa3615a40924983c9b84332563a2f518460e1738dfde7c719bbbd47eb"
+FORTY_FOURTH_LEASE = "a19f42883d4e9c4013ec83e3649f55a5"
+FORTY_FOURTH_CLOSED_RECORD = "ba162138dc5ac5435f6feddc16a422614fb578598932d5a9294d0b3e64372dc7"
+FORTY_FOURTH_ARCHIVE = "9ea83f95715db08d95f18201ccf8fbc98a48471c1b6dfa1297920375aefa74d5"
+FORTY_FOURTH_TERMINAL = "8e89cb5f15faf1f6891fae68ddd13dcc0c38fef426ba207c0cf2aa6bf89d6bc0"
+FORTY_FOURTH_QUALIFICATION = "60cfe0fcdcbc82b62cebe9e5f408947f5ad3a9497a0e2a969f9c6887db715c05"
+FORTY_FOURTH_REASON = "terminal-original-push-after-native-vm-cleanup"
+FORTY_FOURTH_SUCCESSOR_REUSABLE = "3ac6b17022fbc317d0bbbb0107088ff76f0a59cc"
+FORTY_FOURTH_SUCCESSOR_WORKFLOW = "208a3e2a2598ad1058d1d0d75bc6b5e2f8740499a003aa935d739fddbf4265aa"
+
+
+def forty_fourth_native_projection(run, inventory, checks):
+    return _terminal_native_projection(run, inventory, checks, FORTY_THIRD_SUCCESSOR_REUSABLE,
+                                       FORTY_FOURTH_GRAPH, FORTY_FOURTH_CHECKS, FORTY_FOURTH_MAIN)
+
+
+def _validate_forty_fourth_descriptor(value, workflow_sha256, reusable_sha):
+    cell_contract._commit(FORTY_FOURTH_SUCCESSOR_REUSABLE)
+    engine_policy._hash(FORTY_FOURTH_SUCCESSOR_WORKFLOW)
+    engine_policy._keys(value, {"schema", "reason", "qualification", "successor"})
+    ref = engine_policy._keys(value["qualification"], {"path", "sha256"})
+    engine_policy._path(ref["path"])
+    require(value["reason"] == FORTY_FOURTH_REASON and ref["sha256"] == FORTY_FOURTH_QUALIFICATION,
+            "continuation-forty-fourth-qualification")
+    successor = value["successor"]
+    _validate_pinned_operating_successor(successor, workflow_sha256, reusable_sha,
+        first_parent=FORTY_FOURTH_MAIN, expected_workflow=FORTY_FOURTH_SUCCESSOR_WORKFLOW,
+        expected_reusable=FORTY_FOURTH_SUCCESSOR_REUSABLE, reason="continuation-forty-fourth-successor")
+    require(successor["source_sha"] != FORTY_FOURTH_MAIN and successor["run_id"] > FORTY_FOURTH_RUN,
+            "continuation-forty-fourth-replay")
+    return value
+
+
+def _validate_forty_fourth_qualification(value):
+    engine_policy._keys(value, {"schema", "purpose", "native_forty_fourth", "previous_qualification", "retirement"})
+    require(value["purpose"] == FORTY_FOURTH_REASON and ledger.digest(value) == FORTY_FOURTH_QUALIFICATION
+            and ledger.digest(value["native_forty_fourth"]) == FORTY_FOURTH_GRAPH,
+            "continuation-forty-fourth-history")
+    previous = value["previous_qualification"]
+    require(previous["schema"] == 43, "continuation-forty-fourth-previous-schema")
+    identities = _validate_forty_third_qualification(previous)
+    retired = engine_policy._keys(value["retirement"], {"original_bootstrap", "original_bank",
+                                                        "closed_record_sha256", "entries", "catalogues"})
+    bootstrap = engine_policy._keys(retired["original_bootstrap"], {"path", "sha256", "device", "inode"})
+    bank = engine_policy._keys(retired["original_bank"], {"path", "device", "inode", "state_file_sha256"})
+    for locator in (bootstrap, bank):
+        engine_policy._path(locator["path"])
+        for coordinate in ("device", "inode"):
+            engine_policy._integer(locator[coordinate], 1, 2**63 - 1)
+    engine_policy._hash(bank["state_file_sha256"])
+    require(bootstrap["sha256"] == FORTY_FOURTH_BOOTSTRAP
+            and retired["closed_record_sha256"] == FORTY_FOURTH_CLOSED_RECORD
+            and PurePosixPath(bootstrap["path"]).parent == PurePosixPath(bank["path"]).parent,
+            "continuation-forty-fourth-original-locators")
     _validate_closed_vm_catalogues(retired, previous["retirement"]["catalogues"])
     return identities
