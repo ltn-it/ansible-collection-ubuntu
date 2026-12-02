@@ -519,8 +519,9 @@ def _create(parent, name, raw):
 def _archive(members, maximum):
     buffer = io.BytesIO()
     with gzip.GzipFile(fileobj=buffer, mode="wb", filename="", mtime=0) as compressed:
-        with tarfile.open(fileobj=compressed, mode="w", format=tarfile.USTAR_FORMAT) as stream:
+        with tarfile.open(fileobj=compressed, mode="w", format=tarfile.GNU_FORMAT) as stream:
             for name, raw in sorted(members.items()):
+                _safe_member(name)
                 row = tarfile.TarInfo(name)
                 row.size, row.mode, row.uid, row.gid, row.mtime = len(raw), 0o600, 0, 0, 0
                 stream.addfile(row, io.BytesIO(raw))

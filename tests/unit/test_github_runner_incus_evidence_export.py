@@ -71,6 +71,25 @@ class NormalizationTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             export.export_existing(None, None, None, None, None, None, output_path="/job")
 
+    def test_real_long_evidence_name_is_deterministic_without_pax_metadata(self):
+        name = (
+            "evidence/dependencies/keycloak-heavy/ubuntu-24.04/"
+            "keycloak-heavy-46869592573-1-ubuntu-24-e3c780a5f9ac484306535ff0-"
+            "20261202T144259871094744-container-image-digests.json"
+        )
+        members = {name: b"exact C44 sanitized dependency evidence"}
+        first = export._archive(members, 1024 * 1024)
+        self.assertEqual(export._archive(members, 1024 * 1024), first)
+        with tarfile.open(fileobj=io.BytesIO(first), mode="r:gz") as archive:
+            self.assertEqual(archive.getnames(), [name])
+            [member] = archive.getmembers()
+            self.assertEqual(member.pax_headers, {})
+            self.assertTrue(member.isfile())
+            self.assertEqual((member.uid, member.gid, member.mode, member.mtime), (0, 0, 0o600, 0))
+            self.assertEqual(archive.extractfile(member).read(), members[name])
+        with self.assertRaises(Denied):
+            export._archive({"../unsafe": b"x"}, 1024 * 1024)
+
 
 @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0, "private Root Linux EE only")
 class RootExportTests(unittest.TestCase):
