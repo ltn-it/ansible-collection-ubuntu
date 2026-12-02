@@ -96,7 +96,7 @@ class ObservationChurnTests(unittest.TestCase):
         self.assertEqual(acquire.call_args_list, [mock.call(3, 'actual-info', 25882, 20)] * 2)
 
     def test_live_reference_and_unknown_permission_never_retry(self):
-        for reason in ['fence-proc-terminal-group-unproven', 'fence-namespace-fd-live', 'cleanup-consumers-fd-table-unavailable',
+        for reason in ['fence-namespace-fd-live', 'cleanup-consumers-fd-table-unavailable',
                        'fence-proc-bounds', 'foreign-unclassified-error']:
             with self.subTest(reason=reason), \
                  mock.patch.object(network_fence, '_namespace_refs_drained_once', side_effect=Denied(reason)) as acquire:
@@ -109,6 +109,39 @@ class ObservationChurnTests(unittest.TestCase):
              mock.patch.object(network_fence, "_namespace_refs_drained_once",
                                side_effect=[Denied("fence-proc-group-exited"), None]) as acquire:
             network_fence._namespace_refs_drained(3, "actual-info", 25882)
+        self.assertEqual(acquire.call_args_list, [mock.call(3, "actual-info", 25882, 20)] * 2)
+
+    def test_unproven_terminal_group_reacquires_all_references(self):
+        with mock.patch.object(network_fence.time, "monotonic", return_value=10), \
+             mock.patch.object(network_fence, "_namespace_refs_drained_once",
+                               side_effect=[Denied("fence-proc-terminal-group-unproven"), None]) as acquire:
+            network_fence._namespace_refs_drained(3, "actual-info", 25882)
+        self.assertEqual(acquire.call_args_list, [mock.call(3, "actual-info", 25882, 20)] * 2)
+
+    def test_unproven_terminal_group_reacquisition_remains_bounded(self):
+        with mock.patch.object(network_fence.time, "monotonic", return_value=10), \
+             mock.patch.object(network_fence, "_namespace_refs_drained_once",
+                               side_effect=Denied("fence-proc-terminal-group-unproven")) as acquire:
+            with self.assertRaisesRegex(Denied, "fence-proc-acquire-unstable"):
+                network_fence._namespace_refs_drained(3, "actual-info", 25882)
+        self.assertEqual(acquire.call_count, 32)
+
+    def test_unproven_terminal_group_reacquisition_keeps_original_deadline(self):
+        with mock.patch.object(network_fence.time, "monotonic", side_effect=[10, 10, 20]), \
+             mock.patch.object(network_fence, "_namespace_refs_drained_once",
+                               side_effect=Denied("fence-proc-terminal-group-unproven")) as acquire:
+            with self.assertRaisesRegex(Denied, "fence-proc-bounds"):
+                network_fence._namespace_refs_drained(3, "actual-info", 25882)
+        acquire.assert_called_once_with(3, "actual-info", 25882, 20)
+
+    def test_unproven_terminal_group_then_live_reference_still_denies(self):
+        with mock.patch.object(network_fence.time, "monotonic", return_value=10), \
+             mock.patch.object(network_fence, "_namespace_refs_drained_once", side_effect=[
+                 Denied("fence-proc-terminal-group-unproven"),
+                 Denied("fence-namespace-task-live"),
+             ]) as acquire:
+            with self.assertRaisesRegex(Denied, "^fence-namespace-task-live$"):
+                network_fence._namespace_refs_drained(3, "actual-info", 25882)
         self.assertEqual(acquire.call_args_list, [mock.call(3, "actual-info", 25882, 20)] * 2)
 
     def test_burst_of_discarded_scans_can_finish_inside_the_same_deadline(self):
@@ -279,7 +312,8 @@ class ProcessNamespaceChurnTests(unittest.TestCase):
                 scan.assert_called_once_with(*self.arguments)
 
     def test_live_socket_and_inaccessible_socket_hold_without_retry(self):
-        for reason in ("fence-namespace-socket-live", "fence-socket-namespace-unavailable"):
+        for reason in ("fence-namespace-socket-live", "fence-socket-namespace-unavailable",
+                       "fence-proc-terminal-group-unproven"):
             with self.subTest(reason=reason), \
                  mock.patch.object(network_fence.time, "monotonic", return_value=10), \
                  mock.patch.object(network_fence, "_leader_stat") as process_stat, \

@@ -994,6 +994,11 @@ def _require_drained_socket_namespace(borrowed, observed, namespace):
 
 
 _PROC_CENSUS_CHURN = {"fence-proc-fds-changed", "fence-proc-changed", "fence-proc-task-changed"}
+_PROC_CENSUS_REACQUIRE = {
+    *_PROC_CENSUS_CHURN,
+    "fence-proc-group-exited",
+    "fence-proc-terminal-group-unproven",
+}
 
 
 def _check_terminal_group(process, pidfd, before):
@@ -1044,7 +1049,7 @@ def _namespace_refs_drained(witness_fd, info, cookie):
         except (FileNotFoundError, ProcessLookupError):
             pass  # Discard every partial observation; all FDs close in finally.
         except Denied as error:
-            if str(error) != "fence-proc-group-exited" and str(error) not in _PROC_CENSUS_CHURN:
+            if str(error) not in _PROC_CENSUS_REACQUIRE:
                 raise
     # Keep the typed hold for callers. Record only the constant for this exit.
     identity._diagnostic_failed("namespace-census", Denied("fence-proc-acquire-unstable"))

@@ -1,0 +1,6 @@
+---
+bugfixes:
+  - >-
+    github_runner - restart the complete Incus namespace census within its
+    existing deadline when a terminal task cannot yet prove whole-group exit.
+    Persistent ambiguity and any live reference continue to hold admission.
