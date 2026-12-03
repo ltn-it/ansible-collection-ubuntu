@@ -423,7 +423,7 @@ install_collection_dependency() {
   fi
 
   echo "Installing dependency ${dep_spec} into ${COLLECTIONS_DIR}..." >&2
-  ansible-galaxy collection install "$dep_spec" -p "${COLLECTIONS_DIR}" --force >&2
+  ansible-galaxy collection install "$dep_spec" -p "${COLLECTIONS_DIR}" --force --no-cache >&2
 }
 
 if [ "${offline_local_only}" = 1 ]; then
@@ -442,6 +442,7 @@ else
     ansible-galaxy collection install \
       -r "${requirements_snapshot}" \
       -p "${COLLECTIONS_DIR}" \
+      --no-cache \
       --force >&2
   else
     for dep_spec in "${dep_specs[@]}"; do
