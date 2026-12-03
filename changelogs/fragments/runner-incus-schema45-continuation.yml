@@ -1,0 +1,6 @@
+---
+bugfixes:
+  - >-
+    github_runner - Validate the closed C44 lease for the future Schema-45
+    continuation while binding its sealed native snapshot separately from the
+    completed provider graph and keeping unpublished successor pins closed.

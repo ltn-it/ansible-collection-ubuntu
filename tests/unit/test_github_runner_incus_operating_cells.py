@@ -1220,6 +1220,99 @@ class OperatingCellTests(unittest.TestCase):
                 with self.assertRaisesRegex(Denied, "continuation-forty-fourth-successor"):
                     cells.validate_continuation_commit(native, wrong, caller, run, controller)
 
+    def test_forty_fifth_qualification_keeps_sealed_snapshot_separate_from_final_graph(self):
+        sealed_graph = {"state": "sealed-before-final-jobs"}
+        final_graph = {"state": "complete-final-provider-graph"}
+        terminal = {
+            "schema": 1,
+            "repository": "ltn-it/ansible-collection-supplementary",
+            "repository_id": 1103407173,
+            "run_id": cells.FORTY_FIFTH_RUN,
+            "run_attempt": 1,
+            "job_id": cells.FORTY_FIFTH_CHECKS[0],
+            "check_run_id": cells.FORTY_FIFTH_CHECKS[0],
+            "source_sha": cells.FORTY_FIFTH_MAIN,
+            "controller_sha": cells.FORTY_FOURTH_SUCCESSOR_REUSABLE,
+            "cell_sha256": "a" * 64,
+            "conclusion": "failure",
+            "completed_at": 1,
+            "observed_at": 2,
+            "native_sha256": ledger.digest(sealed_graph),
+        }
+        native = {"sealed_terminal": terminal, "final_graph": final_graph}
+        owners = {"intake": "native_intake_catalogue", "configuration": "native_run_configuration_catalogue"}
+        historical = "b" * 64
+        catalogues = {name: {historical: "c" * 64} for name in owners.values()}
+        previous = {"schema": 44, "retirement": {"catalogues": catalogues}}
+        entries = {kind: {"name": key * 64, "device": 1, "inode": index, "receipt_sha256": "d" * 64,
+                          "inventory_sha256": "e" * 64}
+                   for index, (kind, key) in enumerate((("intake", "f"), ("configuration", "1")), start=4)}
+        qualification = {
+            "schema": 45, "purpose": cells.FORTY_FIFTH_REASON, "native_forty_fifth": native,
+            "previous_qualification": previous,
+            "retirement": {
+                "original_bootstrap": {"path": "/private/original/bootstrap.json", "device": 1, "inode": 2,
+                                       "sha256": cells.FORTY_FIFTH_BOOTSTRAP},
+                "original_bank": {"path": "/private/original/ledger", "device": 1, "inode": 3,
+                                  "state_file_sha256": "2" * 64},
+                "closed_record_sha256": cells.FORTY_FIFTH_CLOSED_RECORD,
+                "entries": entries,
+                "catalogues": {name: catalogues[name] | {entries[kind]["name"]: entries[kind]["inventory_sha256"]}
+                               for kind, name in owners.items()},
+            },
+        }
+
+        def validate(value):
+            with patch.object(cells, "FORTY_FIFTH_QUALIFICATION", ledger.digest(value)):
+                return cells.validate_continuation_qualification(value)
+
+        with (patch.object(cells, "FORTY_FIFTH_SEALED_GRAPH", ledger.digest(sealed_graph)),
+              patch.object(cells, "FORTY_FIFTH_FINAL_GRAPH", ledger.digest(final_graph)),
+              patch.object(cells, "FORTY_FIFTH_TERMINAL", ledger.digest(terminal)),
+              patch.object(cells, "FORTY_FIFTH_NATIVE_EVIDENCE", ledger.digest(native)),
+              patch.object(cells, "_validate_forty_fourth_qualification", return_value=(1, 2)) as prior):
+            self.assertEqual(validate(qualification), (1, 2))
+            prior.assert_called_once_with(previous)
+            with self.assertRaisesRegex(Denied, "continuation-forty-fifth-previous-schema"):
+                validate(qualification | {"previous_qualification": previous | {"schema": 43}})
+            for kind, changed_native in (
+                ("sealed", native | {"sealed_terminal": terminal | {"observed_at": 3}}),
+                ("final", native | {"final_graph": final_graph | {"drift": True}}),
+            ):
+                changed = qualification | {"native_forty_fifth": changed_native}
+                with self.subTest(kind=kind), self.assertRaisesRegex(
+                        Denied, "continuation-forty-fifth-history"):
+                    validate(changed)
+            for kind, name in owners.items():
+                changed = deepcopy(qualification)
+                del changed["retirement"]["catalogues"][name][entries[kind]["name"]]
+                with self.subTest(catalogue=name), self.assertRaisesRegex(Denied, "catalogue-extension"):
+                    validate(changed)
+
+    def test_forty_fifth_descriptor_rejects_missing_or_mismatched_successor_pins(self):
+        caller = "3" * 40
+        run = cells.FORTY_FIFTH_RUN + 1
+        controller = cells.FORTY_FIFTH_SUCCESSOR_REUSABLE
+        workflow = cells.FORTY_FIFTH_SUCCESSOR_WORKFLOW
+        descriptor = {
+            "schema": 45, "reason": cells.FORTY_FIFTH_REASON,
+            "qualification": {"path": "/private/qualification.json", "sha256": cells.FORTY_FIFTH_QUALIFICATION},
+            "successor": {"run_id": run, "run_attempt": 1, "source_sha": caller,
+                          "first_parent": cells.FORTY_FIFTH_MAIN, "reusable_sha": controller,
+                          "source_workflow_sha256": workflow},
+        }
+        commit = {"sha": caller, "parents": [{"sha": cells.FORTY_FIFTH_MAIN}]}
+        cells.validate_continuation_descriptor(descriptor, workflow, controller)
+        cells.validate_continuation_commit(commit, descriptor, caller, run, controller)
+        for pin in ("FORTY_FIFTH_SUCCESSOR_REUSABLE", "FORTY_FIFTH_SUCCESSOR_WORKFLOW"):
+            with (self.subTest(missing=pin), patch.object(cells, pin, None),
+                  self.assertRaisesRegex(Denied, "continuation-forty-fifth-successor-unpublished")):
+                cells.validate_continuation_descriptor(descriptor, workflow, controller)
+        for mismatched_workflow, mismatched_controller in (("9" * 64, controller), (workflow, "8" * 40)):
+            with (self.subTest(workflow=mismatched_workflow, controller=mismatched_controller),
+                  self.assertRaisesRegex(Denied, "continuation-forty-fifth-successor")):
+                cells.validate_continuation_descriptor(descriptor, mismatched_workflow, mismatched_controller)
+
     def test_business_roles_guard_remains_required_in_existing_parser(self):
         _, native, who = fixture()
         matrix = {key: "supported" for key in cell_contract.MATRIX_KEYS}
