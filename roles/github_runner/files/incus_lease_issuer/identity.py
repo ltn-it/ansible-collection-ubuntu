@@ -336,6 +336,24 @@ class Policy:
             "invalid-policy-native-job-name")
 
 
+@dataclass(frozen=True, kw_only=True)
+class FixedRunner01Policy(Policy):
+    fixed_runner01_run_id: int
+
+    def validate(self):
+        super().validate()
+        require(type(self.fixed_runner01_run_id) is int and 0 < self.fixed_runner01_run_id < 2**63
+                and self.repository == "ltn-it/ansible-collection-supplementary"
+                and self.repository_id == 1103407173 and self.owner_id == 54334171
+                and self.workflow_path == ".github/workflows/g06-runner01.yml"
+                and self.reusable_repository == "ltn-it/modulix-validation"
+                and self.reusable_path == self.workflow_path and self.runner_id == 78
+                and self.actor_ids == frozenset({76040632, 247824904})
+                and self.subject == "repo:ltn-it/ansible-collection-supplementary:environment:heavy-isolated-pilot"
+                and self.visibility == "public" and self.required_native_job_name is not None,
+                "invalid-policy-fixed-runner01")
+
+
 def validation_main_receiver(policy):
     """Separate closed invocation domain derived only from trusted Root policy.
 
@@ -354,7 +372,7 @@ def validation_main_receiver(policy):
 
 def policy_digest(policy):
     """Bind the complete Root-selected verification domain, not just Git SHAs."""
-    require(type(policy) is Policy, "invalid-policy-type")
+    require(type(policy) in (Policy, FixedRunner01Policy), "invalid-policy-type")
     policy.validate()
     value = asdict(policy)
     value["actor_ids"] = sorted(policy.actor_ids)
@@ -423,7 +441,7 @@ def verify_claims(token, jwks_json, policy, audience, now):
             and re.fullmatch(r"[A-Za-z0-9._:-]{1,256}", claims["jti"]), "missing-token-id")
     for field, wanted in {"repository": policy.repository, "repository_owner": policy.repository.split("/")[0],
                           "repository_visibility": policy.visibility, "sub": policy.subject,
-                          "event_name": "workflow_dispatch" if validation_main_receiver(policy) else "push",
+                          "event_name": _event(policy),
                           "ref": "refs/heads/main", "ref_type": "branch",
                           "sha": policy.caller_sha, "workflow_sha": policy.caller_sha,
                           "workflow_ref": policy.repository + "/" + policy.workflow_path + "@refs/heads/main",
@@ -440,9 +458,15 @@ def verify_claims(token, jwks_json, policy, audience, now):
     if validation_main_receiver(policy):
         require(claims["actor"] == "lightning-it-release-automation[bot]", "claim-receiver-actor")
     require(integer(claims.get("run_attempt")) == 1, "unsupported-attempt")
-    integer(claims.get("run_id"))
+    run_id = integer(claims.get("run_id"))
+    if type(policy) is FixedRunner01Policy:
+        require(run_id == policy.fixed_runner01_run_id, "claim-fixed-runner01-run")
     integer(claims.get("check_run_id"))
     return claims
+
+
+def _event(policy):
+    return "workflow_dispatch" if (validation_main_receiver(policy) or type(policy) is FixedRunner01Policy) else "push"
 
 
 def _assigned_job(claims, policy, run, jobs, *, run_status):
@@ -450,7 +474,7 @@ def _assigned_job(claims, policy, run, jobs, *, run_status):
     require(type(run) is dict and type(jobs) is dict, "invalid-native-snapshot")
     require(run.get("id") == run_id and type(run.get("id")) is int
             and type(run.get("run_attempt")) is int and run["run_attempt"] == 1
-            and run.get("event") == ("workflow_dispatch" if validation_main_receiver(policy) else "push")
+            and run.get("event") == _event(policy)
             and run.get("head_branch") == "main"
             and run.get("head_sha") == policy.caller_sha and run.get("status") == run_status
             and run.get("conclusion") is None
@@ -465,6 +489,9 @@ def _assigned_job(claims, policy, run, jobs, *, run_status):
             and owner["id"] == policy.owner_id and owner.get("login") == policy.repository.split("/")[0]
             and repo.get("private") is (policy.visibility != "public"), "native-repository-mismatch")
     head_repo = run.get("head_repository")
+    if type(policy) is FixedRunner01Policy:
+        require(run_id == policy.fixed_runner01_run_id and type(head_repo) is dict
+                and head_repo.get("full_name") == policy.repository, "native-fixed-runner01-source")
     if head_repo is not None:
         require(type(head_repo) is dict and type(head_repo.get("id")) is int
                 and head_repo["id"] == policy.repository_id, "forked-native-source")
@@ -473,6 +500,9 @@ def _assigned_job(claims, policy, run, jobs, *, run_status):
         require(type(actor) is dict and type(actor.get("id")) is int and actor["id"] == integer(claims["actor_id"])
                 and actor.get("login") == claims.get("actor")
                 and actor.get("type") == ("Bot" if validation_main_receiver(policy) else "User"), "native-actor")
+    if type(policy) is FixedRunner01Policy:
+        require(claims["actor"] == {76040632: "litroc", 247824904: "litdeg"}[integer(claims["actor_id"])],
+                "native-fixed-runner01-actor")
     referenced = run.get("referenced_workflows", [])
     if validation_main_receiver(policy):
         require(type(referenced) is list and 1 <= len(referenced) <= 2 and all(
@@ -501,6 +531,10 @@ def _assigned_job(claims, policy, run, jobs, *, run_status):
             and job.get("conclusion") is None and type(job.get("runner_id")) is int
             and job["runner_id"] == policy.runner_id and job.get("runner_name") == policy.runner_name,
             "native-job-assignment")
+    if type(policy) is FixedRunner01Policy:
+        require(type(job.get("runner_group_id")) is int and job["runner_group_id"] == 8
+                and type(job.get("labels")) is list and "ciwkr01" in job["labels"],
+                "native-fixed-runner01-assignment")
     return job
 
 
@@ -741,7 +775,8 @@ def _read_assignment(token, policy, audience, peer_uid, access_token, reader, cl
     # signed assignment is first verified and consume it only after refresh.
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(max_workers=1) as pool:
-        pending = pool.submit(get, prefix + "/contents/.github/workflows/collection-ci.yml?ref=" + first.caller_sha)
+        path = policy.workflow_path if type(policy) is FixedRunner01Policy else ".github/workflows/collection-ci.yml"
+        pending = pool.submit(get, prefix + "/contents/" + path + "?ref=" + first.caller_sha)
         current = refresh()
         contents = pending.result()
         if remaining_retries < 2:

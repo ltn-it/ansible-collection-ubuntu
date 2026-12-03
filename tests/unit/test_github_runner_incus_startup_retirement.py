@@ -716,6 +716,58 @@ class PostEngineArchiveTests(unittest.TestCase):
         with self.assertRaisesRegex(identity.Denied, "engine-other-pilot-lease-active"):
             ledger.Ledger._require_exclusive_preparation({"leases": {self.lease: self.record}})
 
+    def test_fixed_gateway_rechecks_closed_post_engine_failure_with_no_uploaded_evidence(self):
+        from incus_lease_issuer import fixed_gateway
+
+        observation = self.permit_observation()
+
+        def publish_permit():
+            observation["original_sha256"] = ledger.digest(self.record)
+            permit = startup_retirement._publish_post_engine_permit(None, self.owner, self.store, observation)
+            return self.folder, permit["archive_sha256"]
+
+        with mock.patch.object(self, "publish", side_effect=publish_permit):
+            _, archive = self.completed_cleanup()
+        permit = self.locate_permit()
+        checked = {"incus": {}, "certificate_scope_absent": True, "project_volumes": [],
+                   "fence": {"admitted": 0}, "slice": "absent", "local_consumer_census": "verified"}
+        resources = checked | {"default_image_sha256": None}
+        originals = {}
+        for operation, nonce in (("engine-release", "1" * 32), ("context-delete", "2" * 32)):
+            effect = self.record["effects"][operation]
+            effect.update(cleanup_postcheck=nonce, cleanup_observation={"nonce": nonce,
+                "name": "cleanup-observation-" + nonce + ".bin", "sha256": "4" * 64, "size": 20})
+            originals[operation] = deepcopy(effect)
+        with mock.patch.object(self.store, "require_cleanup_complete"):
+            journal = self.read_cleanup_journal(archive)
+        persisted = journal | {"state": "verified-absence", "permit_sha256": permit["permit_sha256"],
+                               "resources_sha256": ledger.digest(resources)}
+        absence = startup_retirement._publish_post_engine_readback(self.store, self.lease, persisted)
+        for operation, original in originals.items():
+            effect = self.record["effects"][operation]
+            nonce = effect.pop("cleanup_postcheck")
+            effect["cleanup_postcheck_resolution"] = {"kind": "fresh-root-readback", "nonce": nonce,
+                "original_receipt_sha256": ledger.digest(original), "observation_sha256": "7" * 64,
+                "original_budget_success": False}
+        self.record.update(state="closed", closed_at=499)
+        arguments = (None, self.owner.registry, self.owner.selector, self.store, self.lease, self.record, self.config)
+        with (mock.patch.object(fixed_gateway, "_engine_absence", return_value=(checked, mock.sentinel.cleanup)) as live,
+              mock.patch.object(self.store, "require_cleanup_complete",
+                  side_effect=lambda _: ledger.Ledger._cleanup_complete(list(self.record["effects"].values()))),
+              mock.patch.object(startup_retirement, "_publish_post_engine_readback") as republish,
+              mock.patch.object(self.store, "close") as close):
+            self.assertEqual(fixed_gateway._closure_evidence(*arguments),
+                             (resources, {"private_manifest_sha256": archive, "absence_sha256": absence}))
+            live.return_value = (checked | {"fence": {"admitted": 1}}, mock.sentinel.cleanup)
+            with self.assertRaisesRegex(identity.Denied, "g06-fixed-closure-post-engine-readback"):
+                fixed_gateway._closure_evidence(*arguments)
+            live.return_value = (checked, mock.sentinel.cleanup)
+            self.record["effects"]["engine-release"]["cleanup_postcheck_resolution"]["original_receipt_sha256"] = "0" * 64
+            with self.assertRaisesRegex(identity.Denied, "post-engine-closed-witness-digest"):
+                fixed_gateway._closure_evidence(*arguments)
+            republish.assert_not_called()
+            close.assert_not_called()
+
     def test_unknown_or_crossed_delete_is_held_before_cleanup_postcheck(self):
         _, binding = self.completed_cleanup()
         operation = self.record["effects"]["project-delete"]

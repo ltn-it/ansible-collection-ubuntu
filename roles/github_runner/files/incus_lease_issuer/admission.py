@@ -57,7 +57,7 @@ def _absolute(value):
 def _validate_policy(policy):
     _root()
     require(type(policy) is AdmissionPolicy and type(policy.collector) is collector.CollectorPolicy
-            and type(policy.identity) is identity.Policy, "admission-policy")
+            and type(policy.identity) in (identity.Policy, identity.FixedRunner01Policy), "admission-policy")
     policy.identity.validate()
     native_name = getattr(policy.identity, "required_native_job_name", None)
     require(type(native_name) is str and 0 < len(native_name) <= 1024

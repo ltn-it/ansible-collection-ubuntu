@@ -458,6 +458,10 @@ class HistoryAcquisitionTests(unittest.TestCase):
             self.assert_continuation_native_family_drift_rejected(
                 44, (*through_c38, "thirty_ninth", "fortieth", "forty_first", "forty_second", "forty_third",
                      "forty_fourth"), check_all_drift=True)
+        with self.subTest(schema=45):
+            self.assert_continuation_native_family_drift_rejected(
+                45, (*through_c38, "thirty_ninth", "fortieth", "forty_first", "forty_second", "forty_third",
+                     "forty_fourth", "forty_fifth"), check_all_drift=True)
 
     def assert_continuation_native_family_drift_rejected(self, schema, phases, *, check_all_drift=False):
         receipt = self.receipt
@@ -466,7 +470,9 @@ class HistoryAcquisitionTests(unittest.TestCase):
             checks = {}
             for phase in phases:
                 graph = {"fixture": phase}
-                receipt = {"previous_qualification": receipt, f"native_{phase}": graph}
+                native = ({"sealed_terminal": {"fixture": "sealed"}, "final_graph": graph}
+                          if phase == "forty_fifth" else graph)
+                receipt = {"previous_qualification": receipt, f"native_{phase}": native}
                 checks[phase] = stack.enter_context(patch.object(f, f"_continuation_{phase}_native", return_value=graph))
             f._continuation_native_histories(self.get, {"schema": schema}, receipt)
             self.assertCountEqual(legacy["finished"], NAMES)
@@ -477,8 +483,12 @@ class HistoryAcquisitionTests(unittest.TestCase):
                 family = broken
                 for _ in range(depth):
                     family = family["previous_qualification"]
-                family[f"native_{phase}"] = {"fixture": "different"}
-                reason = f"continuation-{phase.replace('_', '-')}-native-drift"
+                if phase == "forty_fifth":
+                    family[f"native_{phase}"]["final_graph"] = {"fixture": "different"}
+                    reason = "continuation-forty-fifth-final-graph-drift"
+                else:
+                    family[f"native_{phase}"] = {"fixture": "different"}
+                    reason = f"continuation-{phase.replace('_', '-')}-native-drift"
                 with self.subTest(phase=phase), self.assertRaisesRegex(Denied, reason):
                     f._continuation_native_histories(self.get, {"schema": schema}, broken)
 

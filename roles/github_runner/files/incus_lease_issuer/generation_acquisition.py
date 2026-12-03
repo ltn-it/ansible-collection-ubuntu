@@ -64,10 +64,15 @@ class MainArtifactRequest(ArtifactRequest):
 
 
 @dataclass(frozen=True)
+class FixedCandidateArtifactRequest(ArtifactRequest):
+    """Original Collection CI producer identified by a Root-verified fixed G06 receipt."""
+
+
+@dataclass(frozen=True)
 class AcquisitionRequest:
     source: CommitRequest
     controller: CommitRequest
-    artifact: ArtifactRequest | MainArtifactRequest
+    artifact: ArtifactRequest
     credential_path: str
     credential_sha256: str
     max_archive_bytes: int
@@ -100,7 +105,7 @@ class CommitAcquisition:
 class Acquisition:
     source: CommitAcquisition
     controller: CommitAcquisition
-    artifact: ArtifactRequest | MainArtifactRequest
+    artifact: ArtifactRequest
     artifact_sha256: str
     artifact_size: int
     provenance_sha256: str
@@ -130,7 +135,7 @@ def _validate(request):
                 and type(item.repository_id) is int and item.repository_id == REPOSITORIES[repository], "acquisition-repository")
         _hash(item.commit_sha, HEX40)
     item = request.artifact
-    require(type(item) in (ArtifactRequest, MainArtifactRequest)
+    require(type(item) in (ArtifactRequest, MainArtifactRequest, FixedCandidateArtifactRequest)
             and type(item.run_attempt) is int and item.run_attempt == 1, "acquisition-artifact-request")
     _hash(item.head_sha, HEX40)
     for value in (item.run_id, item.workflow_id, item.artifact_id, item.size_in_bytes):
@@ -145,6 +150,8 @@ def _validate(request):
         require(type(item.name) is str and item.name == "collection-candidate-" + item.head_sha,
                 "acquisition-artifact-name")
         require(item.workflow_path == ".github/workflows/collection-ci.yml", "acquisition-workflow")
+        if type(item) is FixedCandidateArtifactRequest:
+            require(item.workflow_id == 214182490, "acquisition-fixed-candidate-workflow")
     _hash(item.digest_sha256)
     _hash(request.credential_sha256)
     installation._absolute(request.credential_path)
@@ -345,15 +352,16 @@ def _tree(item, request, token, deadline):
 
 
 def _artifact_repository(item):
-    require(type(item) in (ArtifactRequest, MainArtifactRequest), "acquisition-artifact-request")
+    require(type(item) in (ArtifactRequest, MainArtifactRequest, FixedCandidateArtifactRequest),
+            "acquisition-artifact-request")
     return VALIDATION if type(item) is MainArtifactRequest else SUPPLEMENTARY
 
 
-def _main_readback(prefix, item, token, deadline):
+def _attempt_jobs(prefix, run_id, token, deadline):
     """Complete attempt-one job inventory; never follow response URLs."""
     jobs, total = [], None
     for page in range(1, 12):
-        result = _json(prefix + "/actions/runs/" + str(item.run_id)
+        result = _json(prefix + "/actions/runs/" + str(run_id)
             + "/attempts/1/jobs?per_page=100&page=" + str(page), token, deadline)
         require(type(result.get("total_count")) is int and 0 < result["total_count"] <= 1000
                 and type(result.get("jobs")) is list and len(result["jobs"]) <= 100,
@@ -368,6 +376,11 @@ def _main_readback(prefix, item, token, deadline):
             break
     require(len(jobs) == total and all(type(job.get("id")) is int and job["id"] > 0 for job in jobs)
             and len({job["id"] for job in jobs}) == total, "acquisition-main-jobs")
+    return {"total_count": total, "jobs": jobs}
+
+
+def _main_readback(prefix, item, token, deadline):
+    jobs = _attempt_jobs(prefix, item.run_id, token, deadline)["jobs"]
     found = [job for job in jobs if job.get("name") == "Nexus exact-byte readback"]
     require(len(found) == 1, "acquisition-main-readback")
     job = found[0]
@@ -377,6 +390,57 @@ def _main_readback(prefix, item, token, deadline):
     return job["id"]
 
 
+def fixed_candidate_from_native(*, run_id, head_sha, artifact_id, digest_sha256, run, attempt, jobs, artifact):
+    """Reconstruct only the receipt-named Collection CI artifact from native data."""
+    for wanted in (run_id, artifact_id):
+        _positive(wanted)
+    _hash(head_sha, HEX40)
+    _hash(digest_sha256)
+    workflow_id, path = 214182490, ".github/workflows/collection-ci.yml"
+    repository_id = REPOSITORIES[SUPPLEMENTARY]
+    for active in (run, attempt):
+        require(type(active) is dict and type(active.get("id")) is int and active["id"] == run_id
+                and type(active.get("run_attempt")) is int and active["run_attempt"] == 1
+                and type(active.get("workflow_id")) is int and active["workflow_id"] == workflow_id
+                and active.get("path") == path and active.get("event") == "push"
+                and active.get("head_branch") == "main" and active.get("head_sha") == head_sha
+                and (active.get("status"), active.get("conclusion"))
+                in (("completed", "success"), ("completed", "failure"), ("in_progress", None)),
+                "acquisition-fixed-candidate-run")
+        for key in ("repository", "head_repository"):
+            repo = active.get(key)
+            require(type(repo) is dict and type(repo.get("id")) is int and repo["id"] == repository_id
+                    and repo.get("full_name") == SUPPLEMENTARY, "acquisition-fixed-candidate-repository")
+    require(type(jobs) is dict and type(jobs.get("jobs")) is list and type(jobs.get("total_count")) is int
+            and 0 < jobs["total_count"] == len(jobs["jobs"]) <= 1000, "acquisition-fixed-candidate-jobs")
+    rows = jobs["jobs"]
+    require(all(type(job) is dict and type(job.get("id")) is int and job["id"] > 0 for job in rows)
+            and len({job["id"] for job in rows}) == len(rows), "acquisition-fixed-candidate-jobs")
+    matches = [job for job in rows if job.get("name") == "Collection / Build and Install"]
+    require(len(matches) == 1, "acquisition-fixed-candidate-build")
+    job = matches[0]
+    require(type(job.get("run_id")) is int and job["run_id"] == run_id
+            and type(job.get("run_attempt")) is int and job["run_attempt"] == 1
+            and job.get("head_sha") == head_sha and job.get("status") == "completed"
+            and job.get("conclusion") == "success"
+            and type(job.get("runner_group_id")) is int and job["runner_group_id"] == 0
+            and type(job.get("runner_id")) is int and job["runner_id"] > 0,
+            "acquisition-fixed-candidate-build")
+    name = "collection-candidate-" + head_sha
+    require(type(artifact) is dict and type(artifact.get("id")) is int and artifact["id"] == artifact_id
+            and artifact.get("name") == name and artifact.get("expired") is False
+            and artifact.get("digest") == "sha256:" + digest_sha256, "acquisition-fixed-candidate-artifact")
+    linked = artifact.get("workflow_run")
+    require(type(linked) is dict and type(linked.get("id")) is int and linked["id"] == run_id
+            and type(linked.get("repository_id")) is int and linked["repository_id"] == repository_id
+            and type(linked.get("head_repository_id")) is int and linked["head_repository_id"] == repository_id
+            and linked.get("head_branch") == "main" and linked.get("head_sha") == head_sha,
+            "acquisition-fixed-candidate-artifact")
+    size = artifact.get("size_in_bytes")
+    _positive(size, MAX_ARCHIVE)
+    return FixedCandidateArtifactRequest(run_id, 1, head_sha, workflow_id, path, artifact_id, name, digest_sha256, size)
+
+
 def _native(request, token, deadline):
     item = request.artifact
     repository = _artifact_repository(item)
@@ -384,6 +448,15 @@ def _native(request, token, deadline):
     prefix = "/repos/" + repository
     run = _json(prefix+"/actions/runs/"+str(item.run_id), token, deadline)
     attempt = _json(prefix+"/actions/runs/"+str(item.run_id)+"/attempts/1", token, deadline)
+    if type(item) is FixedCandidateArtifactRequest:
+        jobs = _attempt_jobs(prefix, item.run_id, token, deadline)
+        artifact = _json(prefix + "/actions/artifacts/" + str(item.artifact_id), token, deadline)
+        observed = fixed_candidate_from_native(
+            run_id=item.run_id, head_sha=item.head_sha, artifact_id=item.artifact_id, digest_sha256=item.digest_sha256,
+            run=run, attempt=attempt, jobs=jobs, artifact=artifact,
+        )
+        require(observed == item, "acquisition-fixed-candidate-drift")
+        return (observed, next(job["id"] for job in jobs["jobs"] if job["name"] == "Collection / Build and Install"))
     for value in (run, attempt):
         require(type(value.get("id")) is int and value["id"] == item.run_id
                 and type(value.get("run_attempt")) is int and value["run_attempt"] == 1
