@@ -4022,9 +4022,9 @@ FORTY_FIFTH_TERMINAL = "629bd25669b7ac413f68f12f640b19506fc5b84858e1ba2e95f94f84
 FORTY_FIFTH_QUALIFICATION = "d370fcddaab2361c7bd49ae408ca3fd0263327eb4a39b0ad563287c0ea317d49"
 FORTY_FIFTH_REASON = "terminal-original-push-after-native-vm-cleanup"
 FORTY_FIFTH_SUCCESSOR_REUSABLE = "3f84ddf3b3d99725ebe03ac00415007c5dab3ede"
-# Local projection of the six controller replacements in the C44 caller.
+# Include the closed C44 Main predecessor in all three C45 operating guards.
 # Verify against the frozen protected Supplementary workflow before publication.
-FORTY_FIFTH_SUCCESSOR_WORKFLOW = "b0dc24485c10dd08082afbbac57b65c5633c7bbab237fc1ef63ddc5adec6115a"
+FORTY_FIFTH_SUCCESSOR_WORKFLOW = "976bc16c496e3afef261b727b43534fb5b600ddccb8f69306f9a2ef991275cb6"
 
 
 def forty_fifth_native_projection(run, inventory, checks):

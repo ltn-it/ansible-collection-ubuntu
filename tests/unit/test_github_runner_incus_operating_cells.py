@@ -1294,6 +1294,7 @@ class OperatingCellTests(unittest.TestCase):
         run = cells.FORTY_FIFTH_RUN + 1
         controller = cells.FORTY_FIFTH_SUCCESSOR_REUSABLE
         workflow = cells.FORTY_FIFTH_SUCCESSOR_WORKFLOW
+        self.assertEqual(workflow, "976bc16c496e3afef261b727b43534fb5b600ddccb8f69306f9a2ef991275cb6")
         descriptor = {
             "schema": 45, "reason": cells.FORTY_FIFTH_REASON,
             "qualification": {"path": "/private/qualification.json", "sha256": cells.FORTY_FIFTH_QUALIFICATION},
