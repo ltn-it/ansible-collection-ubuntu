@@ -1,0 +1,6 @@
+---
+bugfixes:
+  - >-
+    github_runner - Validate the terminal C45 provider graph and its sole sealed
+    intake for the future Schema-46 continuation while retaining an empty lease
+    bank, an unchanged configuration catalogue, and closed successor pins.

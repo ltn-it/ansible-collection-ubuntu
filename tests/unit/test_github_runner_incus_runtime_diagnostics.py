@@ -1,9 +1,11 @@
 """Bounded private diagnostics; synthetic requests never qualify native admission."""
+from contextlib import nullcontext
 import contextvars
 import json
 import os
 from pathlib import Path
 import socket
+import subprocess
 import sys
 import syslog
 from types import SimpleNamespace
@@ -131,6 +133,123 @@ class DiagnosticsTests(unittest.TestCase):
                 identity._diagnostic_failed("native-histories", identity.Denied(reason))
             self.assertEqual(self.record()["reason"], expected)
         self.assertNotIn(b"synthetic-secret", self.log.call_args.args[0])
+
+    def test_continuation_origin_phases_allow_only_fixed_read_reasons(self):
+        cases = (
+            ("continuation-origin-c12", "cleanup-storage-budget", "cleanup-storage-budget"),
+            ("continuation-origin-c11", "cleanup-consumers-acquire-unstable",
+             "cleanup-consumers-acquire-unstable"),
+            ("continuation-origin-c10", "cleanup-storage-budget synthetic-private", "unclassified"),
+            ("continuation-origin-c9", "continuation-ninth-retired-partial-drift", "unclassified"),
+        )
+        for stage, reason, expected in cases:
+            with self.subTest(stage=stage, reason=reason), identity._diagnostic_request():
+                identity._diagnostic_failed(stage, identity.Denied(reason))
+            self.assertEqual((self.record()["stage"], self.record()["reason"]), (stage, expected))
+        with identity._diagnostic_request():
+            identity._diagnostic_failed("collector", identity.Denied("cleanup-storage-budget"))
+        self.assertEqual(self.record()["reason"], "unclassified")
+        self.assertNotIn(b"synthetic-private", self.log.call_args.args[0])
+
+    def test_continuation_timeout_type_is_fixed_and_original_error_is_re_raised(self):
+        class ForeignTimeout(subprocess.TimeoutExpired):
+            pass
+
+        @identity._diagnostic_step("continuation-origin-c12")
+        def exact(error):
+            raise error
+
+        timeout = subprocess.TimeoutExpired(["synthetic-private-command"], 5,
+                                            output=b"synthetic-private-output")
+        with self.assertRaises(subprocess.TimeoutExpired) as raised:
+            with identity._diagnostic_request():
+                exact(timeout)
+        self.assertIs(raised.exception, timeout)
+        self.assertEqual((self.record()["stage"], self.record()["reason"]),
+                         ("continuation-origin-c12", "subprocess-timeout-expired"))
+        self.assertNotIn(b"synthetic-private", self.log.call_args.args[0])
+
+        with self.assertRaises(ForeignTimeout):
+            with identity._diagnostic_request():
+                exact(ForeignTimeout("synthetic-private-subclass", 5))
+        self.assertEqual((self.record()["stage"], self.record()["reason"]),
+                         ("continuation-origin-c12", "unclassified"))
+        self.assertNotIn(b"synthetic-private", self.log.call_args.args[0])
+
+        with identity._diagnostic_request():
+            identity._diagnostic_failed(
+                "continuation-origin-c12", identity.Denied("subprocess-timeout-expired"))
+        self.assertEqual(self.record()["reason"], "unclassified")
+        with identity._diagnostic_request():
+            identity._diagnostic_failed("engine-spawn", subprocess.TimeoutExpired("private", 5))
+        self.assertEqual(self.record()["reason"], "unclassified")
+
+    def test_authentic_c45_origin_abort_is_refined_without_retry_or_reclassification(self):
+        # Sanitized from the independently qualified terminal run. Bind every
+        # native locator used by this regression; no private stream is stored.
+        fixture_path = Path(__file__).parent / "fixtures/g06-c45-origin-terminal-diagnostic.json"
+        raw = fixture_path.read_bytes()
+        observed = json.loads(raw)
+        self.assertEqual(raw, json.dumps(observed, sort_keys=True, separators=(",", ":")).encode() + b"\n")
+        self.assertEqual(observed, {
+            "check_run_id": 145603020855,
+            "job_id": 145603020855,
+            "reason": "unclassified",
+            "run_attempt": 1,
+            "run_id": 47496623673,
+            "stage": "continuation-origin",
+            "terminal_graph_sha256":
+                "bc852cd4b6a96ffdf0879d023c8a8288c4ef61841bb05e06a9baec256224d7dd",
+            "timeout_proven": False,
+        })
+
+        receipt = {
+            "retirement": {"catalogues": {"native_intake_catalogue": {}}},
+            "previous_qualification": {"schema": 11},
+        }
+        failure = identity.Denied("synthetic-private-unclassified-origin")
+        with mock.patch.object(run_factory, "_revalidate_twelfth_retirement",
+                               side_effect=failure) as revalidate:
+            with self.assertRaises(identity.Denied) as raised:
+                with identity._diagnostic_request():
+                    run_factory._continuation_origin_c12(
+                        receipt, "/synthetic-private-ledger", {"run_id": observed["run_id"]})
+        self.assertIs(raised.exception, failure)
+        revalidate.assert_called_once_with(receipt["retirement"], receipt["previous_qualification"],
+                                           "/synthetic-private-ledger", {"run_id": observed["run_id"]})
+        self.assertEqual((self.record()["stage"], self.record()["reason"]),
+                         ("continuation-origin-c12", "unclassified"))
+        self.assertNotIn(b"synthetic-private", self.log.call_args.args[0])
+
+    def test_continuation_origin_phase_helpers_do_not_repeat_failures(self):
+        receipt = {
+            "retirement": {"catalogues": {}, "original_bootstrap": {}},
+            "previous_qualification": {},
+            "previous_bank": {},
+        }
+        cases = (
+            ("continuation-origin-c12", "_continuation_origin_c12",
+             "_revalidate_twelfth_retirement", (receipt, "/ledger", {})),
+            ("continuation-origin-c11", "_continuation_origin_c11",
+             "_revalidate_eleventh_retirement", (receipt, "/ledger")),
+            ("continuation-origin-c10", "_continuation_origin_c10",
+             "_check_empty_previous_bank", (receipt, "/ledger")),
+            ("continuation-origin-c9", "_continuation_origin_c9",
+             "_ninth_retired_partial_projection", (receipt, "/ledger", {})),
+        )
+        for stage, helper_name, target_name, args in cases:
+            failure = identity.Denied("cleanup-storage-budget")
+            extra = (mock.patch.object(run_factory.ledger, "_observe_historical_bank")
+                     if stage == "continuation-origin-c9" else nullcontext())
+            with (self.subTest(stage=stage), extra,
+                  mock.patch.object(run_factory, target_name, side_effect=failure) as target):
+                with self.assertRaises(identity.Denied) as raised:
+                    with identity._diagnostic_request():
+                        getattr(run_factory, helper_name)(*args)
+                self.assertIs(raised.exception, failure)
+                target.assert_called_once()
+                self.assertEqual((self.record()["stage"], self.record()["reason"]),
+                                 (stage, "cleanup-storage-budget"))
 
     def test_engine_spawn_records_only_fixed_startup_failures(self):
         for reason, expected in (

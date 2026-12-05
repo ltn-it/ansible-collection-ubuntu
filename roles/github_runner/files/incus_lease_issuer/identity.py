@@ -20,6 +20,7 @@ import os
 import re
 import socket
 import ssl
+import subprocess
 import threading
 import time
 import urllib.error
@@ -50,10 +51,19 @@ _DIAGNOSTIC_STAGES = frozenset({
     "collector", "installation", "native-controls", "native-worker", "native-assignment",
     "native-current", "native-histories", "intake-stage", "intake-discovery",
     "snapshot-acquisition", "snapshot-readback", "observer", "observer-lookup",
-    "observer-native", "runtime-selected", "continuation-origin", "continuation-commit",
+    "observer-native", "runtime-selected", "continuation-origin",
+    "continuation-origin-c12", "continuation-origin-c11", "continuation-origin-c10",
+    "continuation-origin-c9", "continuation-commit",
     "namespace-census", "collector-finish", "fence-create", "host-api-grant", "engine-spawn", "runtime-native-heartbeat",
     "runtime-native-heartbeat-finish", "runtime-native-heartbeat-consume", "runtime-heartbeat-refresh",
     "runtime-ledger-open", "runtime-challenge-issue",
+})
+_CONTINUATION_ORIGIN_PHASES = frozenset({
+    "continuation-origin-c12", "continuation-origin-c11",
+    "continuation-origin-c10", "continuation-origin-c9",
+})
+_CONTINUATION_ORIGIN_REASONS = frozenset({
+    "cleanup-storage-budget", "cleanup-consumers-acquire-unstable",
 })
 _DIAGNOSTIC_REASONS = frozenset({
     "host-api-authorization-budget", "host-api-authorization-drift", "host-api-baseline-handle-drift",
@@ -148,8 +158,13 @@ def _diagnostic_failed(stage, error):
     reason = "unclassified"
     if type(error) is Denied:
         args = error.args
-        if len(args) == 1 and type(args[0]) is str and args[0] in _DIAGNOSTIC_REASONS:
+        if (len(args) == 1 and type(args[0]) is str
+                and (args[0] in _DIAGNOSTIC_REASONS
+                     or (stage in _CONTINUATION_ORIGIN_PHASES
+                         and args[0] in _CONTINUATION_ORIGIN_REASONS))):
             reason = args[0]
+    elif type(error) is subprocess.TimeoutExpired and stage in _CONTINUATION_ORIGIN_PHASES:
+        reason = "subprocess-timeout-expired"
     _DIAGNOSTIC.set(replace(current, stage=stage, reason=reason))
 
 
