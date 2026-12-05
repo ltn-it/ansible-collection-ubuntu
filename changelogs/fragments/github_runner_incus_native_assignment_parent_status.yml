@@ -1,5 +1,0 @@
----
-bugfixes:
-  - Recheck a briefly queued GitHub run during the initial G06 assignment
-    when the authenticated job is already assigned to Runner01. Require a
-    fresh running job and protected Main revision within the original deadline.
