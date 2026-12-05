@@ -4105,11 +4105,11 @@ FORTY_SIXTH_GRAPH = "bc852cd4b6a96ffdf0879d023c8a8288c4ef61841bb05e06a9baec25622
 FORTY_SIXTH_BOOTSTRAP = "b97060f5a1ba0ffefe9e5ea78e2b077132b139c6f4854704e02d7dfab46600a3"
 FORTY_SIXTH_QUALIFICATION = "f9a329cef10b4716bb6a0d74b51861dd568779402cc011afa17e91f91ddc7180"
 FORTY_SIXTH_REASON = "terminal-original-push-after-sealed-intake-without-lease"
-# A future C46 publication must replace both pins together. Until then the
-# descriptor remains deliberately unusable while the historical qualification
-# and native projection stay independently testable.
-FORTY_SIXTH_SUCCESSOR_REUSABLE = None
-FORTY_SIXTH_SUCCESSOR_WORKFLOW = None
+# Publish the C46 successor only as the exact protected Validation controller
+# and the frozen Supplementary caller that carries all six controller pins and
+# all three C45 operating predecessors.
+FORTY_SIXTH_SUCCESSOR_REUSABLE = "cab06c6cf491befb696f79652c458bfdb3ac55ea"
+FORTY_SIXTH_SUCCESSOR_WORKFLOW = "241e58b6b8ebf5129679a2d1fc167998adfa2afee1e2d49777d60f4e9cf53ebd"
 
 
 def forty_sixth_native_projection(run, inventory, checks):

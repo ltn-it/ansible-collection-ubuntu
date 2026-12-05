@@ -119,23 +119,38 @@ class Schema46QualificationTests(unittest.TestCase):
             operating_cells.FORTY_SIXTH_GRAPH, operating_cells.FORTY_SIXTH_CHECKS,
             operating_cells.FORTY_SIXTH_MAIN)
 
-    def test_descriptor_stays_fail_closed_until_both_real_successor_pins_exist(self):
+    def test_descriptor_requires_the_exact_published_successor_pins(self):
+        controller = operating_cells.FORTY_SIXTH_SUCCESSOR_REUSABLE
+        workflow = operating_cells.FORTY_SIXTH_SUCCESSOR_WORKFLOW
+        self.assertEqual(controller, "cab06c6cf491befb696f79652c458bfdb3ac55ea")
+        self.assertEqual(workflow, "241e58b6b8ebf5129679a2d1fc167998adfa2afee1e2d49777d60f4e9cf53ebd")
         descriptor = {
             "schema": 46, "reason": operating_cells.FORTY_SIXTH_REASON,
             "qualification": {"path": "/private/qualification.json",
                               "sha256": operating_cells.FORTY_SIXTH_QUALIFICATION},
             "successor": {"source_sha": "1" * 40, "run_id": operating_cells.FORTY_SIXTH_RUN + 1,
                           "run_attempt": 1, "first_parent": operating_cells.FORTY_SIXTH_MAIN,
-                          "source_workflow_sha256": "2" * 64, "reusable_sha": "3" * 40},
+                          "source_workflow_sha256": workflow, "reusable_sha": controller},
         }
-        with self.assertRaisesRegex(Denied, "continuation-forty-sixth-successor-unpublished"):
-            operating_cells.validate_continuation_descriptor(descriptor, "2" * 64, "3" * 40)
-        with (mock.patch.object(operating_cells, "FORTY_SIXTH_SUCCESSOR_WORKFLOW", "2" * 64),
-              mock.patch.object(operating_cells, "FORTY_SIXTH_SUCCESSOR_REUSABLE", "3" * 40)):
-            operating_cells.validate_continuation_descriptor(descriptor, "2" * 64, "3" * 40)
-            operating_cells.validate_continuation_commit(
-                {"sha": "1" * 40, "parents": [{"sha": operating_cells.FORTY_SIXTH_MAIN}]},
-                descriptor, "1" * 40, operating_cells.FORTY_SIXTH_RUN + 1, "3" * 40)
+        operating_cells.validate_continuation_descriptor(descriptor, workflow, controller)
+        operating_cells.validate_continuation_commit(
+            {"sha": "1" * 40, "parents": [{"sha": operating_cells.FORTY_SIXTH_MAIN}]},
+            descriptor, "1" * 40, operating_cells.FORTY_SIXTH_RUN + 1, controller)
+        for pin in ("FORTY_SIXTH_SUCCESSOR_REUSABLE", "FORTY_SIXTH_SUCCESSOR_WORKFLOW"):
+            with (self.subTest(missing=pin), mock.patch.object(operating_cells, pin, None),
+                  self.assertRaisesRegex(Denied, "continuation-forty-sixth-successor-unpublished")):
+                operating_cells.validate_continuation_descriptor(descriptor, workflow, controller)
+        for name, mismatched_workflow, mismatched_controller in (
+                ("workflow", "9" * 64, controller),
+                ("controller", workflow, "8" * 40),
+                ("c45-workflow", operating_cells.FORTY_FIFTH_SUCCESSOR_WORKFLOW, controller)):
+            changed = deepcopy(descriptor)
+            changed["successor"]["source_workflow_sha256"] = mismatched_workflow
+            changed["successor"]["reusable_sha"] = mismatched_controller
+            with (self.subTest(name=name),
+                  self.assertRaisesRegex(Denied, "continuation-forty-sixth-successor")):
+                operating_cells.validate_continuation_descriptor(
+                    changed, mismatched_workflow, mismatched_controller)
 
 
 class Schema46OriginTests(unittest.TestCase):
