@@ -1,5 +1,0 @@
----
-bugfixes:
-  - >-
-    github_runner - preserve deterministic sanitized evidence archives when a verified evidence filename exceeds
-    the USTAR leaf-name limit while keeping the existing client metadata and integrity checks.
