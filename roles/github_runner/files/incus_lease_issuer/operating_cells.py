@@ -249,7 +249,7 @@ def validate_continuation_commit(commit_native, value, caller_sha, run_id, reusa
                     37: THIRTY_SEVENTH_MAIN, 38: THIRTY_EIGHTH_MAIN, 39: THIRTY_NINTH_MAIN,
                     40: FORTIETH_MAIN, 41: FORTY_FIRST_MAIN, 42: FORTY_SECOND_MAIN,
                     43: FORTY_THIRD_MAIN, 44: FORTY_FOURTH_MAIN, 45: FORTY_FIFTH_MAIN,
-                    46: FORTY_SIXTH_MAIN}
+                    46: FORTY_SIXTH_DELIVERY_MAIN}
     require(type(parents) is list and 1 <= len(parents) <= 2
             and all(type(p) is dict and type(p.get("sha")) is str and re.fullmatch("[0-9a-f]{40}", p["sha"])
                     for p in parents) and parents[0]["sha"] == predecessors[value["schema"]]
@@ -4098,6 +4098,8 @@ def _validate_forty_fifth_qualification(value):
     return identities
 
 
+# Historical terminal C45 source.  It remains part of the closed qualification
+# even when GitHub has to publish a later protected delivery candidate.
 FORTY_SIXTH_MAIN = "94c11a345ccfec6a230ba155370d638f83adf1a4"
 FORTY_SIXTH_RUN = 47496623673
 FORTY_SIXTH_CHECKS = (145603020855, 145608644175)
@@ -4105,11 +4107,13 @@ FORTY_SIXTH_GRAPH = "bc852cd4b6a96ffdf0879d023c8a8288c4ef61841bb05e06a9baec25622
 FORTY_SIXTH_BOOTSTRAP = "b97060f5a1ba0ffefe9e5ea78e2b077132b139c6f4854704e02d7dfab46600a3"
 FORTY_SIXTH_QUALIFICATION = "f9a329cef10b4716bb6a0d74b51861dd568779402cc011afa17e91f91ddc7180"
 FORTY_SIXTH_REASON = "terminal-original-push-after-sealed-intake-without-lease"
-# Publish the C46 successor only as the exact protected Validation controller
-# and the frozen Supplementary caller that carries all six controller pins and
-# all three C45 operating predecessors.
-FORTY_SIXTH_SUCCESSOR_REUSABLE = "cab06c6cf491befb696f79652c458bfdb3ac55ea"
-FORTY_SIXTH_SUCCESSOR_WORKFLOW = "241e58b6b8ebf5129679a2d1fc167998adfa2afee1e2d49777d60f4e9cf53ebd"
+# Publish the C46 successor only from the exact immediate delivery predecessor,
+# with the protected Validation controller and frozen Supplementary caller.
+# This delivery pin is deliberately separate from the historical terminal C45
+# source above.
+FORTY_SIXTH_DELIVERY_MAIN = "3092105ce8c7d069837d76f5943fb6441b76609c"
+FORTY_SIXTH_SUCCESSOR_REUSABLE = "4d3747b86d39469aa10dd614014ede3ea1b3d33d"
+FORTY_SIXTH_SUCCESSOR_WORKFLOW = "2867999711ebd8863ad839e87e54e1dcfed8f17c69f6b9f267304732981adbbf"
 
 
 def forty_sixth_native_projection(run, inventory, checks):
@@ -4118,9 +4122,11 @@ def forty_sixth_native_projection(run, inventory, checks):
 
 
 def _validate_forty_sixth_descriptor(value, workflow_sha256, reusable_sha):
-    require(type(FORTY_SIXTH_SUCCESSOR_REUSABLE) is str
+    require(type(FORTY_SIXTH_DELIVERY_MAIN) is str
+            and type(FORTY_SIXTH_SUCCESSOR_REUSABLE) is str
             and type(FORTY_SIXTH_SUCCESSOR_WORKFLOW) is str,
             "continuation-forty-sixth-successor-unpublished")
+    cell_contract._commit(FORTY_SIXTH_DELIVERY_MAIN)
     cell_contract._commit(FORTY_SIXTH_SUCCESSOR_REUSABLE)
     engine_policy._hash(FORTY_SIXTH_SUCCESSOR_WORKFLOW)
     engine_policy._keys(value, {"schema", "reason", "qualification", "successor"})
@@ -4130,9 +4136,10 @@ def _validate_forty_sixth_descriptor(value, workflow_sha256, reusable_sha):
             "continuation-forty-sixth-qualification")
     successor = value["successor"]
     _validate_pinned_operating_successor(successor, workflow_sha256, reusable_sha,
-        first_parent=FORTY_SIXTH_MAIN, expected_workflow=FORTY_SIXTH_SUCCESSOR_WORKFLOW,
+        first_parent=FORTY_SIXTH_DELIVERY_MAIN, expected_workflow=FORTY_SIXTH_SUCCESSOR_WORKFLOW,
         expected_reusable=FORTY_SIXTH_SUCCESSOR_REUSABLE, reason="continuation-forty-sixth-successor")
-    require(successor["source_sha"] != FORTY_SIXTH_MAIN and successor["run_id"] > FORTY_SIXTH_RUN,
+    require(successor["source_sha"] != FORTY_SIXTH_DELIVERY_MAIN
+            and successor["run_id"] > FORTY_SIXTH_RUN,
             "continuation-forty-sixth-replay")
     return value
 
