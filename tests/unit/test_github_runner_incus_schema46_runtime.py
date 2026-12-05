@@ -120,23 +120,36 @@ class Schema46QualificationTests(unittest.TestCase):
             operating_cells.FORTY_SIXTH_MAIN)
 
     def test_descriptor_requires_the_exact_published_successor_pins(self):
+        delivery_main = operating_cells.FORTY_SIXTH_DELIVERY_MAIN
         controller = operating_cells.FORTY_SIXTH_SUCCESSOR_REUSABLE
         workflow = operating_cells.FORTY_SIXTH_SUCCESSOR_WORKFLOW
-        self.assertEqual(controller, "cab06c6cf491befb696f79652c458bfdb3ac55ea")
-        self.assertEqual(workflow, "241e58b6b8ebf5129679a2d1fc167998adfa2afee1e2d49777d60f4e9cf53ebd")
+        self.assertEqual(delivery_main, "3092105ce8c7d069837d76f5943fb6441b76609c")
+        self.assertNotEqual(delivery_main, operating_cells.FORTY_SIXTH_MAIN)
+        self.assertEqual(controller, "4d3747b86d39469aa10dd614014ede3ea1b3d33d")
+        self.assertEqual(workflow, "2867999711ebd8863ad839e87e54e1dcfed8f17c69f6b9f267304732981adbbf")
         descriptor = {
             "schema": 46, "reason": operating_cells.FORTY_SIXTH_REASON,
             "qualification": {"path": "/private/qualification.json",
                               "sha256": operating_cells.FORTY_SIXTH_QUALIFICATION},
             "successor": {"source_sha": "1" * 40, "run_id": operating_cells.FORTY_SIXTH_RUN + 1,
-                          "run_attempt": 1, "first_parent": operating_cells.FORTY_SIXTH_MAIN,
+                          "run_attempt": 1, "first_parent": delivery_main,
                           "source_workflow_sha256": workflow, "reusable_sha": controller},
         }
         operating_cells.validate_continuation_descriptor(descriptor, workflow, controller)
         operating_cells.validate_continuation_commit(
-            {"sha": "1" * 40, "parents": [{"sha": operating_cells.FORTY_SIXTH_MAIN}]},
+            {"sha": "1" * 40, "parents": [{"sha": delivery_main}]},
             descriptor, "1" * 40, operating_cells.FORTY_SIXTH_RUN + 1, controller)
-        for pin in ("FORTY_SIXTH_SUCCESSOR_REUSABLE", "FORTY_SIXTH_SUCCESSOR_WORKFLOW"):
+        stale = deepcopy(descriptor)
+        stale["successor"]["first_parent"] = operating_cells.FORTY_SIXTH_MAIN
+        with self.assertRaisesRegex(Denied, "continuation-forty-sixth-successor"):
+            operating_cells.validate_continuation_descriptor(stale, workflow, controller)
+        with self.assertRaisesRegex(Denied, "continuation-first-parent"):
+            operating_cells.validate_continuation_commit(
+                {"sha": "1" * 40,
+                 "parents": [{"sha": operating_cells.FORTY_SIXTH_MAIN}]},
+                descriptor, "1" * 40, operating_cells.FORTY_SIXTH_RUN + 1, controller)
+        for pin in ("FORTY_SIXTH_DELIVERY_MAIN", "FORTY_SIXTH_SUCCESSOR_REUSABLE",
+                    "FORTY_SIXTH_SUCCESSOR_WORKFLOW"):
             with (self.subTest(missing=pin), mock.patch.object(operating_cells, pin, None),
                   self.assertRaisesRegex(Denied, "continuation-forty-sixth-successor-unpublished")):
                 operating_cells.validate_continuation_descriptor(descriptor, workflow, controller)
