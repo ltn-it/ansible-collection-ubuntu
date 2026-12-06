@@ -53,7 +53,7 @@ MAX_EVIDENCE_TOTAL_BYTES = 512 * 1024 ** 2
 FRAME_SECONDS = 5
 AUTHENTICATION_IDLE_SECONDS = 60
 DERIVED_PRE_CHALLENGE_SECONDS = 90
-RECORD_UPLOAD_RESULT_SECONDS = 125
+RECORD_UPLOAD_RESULT_SECONDS = 900
 FINAL_OBSERVATION_IDLE_SECONDS = 240
 INITIAL_AUTH_CAPABILITY = "initial-auth-idle-v1"
 # Keep the derived runtime's preparation reserve in sync with this lead.
@@ -345,6 +345,7 @@ def _authenticate(selector, operation, lease_id=None, *, artifact=None, snapshot
                 _stable(connection)
                 _close(connection)
                 connection = None
+                sent = False  # The completed first phase has no unknown outcome.
                 # The snapshot is a locator. A separately scoped nonce and
                 # authenticated connection are required to configure the job.
                 return _authenticate(selector, operation, snapshot=ready["snapshot"])
@@ -364,10 +365,15 @@ def _authenticate(selector, operation, lease_id=None, *, artifact=None, snapshot
                 _RENEWAL_LEADS[selector] = ready["renewal_lead_seconds"]
             _close(connection)
             connection = None
+            sent = False  # The completed first phase has no unknown outcome.
             # Separate connection + newly minted nonce/OIDC/native assignment.
             # First phase's completed FS staging never authorizes a lease.
             return _authenticate(selector, operation, lease_id, artifact=artifact)
         return connection
+    except ClientUnknown:
+        if connection is not None:
+            _close(connection)
+        raise
     except ClientDenied:
         if connection is not None:
             _close(connection)
@@ -407,14 +413,25 @@ def record_upload(selector, artifact_id, digest):
     connection = None
     try:
         connection = _authenticate(selector, "record-upload", artifact=artifact)
-        # Root may spend its sealed <=120-second allowance verifying the
-        # uploaded ZIP after authentication. Keep the five-second frame budget
-        # separate and do not widen any other operation or pre-challenge wait.
+        # Root's authenticated upload chain has a sealed <=600-second intake
+        # proof and a separate <=120-second transport-cleanup allowance. This
+        # wait extends neither; keep the five-second frame budget and every
+        # other operation/pre-challenge wait unchanged.
         result = _result(_authenticated_reply(connection[0], idle_seconds=RECORD_UPLOAD_RESULT_SECONDS),
                          "record-upload", None)
         require(result["state"] == "awaiting-native-end" and connection[0].recv(1) == b"")
         _stable(connection)
         return result
+    except ClientUnknown:
+        raise
+    except _BeforeIntent:
+        raise
+    except ClientDenied:
+        if connection is not None:
+            raise ClientUnknown("incus-runtime-outcome-unknown") from None
+        raise
+    except Exception:
+        raise ClientUnknown("incus-runtime-outcome-unknown") from None
     finally:
         if connection is not None:
             _close(connection)
