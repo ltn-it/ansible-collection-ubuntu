@@ -701,6 +701,8 @@ class RootConfigurationTests(unittest.TestCase):
             self.assertFalse(factory_returned, "RPC repeated the factory's final host check")
             checks_host = kwargs.get("check_host_resources", True)
             native_checks.append(checks_host)
+            if len(phases) == 1 and len(native_checks) == 8:
+                raise Denied("bootstrap-native-expired")
             if checks_host and len(phases) == 1 and native_checks.count(True) == 3:
                 raise Denied("bootstrap-native-expired")
             if checks_host and not host_available:
@@ -744,14 +746,12 @@ class RootConfigurationTests(unittest.TestCase):
         with mock.patch.object(intake, "ROOT", str(staged)), mock.patch.object(rpc, "BOOTSTRAP_BINDINGS", str(bindings)), \
              mock.patch.object(factory, "create_run_configuration", side_effect=create_then_record), \
              mock.patch.object(factory, "_native", side_effect=check_native), \
-             mock.patch.object(intake, "_native_request", return_value=request), \
+             mock.patch.object(intake, "_native_request", return_value=request) as request_reader, \
              mock.patch.object(intake, "_acquire_memory", side_effect=download) as writer, \
              mock.patch.object(acquisition, "_tree", side_effect=read_tree), mock.patch.object(acquisition, "_native", return_value=native):
             snapshot = round_trip(None)
             self.assertEqual(snapshot["type"], "snapshot-ready")
-            self.assertEqual(native_checks.count(True), 2)
-            self.assertFalse(native_checks[0])
-            self.assertFalse(native_checks[-1])
+            self.assertEqual(native_checks, [False, False, True, False, True, False])
             self.assertEqual(list(self.directory.iterdir()), [])
             self.assertEqual(list(bindings.iterdir()), [])
             native_checks.clear()
@@ -790,6 +790,7 @@ class RootConfigurationTests(unittest.TestCase):
             self.assertEqual(factory._inventory(sealed), original_stamps)
             self.assertEqual(len(list(bindings.iterdir())), 1)
             self.assertEqual(writer.call_count, 1)
+            self.assertEqual(request_reader.call_count, 6)
         self.assertEqual(len(phases), 6)
         self.assertEqual(len(set(phases)), 3)
         with ledger.Ledger(self.helper.store_path, clock=factory.time.time) as store:

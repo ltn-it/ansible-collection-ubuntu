@@ -163,6 +163,48 @@ def acquire_run_snapshot(proof, connected_socket, selected, token, api_token, *,
         raise Denied("intake-snapshot-held") from None
 
 
+@identity._diagnostic_step("snapshot-acquisition")
+def _acquire_prepared_run_snapshot(proof, connected_socket, selected, token, api_token, *,
+                                   worker, who, request, deadline,
+                                   artifact_fd, source_fd, controller_fd):
+    """Acquire after the split-intake caller already bound metadata and host state.
+
+    This is private to the first snapshot-offer connection. Its caller has
+    already read the current job, derived the exact request, and completed the
+    full host gate under the same proof and absolute deadline. Do not repeat
+    those slow reads here; keep every post-download and pre-seal check.
+    """
+    require(os.geteuid() == 0, "intake-root-required")
+    try:
+        require(type(worker) is ledger.Worker and type(who) is identity.Identity
+                and type(request) is MemoryRequest and type(deadline) in {int, float}
+                and deadline > time.monotonic(), "intake-prepared-request")
+        native = selected.identity
+        require(who.caller_sha == native.caller_sha == request.source.commit_sha
+                and who.reusable_sha == native.reusable_sha == request.controller.commit_sha
+                and who.run_id == request.artifact.run_id
+                and request.artifact.head_sha == request.source.commit_sha,
+                "intake-prepared-binding")
+        remaining = min(int(acquisition._remaining(deadline)), request.total_timeout_seconds)
+        require(remaining > 0, "intake-auth-budget")
+        prepared = MemoryRequest(request.source, request.controller, request.artifact,
+            request.max_archive_bytes, request.max_tree_entries, request.max_file_bytes, remaining)
+        proven = _acquire_memory(prepared, api_token, artifact_fd=artifact_fd,
+                                 source_fd=source_fd, controller_fd=controller_fd,
+                                 _absolute_deadline=deadline)
+        again = admission.require_intake_reader(proof, connected_socket, selected, token, api_token)
+        require(again[0] == worker and again[1] == who, "intake-native-drift")
+        snapshot = _validate_archives(proven, artifact_fd=artifact_fd,
+                                      source_fd=source_fd, controller_fd=controller_fd)
+        again = admission.require_intake_seal_native(proof, connected_socket, selected, token, api_token)
+        require(again[0] == worker and again[1] == who and time.monotonic() < deadline,
+                "intake-native-drift")
+        return snapshot
+    except Exception as error:
+        identity._diagnostic_failed("snapshot-acquisition", error)
+        raise Denied("intake-snapshot-held") from None
+
+
 def _validate_request(request):
     require(type(request) is MemoryRequest, "intake-memory-request")
     for item, repository in ((request.source, acquisition.SUPPLEMENTARY),
@@ -514,7 +556,10 @@ def stage_run_snapshot(proof, connected_socket, selected, token, api_token, *, e
                 os.fchmod(fd, 0o600)
                 fds.append(fd)
             os.fsync(stage)
-            snapshot = acquire_run_snapshot(proof, connected_socket, selected, token, api_token,
+            acquire = _acquire_prepared_run_snapshot if offer_snapshot else acquire_run_snapshot
+            prepared = ({"worker": worker, "who": who, "request": request, "deadline": deadline}
+                        if offer_snapshot else {})
+            snapshot = acquire(proof, connected_socket, selected, token, api_token, **prepared,
                 **dict(zip(("artifact_fd", "source_fd", "controller_fd"), fds)))
             require(snapshot.acquisition.artifact == request.artifact
                     and snapshot.acquisition.source.commit_sha == request.source.commit_sha
