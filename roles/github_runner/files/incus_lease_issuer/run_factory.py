@@ -1540,7 +1540,11 @@ def _revalidate_forty_seventh_absence(config, registry, selector, store, record,
                 "continuation-forty-seventh-incus-absence")
         removed = network_fence._removed_observed(net_policy, owner, record)
         _twelfth_host_fence(config, removed["host_ifindex"], successor_bank, successor,
-                            original_lease=operating_cells.FORTY_SEVENTH_LEASE)
+                            original_lease=operating_cells.FORTY_SEVENTH_LEASE,
+                            retained_record=record,
+                            retained_identity=(operating_cells.FORTY_SEVENTH_RUN,
+                                               operating_cells.FORTY_SEVENTH_MAIN,
+                                               operating_cells.FORTY_SEVENTH_SUCCESSOR_REUSABLE))
         cleanup_storage._absent([data["engine"]["storage_root"], data["engine"]["runroot"],
                                  data["output_path"], data["context_path"]])
         engine_executor._slice_inactive(operating_cells.FORTY_SEVENTH_LEASE)
@@ -2644,7 +2648,8 @@ def _twelfth_storage_identities(value, maximum):
 
 
 def _twelfth_host_fence(config, original_ifindex, successor_bank, successor, *,
-                        original_lease=operating_cells.TWELFTH_LEASE):
+                        original_lease=operating_cells.TWELFTH_LEASE,
+                        retained_record=None, retained_identity=None):
     """The original tuple must stay absent even while a successor owns the table."""
     from . import host_api_fence
 
@@ -2662,8 +2667,18 @@ def _twelfth_host_fence(config, original_ifindex, successor_bank, successor, *,
             require(handle == baseline["nft_table_handle"] and expires == 0,
                     "continuation-twelfth-host-fence-baseline")
             if deadline:
-                _twelfth_withdrawn_host_gate(store, baseline, original_ifindex, successor, deadline,
-                                            original_lease=original_lease)
+                lease_ids = store.lease_ids()
+                if not lease_ids and retained_record is not None:
+                    _twelfth_original_withdrawn_host_gate(
+                        retained_record, baseline, original_ifindex, deadline,
+                        original_lease=original_lease, original_identity=retained_identity)
+                    require(store.lease_ids() == lease_ids
+                            and not store.host_api_claimants(
+                                baseline["policy_sha256"], baseline["baseline_sha256"]),
+                            "continuation-twelfth-host-fence-withdrawn")
+                else:
+                    _twelfth_withdrawn_host_gate(store, baseline, original_ifindex, successor, deadline,
+                                                original_lease=original_lease)
             return
         require(len(claimants) == 1, "continuation-twelfth-host-fence-owner")
         active = store.read(claimants[0])
@@ -2738,6 +2753,52 @@ def _twelfth_withdrawn_host_gate(store, baseline, original_ifindex, successor, d
             and creator[0]["at"] <= grant["at"] <= withdrawal[0]["at"] <= removal[0]["at"]
             and store.read(lease_id) == record and store.lease_ids() == lease_ids
             and not store.host_api_claimants(baseline["policy_sha256"], baseline["baseline_sha256"]), reason)
+
+
+def _twelfth_original_withdrawn_host_gate(record, baseline, original_ifindex, deadline, *,
+                                          original_lease, original_identity):
+    """Bind an empty successor bank to the exact retained original grant."""
+    reason = "continuation-twelfth-host-fence-withdrawn"
+    identity = record.get("identity", {})
+    require(type(original_identity) is tuple and len(original_identity) == 3
+            and record.get("state") == "closed"
+            and (identity.get("run_id"), identity.get("caller_sha"), identity.get("reusable_sha"))
+            == original_identity, reason)
+    authorizations = {ledger.digest(row): row for row in record.get("authorizations", ())}
+    require(len(authorizations) == len(record.get("authorizations", ())), reason)
+    grants = []
+    for effect in record.get("effects", {}).values():
+        authorization = effect.get("host_api_authorization")
+        if (effect.get("operation") == "fence-renew" and effect.get("state") == "verified"
+                and authorization is not None
+                and authorization.get("baseline_sha256") == baseline["baseline_sha256"]):
+            source = authorizations.get(authorization.get("authorization_sha256"))
+            require(source is not None, reason)
+            grants.append((authorization["issued_boot_ns"], effect, authorization, source))
+    require(grants, reason)
+    newest = max(row[0] for row in grants)
+    latest = [row for row in grants if row[0] == newest]
+    require(len(latest) == 1, reason)
+    _, grant, authorization, source = latest[0]
+    target = "fence:" + original_lease
+    creator = [row for row in record["effects"].values()
+               if row.get("operation") == "fence-create" and row.get("state") == "verified"
+               and row.get("target") == target]
+    withdrawal = [row for row in record["effects"].values()
+                  if row.get("operation") == "fence-disable" and row.get("state") == "verified"
+                  and row.get("target") == target]
+    removal = [row for row in record["effects"].values()
+               if row.get("operation") == "fence-remove" and row.get("state") == "verified"
+               and row.get("target") == target]
+    require(len(creator) == len(withdrawal) == len(removal) == 1
+            and creator[0].get("host_api") == baseline
+            and creator[0].get("fence", {}).get("host_ifindex")
+            == authorization.get("host_ifindex") == original_ifindex
+            and grant.get("target") == target + ":" + source["token_id_sha256"]
+            and authorization.get("allow_expires_at") == deadline
+            and withdrawal[0].get("host_api_withdrawal")
+            == {"baseline_sha256": baseline["baseline_sha256"]}
+            and creator[0]["at"] <= grant["at"] <= withdrawal[0]["at"] <= removal[0]["at"], reason)
 
 
 def _verify_closed_original_record(store, registry, selector, configuration, retirement):

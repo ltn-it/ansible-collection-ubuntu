@@ -15,7 +15,7 @@ FILES = UNIT.parents[1] / "roles/github_runner/files"
 sys.path.insert(0, str(FILES))
 sys.path.insert(0, str(UNIT))
 
-from incus_lease_issuer import (cleanup_storage, engine_executor, incus_admin, incus_mutation,
+from incus_lease_issuer import (cleanup_storage, engine_executor, host_api_fence, incus_admin, incus_mutation,
                                 ledger, network_fence, operating_cells, operating_custody,
                                 run_factory, runtime_rpc)
 from incus_lease_issuer.identity import Denied
@@ -307,6 +307,90 @@ class Schema47BoundaryTests(unittest.TestCase):
             run_factory._revalidate_forty_seventh_failed_delivery(
                 value, previous, "/new/ledger", descriptor()["successor"])
 
+    def test_empty_successor_bank_binds_retained_deadline_to_exact_c47_record(self):
+        lease_id = operating_cells.FORTY_SEVENTH_LEASE
+        successor = descriptor()["successor"]
+        identity = (operating_cells.FORTY_SEVENTH_RUN, operating_cells.FORTY_SEVENTH_MAIN,
+                    operating_cells.FORTY_SEVENTH_SUCCESSOR_REUSABLE)
+        policy = SimpleNamespace(sha256="e" * 64)
+        config = SimpleNamespace(host_api_fence_policy_path="/unit/policy",
+                                 host_api_fence_policy_sha256=policy.sha256)
+        baseline = {"baseline_sha256": "f" * 64, "policy_sha256": policy.sha256,
+                    "nft_table_handle": 111}
+        deadline = 1800000000
+        source = {"audience": "urn:unit:c47", "token_id_sha256": "a" * 64,
+                  "valid_until": deadline}
+        target = "fence:" + lease_id
+        record = {
+            "state": "closed",
+            "identity": {"run_id": identity[0], "caller_sha": identity[1], "reusable_sha": identity[2]},
+            "authorizations": [source],
+            "effects": {
+                "create": {"operation": "fence-create", "state": "verified", "target": target, "at": 10,
+                           "host_api": baseline, "fence": {"host_ifindex": 41}},
+                "grant": {"operation": "fence-renew", "state": "verified",
+                          "target": target + ":" + source["token_id_sha256"], "at": 11,
+                          "host_api_authorization": {
+                              "baseline_sha256": baseline["baseline_sha256"], "host_ifindex": 41,
+                              "peer_ipv4": "10.250.23.2", "issued_boot_ns": 1000000000,
+                              "authorization_sha256": ledger.digest(source), "allow_expires_at": deadline}},
+                "withdraw": {"operation": "fence-disable", "state": "verified", "target": target, "at": 12,
+                             "host_api_withdrawal": {
+                                 "baseline_sha256": baseline["baseline_sha256"]}},
+                "remove": {"operation": "fence-remove", "state": "verified", "target": target, "at": 13},
+            },
+        }
+        store = mock.Mock()
+        store.lease_ids.return_value = ()
+        store.host_api_claimants.return_value = ()
+        def verify(candidate, *, observed_deadline=deadline, lease_ids=()):
+            store.lease_ids.return_value = lease_ids
+            store.read.return_value = candidate
+            with (mock.patch.object(host_api_fence, "_bound", return_value=policy),
+                  mock.patch.object(host_api_fence, "_host", return_value=nullcontext()),
+                  mock.patch.object(host_api_fence, "_baseline", return_value=baseline),
+                  mock.patch.object(host_api_fence, "_readback",
+                                    return_value=(baseline["nft_table_handle"], 99, 0, observed_deadline)),
+                  mock.patch.object(ledger, "Ledger", return_value=nullcontext(store))):
+                return run_factory._twelfth_host_fence(
+                    config, 41, "/unit/successor-bank", successor,
+                    original_lease=lease_id, retained_record=candidate, retained_identity=identity)
+
+        self.assertIsNone(verify(record))
+        with (mock.patch.object(host_api_fence, "_bound", return_value=policy),
+              mock.patch.object(host_api_fence, "_host", return_value=nullcontext()),
+              mock.patch.object(host_api_fence, "_baseline", return_value=baseline),
+              mock.patch.object(host_api_fence, "_readback",
+                                return_value=(baseline["nft_table_handle"], 99, 0, deadline)),
+              mock.patch.object(ledger, "Ledger", return_value=nullcontext(store)),
+              self.assertRaisesRegex(Denied, "continuation-twelfth-host-fence-withdrawn")):
+            run_factory._twelfth_host_fence(
+                config, 41, "/unit/successor-bank", successor, original_lease=lease_id)
+
+        variants = []
+        changed = deepcopy(record); changed["identity"]["caller_sha"] = "0" * 40
+        variants.append(("identity", changed, deadline, ()))
+        changed = deepcopy(record); changed["effects"]["grant"]["host_api_authorization"]["allow_expires_at"] += 1
+        variants.append(("deadline", changed, deadline, ()))
+        changed = deepcopy(record); changed["effects"]["create"]["host_api"] = {**baseline, "nft_table_handle": 112}
+        variants.append(("baseline", changed, deadline, ()))
+        changed = deepcopy(record); changed["effects"]["create"]["fence"]["host_ifindex"] = 42
+        variants.append(("ifindex", changed, deadline, ()))
+        changed = deepcopy(record); changed["effects"]["grant"]["target"] = target + ":" + "b" * 64
+        variants.append(("target", changed, deadline, ()))
+        changed = deepcopy(record)
+        changed["effects"]["grant"]["host_api_authorization"]["authorization_sha256"] = "c" * 64
+        variants.append(("authorization", changed, deadline, ()))
+        changed = deepcopy(record); changed["effects"]["withdraw"]["at"] = 9
+        variants.append(("order", changed, deadline, ()))
+        changed = deepcopy(record); changed["state"] = "retained"
+        variants.append(("state", changed, deadline, ()))
+        variants.append(("successor-not-empty", record, deadline, (lease_id,)))
+        for name, candidate, observed_deadline, lease_ids in variants:
+            with self.subTest(name=name), self.assertRaisesRegex(
+                    Denied, "continuation-twelfth-host-fence-withdrawn"):
+                verify(candidate, observed_deadline=observed_deadline, lease_ids=lease_ids)
+
     def test_live_revalidator_binds_raw_record_and_rejects_upload_return(self):
         value = failure()
         previous = {"schema": 46}
@@ -513,6 +597,7 @@ class Schema47BoundaryTests(unittest.TestCase):
         cleanup = mock.Mock()
         cleanup.readback.return_value = {"state": "absent_observed"}
         cleanup.certificates_absent.return_value = True
+        retained = {}
         with (mock.patch.object(run_factory.cell_contract, "owned_cell_for_cleanup", return_value=owner),
               mock.patch.object(incus_admin, "RootIncusAdmin", return_value=admin),
               mock.patch.object(incus_mutation, "RootIncusCleanup", return_value=cleanup),
@@ -523,10 +608,15 @@ class Schema47BoundaryTests(unittest.TestCase):
               mock.patch.object(cleanup_storage, "_absent") as storage,
               mock.patch.object(engine_executor, "_slice_inactive") as inactive):
             run_factory._revalidate_forty_seventh_absence(
-                config, object(), "selector", object(), {}, "/new/ledger", descriptor()["successor"])
+                config, object(), "selector", object(), retained, "/new/ledger", descriptor()["successor"])
         self.assertEqual(cleanup.readback.call_count, 6)
         self.assertEqual(removed.call_count, 2)
         self.assertEqual(fence.call_count, 2)
+        for call in fence.call_args_list:
+            self.assertIs(call.kwargs["retained_record"], retained)
+            self.assertEqual(call.kwargs["retained_identity"], (
+                operating_cells.FORTY_SEVENTH_RUN, operating_cells.FORTY_SEVENTH_MAIN,
+                operating_cells.FORTY_SEVENTH_SUCCESSOR_REUSABLE))
         self.assertEqual(storage.call_count, 2)
         self.assertEqual(inactive.call_count, 2)
 
