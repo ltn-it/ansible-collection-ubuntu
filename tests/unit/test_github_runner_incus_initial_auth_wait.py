@@ -1,5 +1,6 @@
 """Actual local socket/CLI contract; modeled server is not native Root admission."""
 from contextlib import redirect_stdout
+import json
 import os
 import sys
 import io
@@ -87,6 +88,193 @@ class InitialChallengeTests(unittest.TestCase):
                 client._authenticated_reply(connected)
         self.assertEqual(wait.call_args.args[-1], 60)
         self.assertEqual(client.FRAME_SECONDS, 5)
+
+    def test_completed_intake_does_not_promote_second_connection_denial_or_hide_unknown(self):
+        now = int(time.time())
+        first_challenge = {"schema": 2, "type": "challenge", "operation": "record-upload", "phase": "intake",
+                           "nonce": "a" * 64, "audience": "urn:test:" + "a" * 64,
+                           "expires_at": now + 120}
+        second_challenge = {"schema": 2, "type": "challenge", "operation": "record-upload",
+                            "nonce": "b" * 64, "audience": "urn:test:" + "b" * 64,
+                            "expires_at": now + 120}
+        ready = {"schema": 2, "type": "intake-ready", "operation": "record-upload",
+                 "cell": "registered-cell", "configuration": "c" * 64,
+                 "deadline": now + 60, "lease_created": False}
+        artifact = {"id": 15964783159, "digest_sha256": "d" * 64, "size_in_bytes": 123074}
+
+        class Connected:
+            def __init__(self, fail_auth=False):
+                self.frames = []
+                self.fail_auth = fail_auth
+
+            def sendall(self, value):
+                self.frames.append(value)
+                if self.fail_auth and len(self.frames) == 2:
+                    raise BrokenPipeError("fixture-auth-send")
+
+            @staticmethod
+            def shutdown(_how):
+                return None
+
+            @staticmethod
+            def recv(_size):
+                return b""
+
+        authentication = SimpleNamespace(AUDIENCE="urn:test:", _secret=lambda value: value,
+                                         _oidc=lambda _audience: fixture.TOKEN)
+        for disposition, expected in (("denied", client.ClientDenied), ("unknown", client.ClientUnknown)):
+            with self.subTest(disposition=disposition):
+                first, second = Connected(), Connected(fail_auth=disposition == "unknown")
+                connections = [(first, (None, None, None, False), None, None, None),
+                               (second, (None, None, None, False), None, None, None)]
+                replies = [first_challenge,
+                           client.ClientDenied("fixture-before-second-auth")
+                           if disposition == "denied" else second_challenge]
+
+                def reply(_connected, **_kwargs):
+                    value = replies.pop(0)
+                    if isinstance(value, Exception):
+                        raise value
+                    return value
+
+                with patch.object(client.sys, "platform", "linux"), \
+                     patch.object(client, "_authentication", return_value=authentication), \
+                     patch.object(client, "_connect", side_effect=connections), \
+                     patch.object(client, "_authenticated_reply", side_effect=reply), \
+                     patch.object(client.select, "select", return_value=([first], [], [])), \
+                     patch.object(client, "_receive", return_value=ready), \
+                     patch.object(client, "_stable"), patch.object(client, "_close"), \
+                     patch.dict(client.os.environ, {"GITHUB_TOKEN": fixture.API}), \
+                     patch.dict(client._CONFIGURATIONS, {}, clear=True):
+                    with self.assertRaises(expected):
+                        client._authenticate("registered-cell", "record-upload", artifact=artifact)
+                self.assertEqual(len(first.frames), 2)
+                self.assertEqual(len(second.frames), 1 if disposition == "denied" else 2)
+
+    def test_record_upload_waits_for_root_verification_without_widening_prechallenge(self):
+        artifact_id = 101
+        digest = "sha256:" + "d" * 64
+        url = "https://api.github.com/repos/ltn-it/ansible-collection-supplementary/actions/artifacts/101"
+        raw = json.dumps({"id": artifact_id, "digest": digest, "expired": False,
+                          "size_in_bytes": 4096}).encode()
+
+        class Response:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def geturl(self):
+                return url
+
+            def read(self, _):
+                return raw
+
+        connected = SimpleNamespace(recv=lambda _: b"")
+        connection = (connected,)
+        now = int(time.time())
+        result = {"schema": 2, "type": "result", "operation": "record-upload", "lease_id": fixture.LEASE,
+                  "state": "awaiting-native-end", "expires_at": now + 300,
+                  "authorization_expires_at": now + 120, "receipt_sha256": "e" * 64}
+        authentication = SimpleNamespace(_secret=lambda value: value, _NoRedirect=lambda: object())
+        opener = SimpleNamespace(open=lambda *_args, **_kwargs: Response())
+        with patch.object(client, "_authentication", return_value=authentication), \
+             patch.object(client.urllib.request, "build_opener", return_value=opener), \
+             patch.object(client, "_authenticate", return_value=connection), \
+             patch.object(client, "_authenticated_reply", return_value=result) as reply, \
+             patch.object(client, "_stable"), patch.object(client, "_close"), \
+             patch.dict(client.os.environ, {"GITHUB_REPOSITORY": "ltn-it/ansible-collection-supplementary",
+                                             "GITHUB_TOKEN": fixture.API}):
+            self.assertEqual(client.record_upload("registered-cell", artifact_id, digest), result)
+        reply.assert_called_once_with(connected, idle_seconds=900)
+        self.assertEqual(client.RECORD_UPLOAD_RESULT_SECONDS, 900)
+        self.assertEqual(client.DERIVED_PRE_CHALLENGE_SECONDS, 90)
+
+        marker = {"type": "result"}
+        for observed, accepted in ((125, True), (790, True), (900.001, False)):
+            with self.subTest(observed=observed), \
+                 patch.object(client.select, "select",
+                              return_value=([connected], [], []) if observed <= 900 else ([], [], [])) as wait, \
+                 patch.object(client, "_receive", return_value=marker) as receive:
+                if accepted:
+                    self.assertIs(client._authenticated_reply(
+                        connected, idle_seconds=client.RECORD_UPLOAD_RESULT_SECONDS), marker)
+                    receive.assert_called_once_with(connected)
+                else:
+                    with self.assertRaises(client.ClientDenied):
+                        client._authenticated_reply(connected, idle_seconds=client.RECORD_UPLOAD_RESULT_SECONDS)
+                    receive.assert_not_called()
+            self.assertEqual(wait.call_args.args[-1], 900)
+
+    def test_record_upload_result_phase_preserves_known_denial_and_holds_unknown_transport(self):
+        artifact_id = 101
+        digest = "sha256:" + "d" * 64
+        url = "https://api.github.com/repos/ltn-it/ansible-collection-supplementary/actions/artifacts/101"
+        raw = json.dumps({"id": artifact_id, "digest": digest, "expired": False,
+                          "size_in_bytes": 4096}).encode()
+
+        class Response:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def geturl(self):
+                return url
+
+            def read(self, _):
+                return raw
+
+        connected = SimpleNamespace(recv=lambda _: b"")
+        connection = (connected,)
+        authentication = SimpleNamespace(_secret=lambda value: value, _NoRedirect=lambda: object())
+        opener = SimpleNamespace(open=lambda *_args, **_kwargs: Response())
+        common = {"GITHUB_REPOSITORY": "ltn-it/ansible-collection-supplementary",
+                  "GITHUB_TOKEN": fixture.API}
+
+        with patch.object(client, "_authentication", return_value=authentication), \
+             patch.object(client.urllib.request, "build_opener", return_value=opener), \
+             patch.object(client, "_authenticate", side_effect=client.ClientDenied("before-second-auth")), \
+             patch.object(client, "_close"), patch.dict(client.os.environ, common):
+            with self.assertRaises(client.ClientDenied):
+                client.record_upload("registered-cell", artifact_id, digest)
+
+        with patch.object(client, "_authentication", return_value=authentication), \
+             patch.object(client.urllib.request, "build_opener", return_value=opener), \
+             patch.object(client, "_authenticate", return_value=connection), \
+             patch.object(client, "_authenticated_reply", side_effect=client.ClientDenied("lost-final-reply")), \
+             patch.object(client, "_close"), patch.dict(client.os.environ, common):
+            with self.assertRaises(client.ClientUnknown):
+                client.record_upload("registered-cell", artifact_id, digest)
+
+        unknown = client.ClientUnknown("incus-runtime-outcome-unknown")
+        with patch.object(client, "_authentication", return_value=authentication), \
+             patch.object(client.urllib.request, "build_opener", return_value=opener), \
+             patch.object(client, "_authenticate", return_value=connection), \
+             patch.object(client, "_authenticated_reply", side_effect=unknown), \
+             patch.object(client, "_close"), patch.dict(client.os.environ, common):
+            with self.assertRaises(client.ClientUnknown) as caught:
+                client.record_upload("registered-cell", artifact_id, digest)
+        self.assertIs(caught.exception, unknown)
+
+        for disposition, expected in (("denied-before-intent", client._BeforeIntent),
+                                      ("unknown-hold", client.ClientUnknown)):
+            failure = {"schema": 2, "type": "failure", "operation": "record-upload",
+                       "disposition": disposition}
+            with self.subTest(disposition=disposition), \
+                 patch.object(client, "_authentication", return_value=authentication), \
+                 patch.object(client.urllib.request, "build_opener", return_value=opener), \
+                 patch.object(client, "_authenticate", return_value=connection), \
+                 patch.object(client, "_authenticated_reply", return_value=failure), \
+                 patch.object(client, "_close"), patch.dict(client.os.environ, common):
+                with self.assertRaises(expected):
+                    client.record_upload("registered-cell", artifact_id, digest)
 
 
     def test_final_observers_await_the_original_root_result_with_bounded_idle(self):
