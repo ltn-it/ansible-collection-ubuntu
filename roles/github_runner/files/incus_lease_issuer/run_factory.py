@@ -145,7 +145,7 @@ def load_bootstrap(path, expected_sha256, *, heartbeat=False):
                         runtime["initial_transition_timeout_seconds"])
     runtime_rpc._validate_early_renewal(runtime)
     continuation = value.get("operating_continuation")
-    if type(continuation) is dict and continuation.get("schema") in {25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46}:
+    if type(continuation) is dict and continuation.get("schema") in {25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47}:
         require(runtime.get("renewal_lead_seconds") == runtime_rpc.EARLY_RENEWAL_LEAD_SECONDS,
                 "bootstrap-twenty-fifth-renewal-policy")
     require(type(runtime["capture"]) is dict, "bootstrap-runtime-capture")
@@ -242,6 +242,10 @@ def _controls(bootstrap):
     if qualified is not None:
         controls["operating_continuation"] = {"qualification_sha256": qualified[0]["qualification"]["sha256"],
                                              "file_stamp": list(qualified[3])}
+        if qualified[0]["schema"] == 47:
+            failed, _, failed_stamp = _failed_delivery_receipt(qualified[0])
+            controls["operating_continuation"].update(
+                failed_delivery_sha256=ledger.digest(failed), failed_delivery_file_stamp=list(failed_stamp))
     return ledger.digest(controls)
 
 
@@ -289,7 +293,12 @@ def _continuation_receipt(value):
     receipt = identity.decode_json(raw)
     require(raw == ledger.canonical(receipt), "continuation-qualification-canonical")
     require(type(receipt) is dict, "continuation-qualification-object")
-    if descriptor["schema"] == 46 or receipt.get("schema") == 46:
+    if descriptor["schema"] == 47:
+        require(receipt.get("schema") == 46, "continuation-forty-seventh-base-qualification-kind")
+        _failed_delivery_receipt(descriptor)
+    elif receipt.get("schema") == 47:
+        raise Denied("continuation-forty-seventh-base-qualification-kind")
+    elif descriptor["schema"] == 46 or receipt.get("schema") == 46:
         require(descriptor["schema"] == receipt.get("schema") == 46, "continuation-forty-sixth-receipt-kind")
     elif descriptor["schema"] == 45 or receipt.get("schema") == 45:
         require(descriptor["schema"] == receipt.get("schema") == 45, "continuation-forty-fifth-receipt-kind")
@@ -365,6 +374,30 @@ def _continuation_receipt(value):
         require(descriptor["schema"] == receipt.get("schema") == 10, "continuation-tenth-receipt-kind")
     counts = operating_cells.validate_continuation_qualification(receipt)
     return descriptor, receipt, counts, stamp
+
+
+def _failed_delivery_receipt(descriptor):
+    require(descriptor["schema"] == 47, "continuation-forty-seventh-descriptor")
+    ref = descriptor["failed_delivery"]
+    proof, raw, stamp = installation._file(ref["path"], MAX_POLICY, private=True, keep=True)
+    require(proof.sha256 == ref["sha256"], "continuation-forty-seventh-delivery-drift")
+    value = identity.decode_json(raw)
+    require(raw == ledger.canonical(value), "continuation-forty-seventh-delivery-canonical")
+    operating_cells.validate_forty_seventh_failed_delivery(value)
+    return value, proof, stamp
+
+
+def _forty_seventh_retired_catalogues(failed, receipt):
+    """Extend C46 history by only the two exact, authenticated C47 entries."""
+    operating_cells.validate_forty_seventh_failed_delivery(failed)
+    engine._keys(receipt["catalogues"], {"native_intake_catalogue", "native_run_configuration_catalogue"})
+    rows = {kind: dict(receipt["catalogues"][kind]) for kind in receipt["catalogues"]}
+    for kind, entry_kind in (("native_intake_catalogue", "intake"),
+                             ("native_run_configuration_catalogue", "configuration")):
+        entry = failed["origin"]["entries"][entry_kind]
+        require(entry["name"] not in rows[kind], "continuation-forty-seventh-entry-replay")
+        rows[kind][entry["name"]] = entry["inventory_sha256"]
+    return rows
 
 
 def _continuation_fifth_native(get):
@@ -900,6 +933,7 @@ def _continuation_origin_observations(bootstrap, qualified):
     schema = descriptor["schema"]
     previous_bank = None
     retirement = None
+    forty_seventh_catalogues = None
     forty_fifth_catalogues = None
     forty_fourth_catalogues = None
     forty_third_catalogues = None
@@ -930,6 +964,12 @@ def _continuation_origin_observations(bootstrap, qualified):
     fourteenth_catalogues = None
     thirteenth_catalogues = None
     twelfth_catalogues = None
+    if schema == 47:
+        failed, _, _ = _failed_delivery_receipt(descriptor)
+        _revalidate_forty_seventh_failed_delivery(
+            failed, receipt, bootstrap.value["ledger_path"], descriptor["successor"])
+        forty_seventh_catalogues = _forty_seventh_retired_catalogues(failed, receipt)
+        schema = 46
     if schema == 46:
         _revalidate_forty_sixth_prelease(receipt, bootstrap.value["ledger_path"])
         forty_fifth_catalogues = receipt["catalogues"]
@@ -1148,7 +1188,7 @@ def _continuation_origin_observations(bootstrap, qualified):
         previous_bank, receipt = _continuation_origin_c10(receipt, bootstrap.value["ledger_path"])
     if schema in {9, 10, 11}:
         _continuation_origin_c9(receipt, bootstrap.value["ledger_path"], descriptor["successor"])
-        retired = (forty_fifth_catalogues or forty_fourth_catalogues or forty_third_catalogues or forty_second_catalogues or forty_first_catalogues or fortieth_catalogues or thirty_ninth_catalogues or thirty_eighth_catalogues or thirty_sixth_catalogues
+        retired = (forty_seventh_catalogues or forty_fifth_catalogues or forty_fourth_catalogues or forty_third_catalogues or forty_second_catalogues or forty_first_catalogues or fortieth_catalogues or thirty_ninth_catalogues or thirty_eighth_catalogues or thirty_sixth_catalogues
                    or thirty_fourth_catalogues or thirty_third_catalogues or thirty_second_catalogues or thirty_first_catalogues or thirtieth_catalogues
                    or twenty_ninth_catalogues or twenty_eighth_catalogues
                    or twenty_sixth_catalogues or twenty_fifth_catalogues
@@ -1370,6 +1410,140 @@ def _revalidate_closed_vm(retirement, previous, successor_bank, successor, *, na
                 and (closure is None or installation._file(ref["path"], MAX_POLICY, private=True)[::2]
                      == (proof, closure_stamp)),
                 "continuation-twenty-second-original-drift")
+
+
+def _revalidate_forty_seventh_failed_delivery(failed, previous, successor_bank, successor):
+    """Consume the cleaned C47 delivery failure without qualifying or replaying it."""
+    from . import operating_custody
+
+    operating_cells.validate_forty_seventh_failed_delivery(failed)
+    origin = failed["origin"]
+    ref, bank, expected = origin["bootstrap"], origin["bank"], origin["lease"]
+    old = load_bootstrap(ref["path"], ref["sha256"])
+    qualified = _continuation_receipt(old.value)
+    require(old.file_stamp[:2] == (ref["device"], ref["inode"])
+            and qualified is not None and qualified[0]["schema"] == 46
+            and qualified[1] == previous
+            and qualified[0]["successor"]["source_sha"] == operating_cells.FORTY_SEVENTH_MAIN
+            and qualified[0]["successor"]["run_id"] == operating_cells.FORTY_SEVENTH_RUN
+            and qualified[0]["successor"]["reusable_sha"] == operating_cells.FORTY_SEVENTH_SUCCESSOR_REUSABLE
+            and old.value["ledger_path"] == bank["path"] != successor_bank,
+            "continuation-forty-seventh-original-bootstrap")
+    current = installation._open_directory(successor_bank)
+    try:
+        current_stamp = os.fstat(current)
+        require((current_stamp.st_dev, current_stamp.st_ino) != (bank["device"], bank["inode"]),
+                "continuation-forty-seventh-bank-alias")
+    finally:
+        os.close(current)
+
+    entries = origin["entries"]
+    _, configuration, sealed = _retired_original_entries(
+        old, entries, operating_cells.FORTY_SEVENTH_MAIN,
+        operating_cells.FORTY_SEVENTH_SUCCESSOR_REUSABLE,
+        operating_cells.FORTY_SEVENTH_RUN, operating_cells.FORTY_SEVENTH_CHECKS[0],
+        revalidating=True)
+    registry = policy_registry.load_registry(configuration.registry_path, configuration.registry_sha256)
+    selector = sealed["invocation"]["selector"]
+    config, _, _ = preparation._config(configuration.preparation_config_path,
+                                        configuration.preparation_config_sha256)
+
+    with ledger._observe_historical_bank(bank["path"], bank["device"], bank["inode"]), ledger.Ledger(
+            bank["path"], clock=time.time) as store:
+        state_path = str(store.path / "state.json")
+        before, _, state_stamp = installation._file(state_path, MAX_POLICY, private=True)
+        require(before.sha256 == bank["state_file_sha256"]
+                and state_stamp[:2] == (bank["state_file_device"], bank["state_file_inode"])
+                and store.lease_ids() == (operating_cells.FORTY_SEVENTH_LEASE,),
+                "continuation-forty-seventh-original-bank")
+        record = store.read(operating_cells.FORTY_SEVENTH_LEASE)
+        terminal = record["native_terminal"]
+        operating_custody._terminal_record(terminal, record)
+        terminal_projection = {key: terminal[key] for key in (
+            "run_id", "job_id", "check_run_id", "conclusion", "native_sha256", "observed_at")}
+        require(ledger.digest(record) == expected["closed_record_sha256"]
+                and record["state"] == expected["state"] == "closed"
+                and record["cell_sha256"] == expected["cell_sha256"]
+                and terminal["run_id"] == operating_cells.FORTY_SEVENTH_RUN
+                and terminal["run_attempt"] == 1
+                and terminal["job_id"] == terminal["check_run_id"] == operating_cells.FORTY_SEVENTH_CHECKS[0]
+                and terminal["source_sha"] == operating_cells.FORTY_SEVENTH_MAIN
+                and terminal["controller_sha"] == operating_cells.FORTY_SEVENTH_SUCCESSOR_REUSABLE
+                and terminal["conclusion"] == "failure"
+                and ledger.digest(terminal_projection) == expected["native_terminal_sha256"]
+                and terminal["native_sha256"] == expected["native_sha256"],
+                "continuation-forty-seventh-original-terminal")
+        require(len(record["effects"]) == expected["effect_count"] == 28
+                and all(row["state"] == "verified" for row in record["effects"].values()),
+                "continuation-forty-seventh-original-effects")
+        ledger.Ledger._cleanup_complete(list(record["effects"].values()))
+        ledger.Ledger._owned_instance_deleted(record)
+        paired = sum(1 for row in record["effects"].values()
+                     if row["operation"] in ledger.CREATES
+                     and any(other["operation"] == ledger.CREATES[row["operation"]]
+                             and other["target"] == row["target"] and other["state"] == "verified"
+                             for other in record["effects"].values()))
+        require(paired == expected["cleanup_pair_count"] == 9,
+                "continuation-forty-seventh-cleanup-pairs")
+        starts = [row for row in record["effects"].values() if row["operation"] == "engine-start"]
+        require(len(starts) == 1, "continuation-forty-seventh-engine-start")
+        start = starts[0]
+        engine = expected["engine_start"]
+        require(ledger.digest(start["engine_capture"]) == engine["capture_sha256"]
+                and ledger.digest(start["engine_exit"]) == engine["exit_sha256"]
+                and start["evidence_sha256"] == engine["evidence_sha256"]
+                and start["engine_exit"]["exit_code"] == engine["exit_code"] == 0
+                and start["engine_exit"]["signal"] is engine["signal"] is None,
+                "continuation-forty-seventh-engine-result")
+        upload = expected["upload_state"]
+        upload_fields = ("capture_receipt_sha256", "upload_verification",
+                         "uploaded_evidence", "upload_transport")
+        require(upload["custody_present"] is True
+                and "custody" in record and type(record["custody"]) is dict
+                and all(upload[key] is None and key not in record for key in upload_fields)
+                and failed["raw_capture"]["root_finalization"] == "pending"
+                and failed["raw_capture"]["execution_passed"] is True
+                and failed["raw_capture"]["release_eligible"] is False,
+                "continuation-forty-seventh-before-upload")
+
+        _revalidate_forty_seventh_absence(
+            config, registry, selector, store, record, successor_bank, successor)
+        after, _, after_stamp = installation._file(state_path, MAX_POLICY, private=True)
+        require((after, after_stamp) == (before, state_stamp) and store.read(
+                operating_cells.FORTY_SEVENTH_LEASE) == record,
+                "continuation-forty-seventh-original-drift")
+    require(load_bootstrap(old.path, old.sha256) == old,
+            "continuation-forty-seventh-bootstrap-drift")
+
+
+def _revalidate_forty_seventh_absence(config, registry, selector, store, record,
+                                      successor_bank, successor):
+    """Freshly prove the exact old C47 scope absent twice; never mutate it."""
+    from . import cleanup_storage, engine_executor, incus_admin, incus_mutation, network_fence
+
+    owner = cell_contract.owned_cell_for_cleanup(
+        registry, selector, store, operating_cells.FORTY_SEVENTH_LEASE)
+    target = owner.incus
+    certificate = owner.creator_targets["certificate-create"].removeprefix("certificate:")
+    admin = incus_admin.RootIncusAdmin(incus_admin.AdminTarget(
+        config.incus_socket_path, target["project"], target["network"], "default", target["pool"],
+        (certificate,), target["instance"]))
+    cleanup = incus_mutation.RootIncusCleanup(admin, owner, store)
+    data = identity.decode_json(owner.engine_descriptor_bytes)
+    net_policy = network_fence._bound_policy(
+        config.network_fence_policy_path, config.network_fence_policy_sha256, config)
+    for _ in range(2):
+        observed = {kind: cleanup.readback(kind) for kind in ("project", "bridge", "profile")}
+        require(all(row["state"] == "absent_observed" for row in observed.values())
+                and cleanup.certificates_absent()
+                and all(row.get("project") != target["project"] for row in admin.pool_volumes()),
+                "continuation-forty-seventh-incus-absence")
+        removed = network_fence._removed_observed(net_policy, owner, record)
+        _twelfth_host_fence(config, removed["host_ifindex"], successor_bank, successor,
+                            original_lease=operating_cells.FORTY_SEVENTH_LEASE)
+        cleanup_storage._absent([data["engine"]["storage_root"], data["engine"]["runroot"],
+                                 data["output_path"], data["context_path"]])
+        engine_executor._slice_inactive(operating_cells.FORTY_SEVENTH_LEASE)
 
 
 def _revalidate_fourteenth_preservation(retirement, previous, successor_bank):
@@ -2777,6 +2951,9 @@ def _revalidate_thirtieth_intake_prefix(prefix):
 def _continuation_native_histories(get, descriptor, receipt, *, allow_resume=None):
     """Join independent reads, with at most one immediate transient GET retry."""
     generation = descriptor["schema"]
+    forty_seventh = _failed_delivery_receipt(descriptor)[0] if generation == 47 else None
+    if forty_seventh is not None:
+        generation = 46
     forty_sixth = receipt if generation == 46 else None
     if forty_sixth is not None:
         receipt = forty_sixth["previous_qualification"]
@@ -3067,6 +3244,9 @@ def _continuation_native_histories(get, descriptor, receipt, *, allow_resume=Non
     if forty_sixth is not None:
         families.append((_continuation_forty_sixth_native, {}, forty_sixth["native_forty_sixth"],
                          "continuation-forty-sixth-native-drift"))
+    if forty_seventh is not None:
+        families.append((_continuation_forty_seventh_native, {}, forty_seventh["native_forty_seventh"],
+                         "continuation-forty-seventh-native-drift"))
     retry_lock = threading.Lock()
     retry_claimed = False
 
@@ -3118,7 +3298,7 @@ def _native(connected, selected, nonce, token, api_token, *, check_origin=True, 
         base = selected.bootstrap.value["source_identity"]
         require(worker.runner_id == base["runner_id"] and worker.uid == base["service_uid"], "bootstrap-native-worker")
         continuation = selected.bootstrap.value.get("operating_continuation") or {}
-        queue_deadline = history_resume_until if continuation.get("schema") in {35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46} else None
+        queue_deadline = history_resume_until if continuation.get("schema") in {35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47} else None
         who, workflow = identity.verify_github_workflow_assignment(token, selected.identity, audience=ledger.AUDIENCE + nonce,
             peer_uid=worker.uid, access_token=api_token, clock=time.time, queued_parent_retry_until=queue_deadline)
         reader = identity.HTTPSReader()
@@ -3230,7 +3410,7 @@ def verify_bootstrap_native(connected, bootstrap, selector, nonce, token, api_to
         # observer also starts with private reads, then checks the full host
         # after catalogue resolution and again before returning a receipt.
         continuation = bootstrap.value.get("operating_continuation") or {}
-        private_observation = purpose == "observer" and continuation.get("schema") in {39, 40, 41, 42, 43, 44, 45, 46}
+        private_observation = purpose == "observer" and continuation.get("schema") in {39, 40, 41, 42, 43, 44, 45, 46, 47}
         worker, who, controls, started = _native(connected, selected, nonce, token, api_token,
             check_host_resources=not (split_intake or private_observation), history_resume_until=challenge["expires_at"])
         require(worker == before, "bootstrap-native-drift")
@@ -3510,6 +3690,10 @@ def _current_configuration_catalogue(bootstrap, root, *, check_origin_before_rea
             retired = receipt["failed_prefix"]["catalogues"]["native_run_configuration_catalogue"]
         elif descriptor["schema"] in {20, 32, 39, 46}:
             retired = receipt["catalogues"]["native_run_configuration_catalogue"]
+        elif descriptor["schema"] == 47:
+            failed, _, _ = _failed_delivery_receipt(descriptor)
+            retired = _forty_seventh_retired_catalogues(
+                failed, receipt)["native_run_configuration_catalogue"]
         elif descriptor["schema"] == 10:
             retired = receipt["previous_qualification"]["retirement"]["catalogues"]["native_run_configuration_catalogue"]
         elif descriptor["schema"] in {5, 6, 9, 11, 12, 13, 14, 15, 17, 18, 19, 21, 22, 23, 24, 25, 26, 28, 29, 30, 31, 33, 34, 35, 36, 37, 38, 40, 41, 42, 43, 44, 45}:
@@ -3567,7 +3751,7 @@ def _find_existing_configuration(bootstrap, selector, observer_proof, *, purpose
         found = []
         who = observer_proof.identity
         continuation = bootstrap.value.get("operating_continuation") or {}
-        private_observation = purpose == "observer" and continuation.get("schema") in {39, 40, 41, 42, 43, 44, 45, 46}
+        private_observation = purpose == "observer" and continuation.get("schema") in {39, 40, 41, 42, 43, 44, 45, 46, 47}
         for result, receipt in _current_configuration_catalogue(bootstrap, root,
                 check_origin_before_read=not private_observation):
             row = receipt["invocation"]
@@ -4627,3 +4811,9 @@ def _continuation_forty_fifth_native(get):
 def _continuation_forty_sixth_native(get):
     return _terminal_family(get, operating_cells.FORTY_SIXTH_RUN, operating_cells.FORTY_SIXTH_CHECKS,
                             operating_cells.forty_sixth_native_projection)
+
+
+def _continuation_forty_seventh_native(get):
+    return _terminal_family(get, operating_cells.FORTY_SEVENTH_RUN,
+                            operating_cells.FORTY_SEVENTH_CHECKS,
+                            operating_cells.forty_seventh_native_projection)
