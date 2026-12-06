@@ -118,6 +118,8 @@ def continuation_origin():
 
 
 def validate_continuation_descriptor(value, workflow_sha256, reusable_sha):
+    if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 47:
+        return _validate_forty_seventh_descriptor(value, workflow_sha256, reusable_sha)
     if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 46:
         return _validate_forty_sixth_descriptor(value, workflow_sha256, reusable_sha)
     if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 45:
@@ -249,7 +251,7 @@ def validate_continuation_commit(commit_native, value, caller_sha, run_id, reusa
                     37: THIRTY_SEVENTH_MAIN, 38: THIRTY_EIGHTH_MAIN, 39: THIRTY_NINTH_MAIN,
                     40: FORTIETH_MAIN, 41: FORTY_FIRST_MAIN, 42: FORTY_SECOND_MAIN,
                     43: FORTY_THIRD_MAIN, 44: FORTY_FOURTH_MAIN, 45: FORTY_FIFTH_MAIN,
-                    46: FORTY_SIXTH_DELIVERY_MAIN}
+                    46: FORTY_SIXTH_DELIVERY_MAIN, 47: FORTY_SEVENTH_MAIN}
     require(type(parents) is list and 1 <= len(parents) <= 2
             and all(type(p) is dict and type(p.get("sha")) is str and re.fullmatch("[0-9a-f]{40}", p["sha"])
                     for p in parents) and parents[0]["sha"] == predecessors[value["schema"]]
@@ -4160,3 +4162,133 @@ def _validate_forty_sixth_qualification(value):
             and PurePosixPath(bootstrap["path"]).parent == PurePosixPath(bank["path"]).parent,
             "continuation-forty-sixth-original-locators")
     return identities
+
+
+# C47 completed its real Heavy cell and removed every owned resource, but the
+# native record-upload client stopped before its first durable upload intent.
+# This is deliberately not a new qualification and not a custody archive: C46
+# remains the last qualified history.  The separate immutable document binds
+# the failed delivery and can be consumed only by the next protected push.
+FORTY_SEVENTH_MAIN = "189f555fc19479d1d04e54ee145f5eea6d551daf"
+FORTY_SEVENTH_RUN = 47591220755
+FORTY_SEVENTH_CHECKS = (145900606921, 145915965989)
+FORTY_SEVENTH_GRAPH = "814e603f6d6513f8dc6dc2942ef8b79f207908d5431cf66a6a9d7b444c10e333"
+FORTY_SEVENTH_FAILED_DELIVERY = "502eb01da320f7b38e88a086e49ce216c73ad350191d6bfe17e9d026110b230d"
+FORTY_SEVENTH_REASON = "failed-delivery-before-upload"
+FORTY_SEVENTH_BOOTSTRAP = "c9a9c39174f777cff3a0cb56dfdf508784332b1a888b9a8c4d1da4ff7bba6e93"
+FORTY_SEVENTH_LEASE = "802231c096945593da6f1ef64c7d5322"
+FORTY_SEVENTH_CLOSED_RECORD = "b797679e5281f1167513a56fdc98ac779166a4ed8832065b28ae6cee1f5e34d7"
+FORTY_SEVENTH_TERMINAL = "963f831b9e2b1465dd5d2bee5ff2085c482d6992b3cc809b08a37b5786779653"
+FORTY_SEVENTH_SUCCESSOR_REUSABLE = "4d3747b86d39469aa10dd614014ede3ea1b3d33d"
+FORTY_SEVENTH_SUCCESSOR_WORKFLOW = "7fc2f99afd1fee752ac1c6b5005038b0d01a609b03887ba268056f2752811be7"
+
+
+def forty_seventh_native_projection(run, inventory, checks):
+    return _terminal_native_projection(run, inventory, checks, FORTY_SEVENTH_SUCCESSOR_REUSABLE,
+                                       FORTY_SEVENTH_GRAPH, FORTY_SEVENTH_CHECKS,
+                                       FORTY_SEVENTH_MAIN)
+
+
+def _validate_forty_seventh_descriptor(value, workflow_sha256, reusable_sha):
+    require(type(FORTY_SEVENTH_MAIN) is str
+            and type(FORTY_SEVENTH_SUCCESSOR_REUSABLE) is str
+            and type(FORTY_SEVENTH_SUCCESSOR_WORKFLOW) is str,
+            "continuation-forty-seventh-successor-unpublished")
+    cell_contract._commit(FORTY_SEVENTH_MAIN)
+    cell_contract._commit(FORTY_SEVENTH_SUCCESSOR_REUSABLE)
+    engine_policy._hash(FORTY_SEVENTH_SUCCESSOR_WORKFLOW)
+    engine_policy._keys(value, {"schema", "reason", "qualification", "failed_delivery", "successor"})
+    qualification = engine_policy._keys(value["qualification"], {"path", "sha256"})
+    failed = engine_policy._keys(value["failed_delivery"], {"path", "sha256"})
+    for ref in (qualification, failed):
+        engine_policy._path(ref["path"]); engine_policy._hash(ref["sha256"])
+    require(value["reason"] == FORTY_SEVENTH_REASON
+            and qualification["sha256"] == FORTY_SIXTH_QUALIFICATION
+            and failed["sha256"] == FORTY_SEVENTH_FAILED_DELIVERY,
+            "continuation-forty-seventh-delivery-binding")
+    successor = value["successor"]
+    _validate_pinned_operating_successor(successor, workflow_sha256, reusable_sha,
+        first_parent=FORTY_SEVENTH_MAIN, expected_workflow=FORTY_SEVENTH_SUCCESSOR_WORKFLOW,
+        expected_reusable=FORTY_SEVENTH_SUCCESSOR_REUSABLE,
+        reason="continuation-forty-seventh-successor")
+    require(successor["source_sha"] != FORTY_SEVENTH_MAIN
+            and successor["run_id"] > FORTY_SEVENTH_RUN,
+            "continuation-forty-seventh-replay")
+    return value
+
+
+def validate_forty_seventh_failed_delivery(value):
+    """Validate the immutable official C47 failure document, never a success grant."""
+    engine_policy._keys(value, {"schema", "state", "previous_qualification_sha256",
+                                "native_forty_seventh", "origin", "raw_capture"})
+    require(type(value["schema"]) is int and value["schema"] == 1
+            and value["state"] == FORTY_SEVENTH_REASON
+            and value["previous_qualification_sha256"] == FORTY_SIXTH_QUALIFICATION
+            and ledger.digest(value) == FORTY_SEVENTH_FAILED_DELIVERY
+            and ledger.digest(value["native_forty_seventh"]) == FORTY_SEVENTH_GRAPH,
+            "continuation-forty-seventh-failed-delivery")
+    graph = value["native_forty_seventh"]
+    require(graph["run"]["id"] == FORTY_SEVENTH_RUN
+            and graph["run"]["head_sha"] == FORTY_SEVENTH_MAIN
+            and graph["run"]["run_attempt"] == 1
+            and graph["run"]["event"] == "push" and graph["run"]["conclusion"] == "failure"
+            and len(graph["jobs"]) == 24
+            and {row["id"] for row in graph["jobs"]} >= set(FORTY_SEVENTH_CHECKS),
+            "continuation-forty-seventh-native-graph")
+    origin = engine_policy._keys(value["origin"], {"bootstrap", "bank", "lease", "entries"})
+    bootstrap = engine_policy._keys(origin["bootstrap"], {"path", "sha256", "device", "inode"})
+    bank = engine_policy._keys(origin["bank"], {"path", "device", "inode", "state_file_sha256",
+                                                     "state_file_device", "state_file_inode"})
+    lease = engine_policy._keys(origin["lease"], {"id", "state", "closed_record_sha256", "cell_sha256",
+        "native_terminal_sha256", "native_sha256", "effect_count", "cleanup_pair_count",
+        "engine_start", "upload_state"})
+    require(bootstrap == {
+                "path": "/var/lib/lightning-it/g06-runtime-root-6848ed621bfd41cbae720bc576c6eeb4/"
+                        "oidc-config-successor-0172e91d0bfa4ddfb4a8ebb7e0d41277/bootstrap.json",
+                "sha256": FORTY_SEVENTH_BOOTSTRAP, "device": 64517, "inode": 2127800}
+            and bank == {
+                "path": "/var/lib/lightning-it/g06-runtime-root-6848ed621bfd41cbae720bc576c6eeb4/"
+                        "oidc-config-successor-0172e91d0bfa4ddfb4a8ebb7e0d41277/ledger",
+                "device": 64517, "inode": 2127796,
+                "state_file_sha256": "3d6bf3ec1fbcb0fa286b3913d1b6aa8d20b191b470e527c9af3c8c686fdb7032",
+                "state_file_device": 64517, "state_file_inode": 2129972},
+            "continuation-forty-seventh-original-locators")
+    entries = engine_policy._keys(origin["entries"], {"configuration", "intake"})
+    for entry in entries.values():
+        engine_policy._keys(entry, {"name", "device", "inode", "receipt_sha256", "inventory_sha256"})
+        engine_policy._hash(entry["name"]); engine_policy._hash(entry["receipt_sha256"])
+        engine_policy._hash(entry["inventory_sha256"])
+        require(type(entry["device"]) is int and entry["device"] > 0
+                and type(entry["inode"]) is int and entry["inode"] > 0,
+                "continuation-forty-seventh-original-entry")
+    require(entries["configuration"]["name"] != entries["intake"]["name"],
+            "continuation-forty-seventh-original-entry")
+    engine_start = engine_policy._keys(lease["engine_start"],
+        {"capture_sha256", "exit_sha256", "evidence_sha256", "exit_code", "signal"})
+    upload = engine_policy._keys(lease["upload_state"], {"custody_present", "capture_receipt_sha256",
+        "upload_verification", "uploaded_evidence", "upload_transport"})
+    require(lease["id"] == FORTY_SEVENTH_LEASE and lease["state"] == "closed"
+            and lease["closed_record_sha256"] == FORTY_SEVENTH_CLOSED_RECORD
+            and lease["cell_sha256"] == "36c80c2c77408973a8c2bc2a2623c5721e7dd0fd1f51b4eb13958b1c6a69c986"
+            and lease["native_terminal_sha256"] == FORTY_SEVENTH_TERMINAL
+            and lease["native_sha256"] == "76624596498f63e7a8f3ca3d2161ba816b2806e2953e88fe7c3fa3434972bc03"
+            and lease["effect_count"] == 28 and lease["cleanup_pair_count"] == 9
+            and engine_start == {
+                "capture_sha256": "8015a4d62c3dc981e950bde96253a5ea57844796dcc60a7d6d9e9ba7320281af",
+                "exit_sha256": "1f31504bceade89c81952cbafcbf3b0e0a2c181703b545c7e30a9bb38602b23d",
+                "evidence_sha256": "d757ec1b71ffe78ba0deeb628cdc2c981f23e67376a38710ee99e6a8da6a539b",
+                "exit_code": 0, "signal": None}
+            and upload["custody_present"] is True
+            and all(upload[key] is None for key in ("capture_receipt_sha256", "upload_verification",
+                                                     "uploaded_evidence", "upload_transport")),
+            "continuation-forty-seventh-closed-record-binding")
+    raw = engine_policy._keys(value["raw_capture"], {"sha256", "receipt_sha256", "size",
+        "source_manifest_sha256", "execution_passed", "root_finalization", "release_eligible"})
+    require(raw == {
+        "sha256": "c9c92cd128dbb3d1b8e1b3a1b293573a28bac4d2883adf0c612a887c526877cc",
+        "receipt_sha256": "9b3e6f7a0b6e1a278d014dde3ed795e2708634b9d82d7aaea54bb6128223f846",
+        "size": 85397,
+        "source_manifest_sha256": "f4ff0df288b2e3bf6be42f237fe7bbdee07b4fd1faa0314ae7623d65e6f03fec",
+        "execution_passed": True, "root_finalization": "pending", "release_eligible": False},
+        "continuation-forty-seventh-raw-capture")
+    return value

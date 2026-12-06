@@ -1177,26 +1177,35 @@ class PodmanContinuationTests(unittest.TestCase):
                 }},
             },
         }
+        retained = run_factory._RetainedHostGate(
+            canonical_record=ledger.canonical({}),
+            source_identity=(1, "d" * 40, "e" * 40),
+            lease_id="d" * 32,
+            host_ifindex=40,
+        )
+        bound = run_factory._BoundSuccessor(ledger.canonical(successor), retained)
         with (patch.object(host_api_fence, "_bound", return_value=policy),
               patch.object(host_api_fence, "_host", side_effect=lambda _: nullcontext()),
               patch.object(host_api_fence, "_baseline", return_value=baseline),
               patch.object(host_api_fence, "_readback", return_value=(111, 99, 0, 0)) as readback,
+              patch.object(run_factory, "_twelfth_original_withdrawn_host_gate") as original_gate,
               patch.object(ledger, "Ledger") as bank):
             store = bank.return_value.__enter__.return_value
             store.host_api_claimants.return_value = ()
-            run_factory._twelfth_host_fence(config, 41, "/unit/bank", successor)
+            run_factory._twelfth_host_fence(config, 41, "/unit/bank", bound)
             readback.assert_called_once_with(policy)
             readback.return_value = (111, 99, 100, 3000)
             with self.assertRaisesRegex(identity.Denied, "continuation-twelfth-host-fence-baseline"):
-                run_factory._twelfth_host_fence(config, 41, "/unit/bank", successor)
+                run_factory._twelfth_host_fence(config, 41, "/unit/bank", bound)
             store.host_api_claimants.return_value = ("a" * 32,)
             store.read.return_value = active
             readback.return_value = (111, 99, 100, 5000)
-            run_factory._twelfth_host_fence(config, 41, "/unit/bank", successor)
+            run_factory._twelfth_host_fence(config, 41, "/unit/bank", bound)
             readback.assert_called_with(policy, tuple_value=(42, "10.0.0.2"),
                                         maximum_ms=5400000, allow_expiring=True)
             with self.assertRaisesRegex(identity.Denied, "continuation-twelfth-host-fence-original-tuple"):
-                run_factory._twelfth_host_fence(config, 42, "/unit/bank", successor)
+                run_factory._twelfth_host_fence(config, 42, "/unit/bank", bound)
+            original_gate.assert_not_called()
 
     def test_verify_retired_before_cutover_requires_exact_zero_fence_and_no_new_bank(self):
         policy = SimpleNamespace(sha256="e" * 64)
