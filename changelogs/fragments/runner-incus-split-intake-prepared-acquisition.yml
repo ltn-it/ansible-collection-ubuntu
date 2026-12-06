@@ -1,0 +1,7 @@
+---
+bugfixes:
+  - >-
+    github_runner - Reuse the already authenticated split-intake request and
+    absolute deadline while acquiring its first sealed snapshot, retaining all
+    post-download, pre-seal, final readback, and later lease gates; continue
+    from the exact terminal C48 sealed-intake-only state without replaying it.
