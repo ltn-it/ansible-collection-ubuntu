@@ -118,6 +118,8 @@ def continuation_origin():
 
 
 def validate_continuation_descriptor(value, workflow_sha256, reusable_sha):
+    if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 48:
+        return _validate_forty_eighth_descriptor(value, workflow_sha256, reusable_sha)
     if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 47:
         return _validate_forty_seventh_descriptor(value, workflow_sha256, reusable_sha)
     if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 46:
@@ -251,7 +253,8 @@ def validate_continuation_commit(commit_native, value, caller_sha, run_id, reusa
                     37: THIRTY_SEVENTH_MAIN, 38: THIRTY_EIGHTH_MAIN, 39: THIRTY_NINTH_MAIN,
                     40: FORTIETH_MAIN, 41: FORTY_FIRST_MAIN, 42: FORTY_SECOND_MAIN,
                     43: FORTY_THIRD_MAIN, 44: FORTY_FOURTH_MAIN, 45: FORTY_FIFTH_MAIN,
-                    46: FORTY_SIXTH_DELIVERY_MAIN, 47: FORTY_SEVENTH_MAIN}
+                    46: FORTY_SIXTH_DELIVERY_MAIN, 47: FORTY_SEVENTH_MAIN,
+                    48: FORTY_EIGHTH_DELIVERY_MAIN}
     require(type(parents) is list and 1 <= len(parents) <= 2
             and all(type(p) is dict and type(p.get("sha")) is str and re.fullmatch("[0-9a-f]{40}", p["sha"])
                     for p in parents) and parents[0]["sha"] == predecessors[value["schema"]]
@@ -308,6 +311,8 @@ ORIGIN_NO_INTAKE = "6019bd8ca2ee3b2784ed90a9c759a7585170a8e385f259e1f4727b308355
 
 
 def validate_continuation_qualification(value):
+    if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 48:
+        return _validate_forty_eighth_qualification(value)
     if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 46:
         return _validate_forty_sixth_qualification(value)
     if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 45:
@@ -4292,3 +4297,94 @@ def validate_forty_seventh_failed_delivery(value):
         "execution_passed": True, "root_finalization": "pending", "release_eligible": False},
         "continuation-forty-seventh-raw-capture")
     return value
+
+
+# C48 reached only the sealed intake.  No configuration, lease or host effect
+# exists.  Preserve the qualified C46 history and the separate C47 failed-
+# delivery document, then extend that exact effective catalogue by one intake.
+FORTY_EIGHTH_MAIN = "2dcaf832d96796261f25ebdf49706057198f5090"
+FORTY_EIGHTH_RUN = 47682241987
+FORTY_EIGHTH_CHECKS = (146188105992, 146193211176)
+FORTY_EIGHTH_GRAPH = "bd9bac86df429ac93bbbbec1500ece0bef319a569b967135693b165e2689bbcf"
+FORTY_EIGHTH_BOOTSTRAP = "0e634290b30412b833cbe3aa1d03293c0af8b95daeaec1c951a88e18f507c926"
+FORTY_EIGHTH_QUALIFICATION = "ea5ff3d469f3d41abddcecfda093f9c2cb4bbd37846617d8ffb886158305b8dd"
+FORTY_EIGHTH_REASON = "terminal-original-push-after-sealed-intake-without-lease"
+FORTY_EIGHTH_REUSABLE = "4d3747b86d39469aa10dd614014ede3ea1b3d33d"
+FORTY_EIGHTH_DELIVERY_MAIN = FORTY_EIGHTH_MAIN
+FORTY_EIGHTH_SUCCESSOR_REUSABLE = "4d3747b86d39469aa10dd614014ede3ea1b3d33d"
+# Exact projected protected Supplementary caller: only the three C48 predecessor
+# guards change, and its ancestry starts at FORTY_EIGHTH_DELIVERY_MAIN.
+FORTY_EIGHTH_SUCCESSOR_WORKFLOW = "6c58d334638212bdb19429136154959ce70815adf7b697044c7ce9455eb24e54"
+
+
+def forty_eighth_native_projection(run, inventory, checks):
+    return _terminal_native_projection(run, inventory, checks, FORTY_EIGHTH_REUSABLE,
+                                       FORTY_EIGHTH_GRAPH, FORTY_EIGHTH_CHECKS,
+                                       FORTY_EIGHTH_MAIN)
+
+
+def _validate_forty_eighth_descriptor(value, workflow_sha256, reusable_sha):
+    require(type(FORTY_EIGHTH_DELIVERY_MAIN) is str
+            and type(FORTY_EIGHTH_SUCCESSOR_REUSABLE) is str
+            and type(FORTY_EIGHTH_SUCCESSOR_WORKFLOW) is str,
+            "continuation-forty-eighth-successor-unpublished")
+    cell_contract._commit(FORTY_EIGHTH_DELIVERY_MAIN)
+    cell_contract._commit(FORTY_EIGHTH_SUCCESSOR_REUSABLE)
+    engine_policy._hash(FORTY_EIGHTH_SUCCESSOR_WORKFLOW)
+    engine_policy._keys(value, {"schema", "reason", "qualification", "successor"})
+    ref = engine_policy._keys(value["qualification"], {"path", "sha256"})
+    engine_policy._path(ref["path"])
+    require(value["reason"] == FORTY_EIGHTH_REASON
+            and ref["sha256"] == FORTY_EIGHTH_QUALIFICATION,
+            "continuation-forty-eighth-qualification")
+    successor = value["successor"]
+    _validate_pinned_operating_successor(
+        successor, workflow_sha256, reusable_sha,
+        first_parent=FORTY_EIGHTH_DELIVERY_MAIN,
+        expected_workflow=FORTY_EIGHTH_SUCCESSOR_WORKFLOW,
+        expected_reusable=FORTY_EIGHTH_SUCCESSOR_REUSABLE,
+        reason="continuation-forty-eighth-successor")
+    require(successor["source_sha"] != FORTY_EIGHTH_DELIVERY_MAIN
+            and successor["run_id"] > FORTY_EIGHTH_RUN,
+            "continuation-forty-eighth-replay")
+    return value
+
+
+def forty_eighth_previous_catalogues(previous, failed):
+    """Project C46 plus the exact two C47 entries, without reading host state."""
+    require(type(previous) is dict and previous.get("schema") == 46,
+            "continuation-forty-eighth-previous-schema")
+    validate_forty_seventh_failed_delivery(failed)
+    require(failed["previous_qualification_sha256"] == ledger.digest(previous),
+            "continuation-forty-eighth-previous-chain")
+    engine_policy._keys(previous["catalogues"],
+                        {"native_intake_catalogue", "native_run_configuration_catalogue"})
+    rows = {kind: dict(previous["catalogues"][kind]) for kind in previous["catalogues"]}
+    for kind, entry_kind in (("native_intake_catalogue", "intake"),
+                             ("native_run_configuration_catalogue", "configuration")):
+        entry = failed["origin"]["entries"][entry_kind]
+        require(entry["name"] not in rows[kind],
+                "continuation-forty-eighth-previous-entry-replay")
+        rows[kind][entry["name"]] = entry["inventory_sha256"]
+    return rows
+
+
+def _validate_forty_eighth_qualification(value):
+    engine_policy._keys(value, {"schema", "purpose", "native_forty_eighth",
+                                "previous_qualification", "previous_failed_delivery",
+                                "previous_bootstrap", "previous_bank", "sealed_intake",
+                                "catalogues"})
+    require(type(value["schema"]) is int and value["schema"] == 48
+            and value["purpose"] == FORTY_EIGHTH_REASON
+            and ledger.digest(value) == FORTY_EIGHTH_QUALIFICATION
+            and ledger.digest(value["native_forty_eighth"]) == FORTY_EIGHTH_GRAPH,
+            "continuation-forty-eighth-history")
+    previous = value["previous_qualification"]
+    identities = _validate_forty_sixth_qualification(previous)
+    old = forty_eighth_previous_catalogues(previous, value["previous_failed_delivery"])
+    _validate_sealed_intake_only_catalogues(value, old, "continuation-forty-eighth")
+    bootstrap, bank = value["previous_bootstrap"], value["previous_bank"]
+    require(bootstrap["sha256"] == FORTY_EIGHTH_BOOTSTRAP
+            and PurePosixPath(bootstrap["path"]).parent == PurePosixPath(bank["path"]).parent,
+            "continuation-forty-eighth-original-locators")
+    return identities
