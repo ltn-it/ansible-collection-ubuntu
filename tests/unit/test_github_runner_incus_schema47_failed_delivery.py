@@ -16,10 +16,11 @@ sys.path.insert(0, str(FILES))
 sys.path.insert(0, str(UNIT))
 
 from incus_lease_issuer import (cleanup_storage, engine_executor, host_api_fence, incus_admin, incus_mutation,
-                                ledger, network_fence, operating_cells, operating_custody,
+                                kernel, ledger, network_fence, operating_cells, operating_custody,
                                 run_factory, runtime_rpc, startup_retirement)
 from incus_lease_issuer.identity import Denied
 import test_github_runner_incus_schema46_runtime as schema46
+import test_github_runner_incus_operating_podman_continuation as podman
 
 
 FIXTURE = UNIT / "fixtures/g06-c47-failed-delivery-before-upload.json"
@@ -355,6 +356,152 @@ class Schema47BoundaryTests(unittest.TestCase):
         }
         return record, source_identity, baseline, deadline
 
+    def _bound_retained_successor(self):
+        record, source_identity, _, _ = self._retained_host_gate_record()
+        baseline = {
+            "nft_table_handle": 111,
+            "baseline_sha256": "e" * 64,
+            "policy_sha256": "f" * 64,
+        }
+        deadline = 31000
+        authorization = record["authorizations"][0]
+        authorization["valid_until"] = deadline
+        record["effects"]["create"]["host_api"] = baseline
+        grant = record["effects"]["grant"]["host_api_authorization"]
+        grant.update(
+            authorization_sha256=ledger.digest(authorization),
+            baseline_sha256=baseline["baseline_sha256"],
+            allow_expires_at=deadline,
+        )
+        record["effects"]["withdraw"]["host_api_withdrawal"]["baseline_sha256"] = baseline["baseline_sha256"]
+        retained = run_factory._RetainedHostGate(
+            canonical_record=ledger.canonical(record),
+            source_identity=source_identity,
+            lease_id=operating_cells.FORTY_SEVENTH_LEASE,
+            host_ifindex=41,
+        )
+        return run_factory._BoundSuccessor(ledger.canonical(descriptor()["successor"]), retained), baseline, deadline
+
+    def _run_real_c29_revalidator(self, bound, baseline, deadline):
+        fixture = podman.PodmanRetirementRevalidationTests(
+            "test_verified_retention_and_unchanged_original_bank_allow_revalidation")
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        with ExitStack() as stack:
+            args, provider = fixture.modeled_successor_revalidation(stack)
+            successor_bank, _, successor_store = args
+            successor_store.lease_ids.return_value = ()
+            successor_store.host_api_claimants.return_value = ()
+            successor_store._transaction.return_value = nullcontext({"leases": {}})
+            provider.gate.return_value = (baseline["nft_table_handle"], 99, 0, deadline)
+            incus_admin.RootIncusAdmin.return_value.pool_volumes.return_value = []
+            provider.mutator._image_observe.return_value = None
+            network_fence._bound_policy.return_value.sha256 = "1" * 64
+
+            root = fixture.root
+            bank_stat = root.stat()
+            lease = operating_cells.TWENTY_NINTH_LEASE
+            source, reusable, run, job = (
+                operating_cells.TWENTY_NINTH_MAIN,
+                operating_cells.TWENTY_EIGHTH_SUCCESSOR_REUSABLE,
+                operating_cells.TWENTY_NINTH_RUN,
+                operating_cells.TWENTY_NINTH_CHECKS[0],
+            )
+            fence = {
+                "host_ifindex": 17, "netns_device": 4, "netns_inode": 1358,
+                "boot_id": "11111111-1111-1111-1111-111111111111", "policy_sha256": "1" * 64,
+            }
+            certificate = provider.certificate
+            original = {
+                "state": "cancelled", "created_at": 1000, "expires_at": 2000, "identity": {},
+                "effects": {
+                    "creator": {
+                        "operation": "fence-create", "state": "intent",
+                        "target": "fence:" + lease, "fence": fence,
+                    },
+                    "tls": {
+                        "operation": "certificate-create", "state": "verified",
+                        "target": "certificate:" + certificate,
+                        "certificate_scope": {
+                            "initial_fingerprint": certificate, "name": "lit-lease-" + lease,
+                        },
+                    },
+                },
+            }
+            archive = ledger.canonical({
+                "original": original,
+                "native_terminal": {"run_id": run, "job_id": job, "conclusion": "failure"},
+            })
+            bank = {
+                "path": str(root), "device": bank_stat.st_dev, "inode": bank_stat.st_ino,
+                "state_file_sha256": "state-digest",
+                "state_file_identity": {"device": bank_stat.st_dev, "inode": 10, "stamp": [1]},
+            }
+            reference = {
+                "path": str(root / "bootstrap.json"), "sha256": "bootstrap-digest", "device": 3, "inode": 4,
+            }
+            receipt = {"previous_qualification": {}, "retirement": {
+                "original_bootstrap": reference, "original_bank": bank, "entries": {}, "journals": {},
+                "original_record": {
+                    "lease_id": lease, "fence_intent": "creator", "sha256": ledger.digest(original),
+                },
+                "archive": {"path": str(root / "failure.json"), "sha256": "archive-digest"},
+            }}
+            bootstrap = SimpleNamespace(
+                path=reference["path"], file_stamp=(3, 4), value={"ledger_path": str(root)})
+            old_store = mock.Mock(path=root)
+            old_store.lease_ids.return_value = (lease,)
+            old_store.read.return_value = original
+
+            def read_file(path, *unused, **options):
+                if path == str(root / "state.json"):
+                    return SimpleNamespace(
+                        sha256="state-digest", device=bank_stat.st_dev, inode=10), None, (1,)
+                if path == str(root / "failure.json"):
+                    self.assertTrue(options["private"] and options["keep"])
+                    return SimpleNamespace(sha256="archive-digest"), archive, None
+                self.fail(path)
+
+            stack.enter_context(mock.patch.object(run_factory, "load_bootstrap", return_value=bootstrap))
+            stack.enter_context(mock.patch.object(run_factory, "_continuation_receipt", return_value=({
+                "schema": 28,
+                "successor": {
+                    "source_sha": source, "reusable_sha": reusable,
+                    "run_id": run, "run_attempt": 1,
+                },
+            }, {})))
+            stack.enter_context(mock.patch.object(
+                run_factory, "_retired_original_entries",
+                return_value=(None, fixture.configuration, {"invocation": {
+                    "selector": run_factory.policy_registry.profile_selector(
+                        "heavy", "keycloak-heavy", "ubuntu-24.04"),
+                }})))
+            stack.enter_context(mock.patch.object(
+                run_factory.policy_registry, "load_registry",
+                return_value=SimpleNamespace(select=lambda unused: fixture.selected)))
+            stack.enter_context(mock.patch.object(ledger, "_observe_historical_bank", return_value=nullcontext()))
+            stack.enter_context(mock.patch.object(
+                ledger, "Ledger", side_effect=lambda path, **unused:
+                nullcontext(old_store if str(path) == str(root) else successor_store)))
+            stack.enter_context(mock.patch.object(run_factory.installation, "_file", side_effect=read_file))
+            stack.enter_context(mock.patch.object(kernel, "read_boot_id", return_value=fence["boot_id"]))
+            stack.enter_context(mock.patch.object(network_fence, "_namespace_refs_drained"))
+            run_factory._revalidate_twenty_ninth_retirement(receipt, str(successor_bank), bound)
+
+    def _run_real_c12_revalidator(self, bound, baseline, deadline):
+        fixture = podman.PodmanRetirementRevalidationTests(
+            "test_verified_retention_and_unchanged_original_bank_allow_revalidation")
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        with ExitStack() as stack:
+            args, provider = fixture.modeled_successor_revalidation(stack)
+            successor_bank, _, successor_store = args
+            successor_store.lease_ids.return_value = ()
+            successor_store.host_api_claimants.return_value = ()
+            successor_store._transaction.return_value = nullcontext({"leases": {}})
+            provider.gate.return_value = (baseline["nft_table_handle"], 99, 0, deadline)
+            fixture.revalidate(successor_bank, bound, successor_store)
+
     def _old_bootstrap(self, value):
         return SimpleNamespace(
             path=value["origin"]["bootstrap"]["path"],
@@ -464,18 +611,7 @@ class Schema47BoundaryTests(unittest.TestCase):
                     Denied, "continuation-twelfth-host-fence-withdrawn"):
                 verify(candidate, observed_deadline=observed_deadline, lease_ids=lease_ids)
 
-    def test_real_c45_revalidator_keeps_the_bound_c47_gate(self):
-        retained_record, retained_identity, baseline, deadline = self._retained_host_gate_record()
-        successor = descriptor()["successor"]
-        bound = run_factory._BoundSuccessor(
-            ledger.canonical(successor),
-            run_factory._RetainedHostGate(
-                canonical_record=ledger.canonical(retained_record),
-                source_identity=retained_identity,
-                lease_id=operating_cells.FORTY_SEVENTH_LEASE,
-                host_ifindex=41,
-            ),
-        )
+    def _run_real_c45_revalidator(self, bound, baseline, deadline):
         previous = {"schema": 44}
         old_bank = "/unit/c45-bank"
         new_bank = "/unit/c48-bank"
@@ -633,6 +769,25 @@ class Schema47BoundaryTests(unittest.TestCase):
 
         self.assertEqual(new_store.lease_ids.call_count, 4)
         self.assertEqual(new_store.host_api_claimants.call_count, 4)
+
+    def test_real_historical_fence_families_keep_the_same_bound_c47_gate(self):
+        bound, baseline, deadline = self._bound_retained_successor()
+        real_fence = run_factory._twelfth_host_fence
+        with mock.patch.object(run_factory, "_twelfth_host_fence", wraps=real_fence) as fence:
+            self._run_real_c45_revalidator(bound, baseline, deadline)
+            # C40 shares C29's _twenty_ninth_resources_absent path. C15 and
+            # C17/C18/C19/C21 share C12's _twelfth_resources_absent path.
+            self._run_real_c29_revalidator(bound, baseline, deadline)
+            self._run_real_c12_revalidator(bound, baseline, deadline)
+
+        self.assertEqual([call.kwargs["original_lease"] for call in fence.call_args_list], [
+            operating_cells.FORTY_FIFTH_LEASE,
+            operating_cells.FORTY_FIFTH_LEASE,
+            operating_cells.TWENTY_NINTH_LEASE,
+            operating_cells.TWELFTH_LEASE,
+            operating_cells.TWELFTH_LEASE,
+        ])
+        self.assertTrue(all(call.args[3] is bound for call in fence.call_args_list))
 
     def test_live_revalidator_binds_raw_record_and_rejects_upload_return(self):
         value = failure()
