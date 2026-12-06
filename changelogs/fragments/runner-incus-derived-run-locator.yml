@@ -1,9 +1,0 @@
----
-bugfixes:
-  - >-
-    github_runner - Verify retained host resources once after reading the
-    sealed initial run configuration. Keep the full check before the native
-    authentication challenge.
-  - >-
-    github_runner - Preserve the recorded G06 intake and configuration for
-    the failed pre-lease run while authorizing its protected successor.

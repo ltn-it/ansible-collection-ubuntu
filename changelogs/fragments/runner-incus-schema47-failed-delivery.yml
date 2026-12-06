@@ -1,6 +1,0 @@
----
-bugfixes:
-  - >-
-    github_runner - authenticate and retire the cleaned official C47 Heavy delivery that
-    failed before its first upload intent, while keeping C46 as the last successful
-    qualification and requiring a new protected successor push.

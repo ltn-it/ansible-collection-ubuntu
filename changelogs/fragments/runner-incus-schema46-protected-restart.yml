@@ -1,6 +1,0 @@
----
-bugfixes:
-  - >-
-    github_runner - Bind the Schema-46 delivery to the protected replacement
-    Main push after the original GitHub push event was not materialized, while
-    retaining the independently verified terminal C45 qualification.

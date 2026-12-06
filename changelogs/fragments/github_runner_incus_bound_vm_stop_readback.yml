@@ -1,5 +1,0 @@
----
-bugfixes:
-  - Verify the same owned VM is stopped when its journaled Incus stop operation
-    expires or its polling deadline elapses. Preserve holds for running or
-    replaced VMs and unacknowledged stop requests.
