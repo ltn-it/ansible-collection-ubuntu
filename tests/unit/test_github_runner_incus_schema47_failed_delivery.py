@@ -17,7 +17,7 @@ sys.path.insert(0, str(UNIT))
 
 from incus_lease_issuer import (cleanup_storage, engine_executor, host_api_fence, incus_admin, incus_mutation,
                                 ledger, network_fence, operating_cells, operating_custody,
-                                run_factory, runtime_rpc)
+                                run_factory, runtime_rpc, startup_retirement)
 from incus_lease_issuer.identity import Denied
 import test_github_runner_incus_schema46_runtime as schema46
 
@@ -220,6 +220,15 @@ class Schema47CatalogueTests(unittest.TestCase):
         route = descriptor()
         counts = {"native_intake_catalogue": {}, "native_run_configuration_catalogue": {}}
         bootstrap = SimpleNamespace(sha256="f" * 64, value={"ledger_path": "/active-bank", "cells": {}})
+        retained = run_factory._RetainedHostGate(
+            canonical_record=ledger.canonical({}),
+            source_identity=(operating_cells.FORTY_SEVENTH_RUN,
+                             operating_cells.FORTY_SEVENTH_MAIN,
+                             operating_cells.FORTY_SEVENTH_SUCCESSOR_REUSABLE),
+            lease_id=operating_cells.FORTY_SEVENTH_LEASE,
+            host_ifindex=41,
+        )
+        bound = run_factory._BoundSuccessor(ledger.canonical(route["successor"]), retained)
         revalidators = (
             "_revalidate_forty_seventh_failed_delivery", "_revalidate_forty_sixth_prelease",
             "_revalidate_closed_vm", "_revalidate_prelease_origin", "_revalidate_fortieth_retirement",
@@ -232,9 +241,12 @@ class Schema47CatalogueTests(unittest.TestCase):
             "_revalidate_fourteenth_preservation", "_revalidate_thirteenth_preservation",
             "_revalidate_twelfth_retirement", "_revalidate_eleventh_retirement",
             "_check_empty_previous_bank")
+        patched = {}
         with ExitStack() as stack:
             for name in revalidators:
-                stack.enter_context(mock.patch.object(run_factory, name))
+                replacement = mock.Mock(return_value=bound if name == "_revalidate_forty_seventh_failed_delivery"
+                                        else None)
+                patched[name] = stack.enter_context(mock.patch.object(run_factory, name, replacement))
             stack.enter_context(mock.patch.object(run_factory, "_failed_delivery_receipt",
                                                   return_value=(value, None, None)))
             stack.enter_context(mock.patch.object(run_factory, "_ninth_retired_partial_projection",
@@ -246,6 +258,17 @@ class Schema47CatalogueTests(unittest.TestCase):
         self.assertEqual(intake_call.kwargs["retired"], wanted["native_intake_catalogue"])
         self.assertEqual(configuration_call.kwargs["retired"],
                          wanted["native_run_configuration_catalogue"])
+        for name, position in (
+                ("_revalidate_closed_vm", 3),
+                ("_revalidate_fortieth_retirement", 2),
+                ("_revalidate_twenty_ninth_retirement", 2),
+                ("_revalidate_oci_retirement", 3),
+                ("_revalidate_eighteenth_retirement", 3),
+                ("_revalidate_seventeenth_retirement", 3),
+                ("_revalidate_fifteenth_retirement", 3),
+                ("_revalidate_twelfth_retirement", 3)):
+            self.assertTrue(patched[name].call_args_list, name)
+            self.assertTrue(all(call.args[position] is bound for call in patched[name].call_args_list), name)
 
     def test_current_catalogue_skips_c47_and_reads_only_the_new_successor(self):
         value = failure()
@@ -276,6 +299,62 @@ class Schema47CatalogueTests(unittest.TestCase):
 
 
 class Schema47BoundaryTests(unittest.TestCase):
+    @staticmethod
+    def _retained_host_gate_record(host_ifindex=41):
+        lease_id = operating_cells.FORTY_SEVENTH_LEASE
+        source_identity = (
+            operating_cells.FORTY_SEVENTH_RUN,
+            operating_cells.FORTY_SEVENTH_MAIN,
+            operating_cells.FORTY_SEVENTH_SUCCESSOR_REUSABLE,
+        )
+        baseline = {
+            "baseline_sha256": "f" * 64,
+            "policy_sha256": "e" * 64,
+            "nft_table_handle": 111,
+        }
+        deadline = 1800000000
+        source = {
+            "audience": "urn:unit:c47",
+            "token_id_sha256": "a" * 64,
+            "valid_until": deadline,
+        }
+        target = "fence:" + lease_id
+        record = {
+            "state": "closed",
+            "identity": {
+                "run_id": source_identity[0],
+                "caller_sha": source_identity[1],
+                "reusable_sha": source_identity[2],
+            },
+            "authorizations": [source],
+            "effects": {
+                "create": {
+                    "operation": "fence-create", "state": "verified", "target": target, "at": 10,
+                    "host_api": baseline, "fence": {"host_ifindex": host_ifindex},
+                },
+                "grant": {
+                    "operation": "fence-renew", "state": "verified",
+                    "target": target + ":" + source["token_id_sha256"], "at": 11,
+                    "host_api_authorization": {
+                        "baseline_sha256": baseline["baseline_sha256"],
+                        "host_ifindex": host_ifindex,
+                        "peer_ipv4": "10.250.23.2",
+                        "issued_boot_ns": 1000000000,
+                        "authorization_sha256": ledger.digest(source),
+                        "allow_expires_at": deadline,
+                    },
+                },
+                "withdraw": {
+                    "operation": "fence-disable", "state": "verified", "target": target, "at": 12,
+                    "host_api_withdrawal": {"baseline_sha256": baseline["baseline_sha256"]},
+                },
+                "remove": {
+                    "operation": "fence-remove", "state": "verified", "target": target, "at": 13,
+                },
+            },
+        }
+        return record, source_identity, baseline, deadline
+
     def _old_bootstrap(self, value):
         return SimpleNamespace(
             path=value["origin"]["bootstrap"]["path"],
@@ -310,42 +389,26 @@ class Schema47BoundaryTests(unittest.TestCase):
     def test_empty_successor_bank_binds_retained_deadline_to_exact_c47_record(self):
         lease_id = operating_cells.FORTY_SEVENTH_LEASE
         successor = descriptor()["successor"]
-        identity = (operating_cells.FORTY_SEVENTH_RUN, operating_cells.FORTY_SEVENTH_MAIN,
-                    operating_cells.FORTY_SEVENTH_SUCCESSOR_REUSABLE)
+        record, identity, baseline, deadline = self._retained_host_gate_record()
         policy = SimpleNamespace(sha256="e" * 64)
         config = SimpleNamespace(host_api_fence_policy_path="/unit/policy",
                                  host_api_fence_policy_sha256=policy.sha256)
-        baseline = {"baseline_sha256": "f" * 64, "policy_sha256": policy.sha256,
-                    "nft_table_handle": 111}
-        deadline = 1800000000
-        source = {"audience": "urn:unit:c47", "token_id_sha256": "a" * 64,
-                  "valid_until": deadline}
         target = "fence:" + lease_id
-        record = {
-            "state": "closed",
-            "identity": {"run_id": identity[0], "caller_sha": identity[1], "reusable_sha": identity[2]},
-            "authorizations": [source],
-            "effects": {
-                "create": {"operation": "fence-create", "state": "verified", "target": target, "at": 10,
-                           "host_api": baseline, "fence": {"host_ifindex": 41}},
-                "grant": {"operation": "fence-renew", "state": "verified",
-                          "target": target + ":" + source["token_id_sha256"], "at": 11,
-                          "host_api_authorization": {
-                              "baseline_sha256": baseline["baseline_sha256"], "host_ifindex": 41,
-                              "peer_ipv4": "10.250.23.2", "issued_boot_ns": 1000000000,
-                              "authorization_sha256": ledger.digest(source), "allow_expires_at": deadline}},
-                "withdraw": {"operation": "fence-disable", "state": "verified", "target": target, "at": 12,
-                             "host_api_withdrawal": {
-                                 "baseline_sha256": baseline["baseline_sha256"]}},
-                "remove": {"operation": "fence-remove", "state": "verified", "target": target, "at": 13},
-            },
-        }
         store = mock.Mock()
         store.lease_ids.return_value = ()
         store.host_api_claimants.return_value = ()
-        def verify(candidate, *, observed_deadline=deadline, lease_ids=()):
+        def verify(candidate, *, observed_deadline=deadline, lease_ids=(),
+                   historical_ifindex=41, historical_lease=lease_id,
+                   retained_ifindex=41, retained_lease=lease_id, include_retained=True):
             store.lease_ids.return_value = lease_ids
             store.read.return_value = candidate
+            active_successor = successor
+            if include_retained:
+                gate = run_factory._RetainedHostGate(
+                    canonical_record=ledger.canonical(candidate), source_identity=identity,
+                    lease_id=retained_lease, host_ifindex=retained_ifindex)
+                active_successor = run_factory._BoundSuccessor(
+                    ledger.canonical(successor), gate)
             with (mock.patch.object(host_api_fence, "_bound", return_value=policy),
                   mock.patch.object(host_api_fence, "_host", return_value=nullcontext()),
                   mock.patch.object(host_api_fence, "_baseline", return_value=baseline),
@@ -353,19 +416,29 @@ class Schema47BoundaryTests(unittest.TestCase):
                                     return_value=(baseline["nft_table_handle"], 99, 0, observed_deadline)),
                   mock.patch.object(ledger, "Ledger", return_value=nullcontext(store))):
                 return run_factory._twelfth_host_fence(
-                    config, 41, "/unit/successor-bank", successor,
-                    original_lease=lease_id, retained_record=candidate, retained_identity=identity)
+                    config, historical_ifindex, "/unit/successor-bank", active_successor,
+                    original_lease=historical_lease)
 
         self.assertIsNone(verify(record))
-        with (mock.patch.object(host_api_fence, "_bound", return_value=policy),
-              mock.patch.object(host_api_fence, "_host", return_value=nullcontext()),
-              mock.patch.object(host_api_fence, "_baseline", return_value=baseline),
-              mock.patch.object(host_api_fence, "_readback",
-                                return_value=(baseline["nft_table_handle"], 99, 0, deadline)),
-              mock.patch.object(ledger, "Ledger", return_value=nullcontext(store)),
-              self.assertRaisesRegex(Denied, "continuation-twelfth-host-fence-withdrawn")):
-            run_factory._twelfth_host_fence(
-                config, 41, "/unit/successor-bank", successor, original_lease=lease_id)
+        historical = (
+            ("closed-vm", 101, "1" * 32),
+            ("fortieth", 102, "2" * 32),
+            ("twenty-ninth", 103, "3" * 32),
+            ("oci", 104, "4" * 32),
+            ("fifteenth", 105, "5" * 32),
+            ("twelfth", 106, "6" * 32),
+        )
+        for name, old_ifindex, old_lease in historical:
+            with self.subTest(historical=name):
+                self.assertIsNone(verify(
+                    record, historical_ifindex=old_ifindex,
+                    historical_lease=old_lease))
+        with self.assertRaisesRegex(Denied, "continuation-twelfth-host-fence-withdrawn"):
+            verify(record, include_retained=False)
+        with self.assertRaisesRegex(Denied, "continuation-twelfth-host-fence-withdrawn"):
+            verify(record, retained_lease="0" * 32)
+        with self.assertRaisesRegex(Denied, "continuation-twelfth-host-fence-withdrawn"):
+            verify(record, retained_ifindex=42)
 
         variants = []
         changed = deepcopy(record); changed["identity"]["caller_sha"] = "0" * 40
@@ -390,6 +463,176 @@ class Schema47BoundaryTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaisesRegex(
                     Denied, "continuation-twelfth-host-fence-withdrawn"):
                 verify(candidate, observed_deadline=observed_deadline, lease_ids=lease_ids)
+
+    def test_real_c45_revalidator_keeps_the_bound_c47_gate(self):
+        retained_record, retained_identity, baseline, deadline = self._retained_host_gate_record()
+        successor = descriptor()["successor"]
+        bound = run_factory._BoundSuccessor(
+            ledger.canonical(successor),
+            run_factory._RetainedHostGate(
+                canonical_record=ledger.canonical(retained_record),
+                source_identity=retained_identity,
+                lease_id=operating_cells.FORTY_SEVENTH_LEASE,
+                host_ifindex=41,
+            ),
+        )
+        previous = {"schema": 44}
+        old_bank = "/unit/c45-bank"
+        new_bank = "/unit/c48-bank"
+        old_lease = operating_cells.FORTY_FIFTH_LEASE
+        record_sha = "9" * 64
+        state_sha = "8" * 64
+        terminal = {
+            "run_id": operating_cells.FORTY_FIFTH_RUN,
+            "job_id": operating_cells.FORTY_FIFTH_CHECKS[0],
+            "source_sha": operating_cells.FORTY_FIFTH_MAIN,
+            "run_attempt": 1,
+            "conclusion": "failure",
+        }
+        record = {
+            "state": "closed",
+            "owned_instance": {"uuid": "unit-c45-instance"},
+            "custody": {"instance_uuid": "unit-c45-instance"},
+            "native_terminal": terminal,
+            "policy_sha256": "7" * 64,
+            "effects": {},
+        }
+        retirement = {
+            "original_bootstrap": {
+                "path": "/unit/c45-bootstrap.json", "sha256": operating_cells.FORTY_FIFTH_BOOTSTRAP,
+                "device": 71, "inode": 72,
+            },
+            "original_bank": {
+                "path": old_bank, "device": 73, "inode": 74, "state_file_sha256": state_sha,
+            },
+            "entries": {},
+            "closed_record_sha256": record_sha,
+        }
+        old = SimpleNamespace(
+            path=retirement["original_bootstrap"]["path"],
+            sha256=operating_cells.FORTY_FIFTH_BOOTSTRAP,
+            file_stamp=(71, 72),
+            value={"ledger_path": old_bank},
+        )
+        qualification = {"schema": 44, "successor": {
+            "source_sha": operating_cells.FORTY_FIFTH_MAIN,
+            "run_id": operating_cells.FORTY_FIFTH_RUN,
+            "reusable_sha": operating_cells.FORTY_FOURTH_SUCCESSOR_REUSABLE,
+        }}
+        configuration = SimpleNamespace(
+            registry_path="/unit/registry", registry_sha256="6" * 64,
+            preparation_config_path="/unit/preparation", preparation_config_sha256="5" * 64,
+        )
+        config = SimpleNamespace(
+            incus_socket_path="/unit/incus.sock",
+            network_fence_policy_path="/unit/fence.json",
+            network_fence_policy_sha256=baseline["policy_sha256"],
+            host_api_fence_policy_path="/unit/host-api-fence.json",
+            host_api_fence_policy_sha256=baseline["policy_sha256"],
+        )
+        owner = SimpleNamespace(
+            incus={
+                "project": "old-project", "network": "old-network", "pool": "old-pool",
+                "instance": "old-instance",
+            },
+            creator_targets={"certificate-create": "certificate:old-certificate"},
+            engine_descriptor_bytes=ledger.canonical({
+                "engine": {"storage_root": "/unit/old-graph", "runroot": "/unit/old-runroot"},
+                "output_path": "/unit/old-output", "context_path": "/unit/old-context",
+            }),
+        )
+        old_store = mock.Mock(path=Path(old_bank))
+        old_store.lease_ids.return_value = (old_lease,)
+        old_store.read.return_value = record
+        old_store.read_policy.return_value = {
+            "retention_seconds": 0,
+            ledger.G06_NO_WAIT_MARKER: True,
+        }
+        new_store = mock.Mock()
+        new_store.lease_ids.return_value = ()
+        new_store.host_api_claimants.return_value = ()
+        state_proof = SimpleNamespace(sha256=state_sha)
+        state_stamp = (73, 75, 0, 0, 0, 0, 0)
+        archive = Path("/unit/c45-custody-archive")
+        archive_manifest = ledger.canonical({"lease_id": old_lease, "kind": "custody-failure"})
+        admin = mock.Mock()
+        admin.pool_volumes.return_value = []
+        cleanup = mock.Mock()
+        cleanup.readback.return_value = {"state": "absent_observed"}
+        cleanup.certificates_absent.return_value = True
+        policy = SimpleNamespace(sha256=baseline["policy_sha256"])
+        real_digest = ledger.digest
+
+        def digest(value):
+            if value is record:
+                return record_sha
+            if value is terminal:
+                return operating_cells.FORTY_FIFTH_TERMINAL
+            return real_digest(value)
+
+        def read_file(path, maximum, *, private, keep=False):
+            self.assertTrue(private)
+            if path == old_bank + "/state.json":
+                return state_proof, b"", state_stamp
+            if path == str(archive / "manifest.json"):
+                return SimpleNamespace(sha256="4" * 64), archive_manifest, (80, 81)
+            self.fail(path)
+
+        def open_bank(path, **unused):
+            return nullcontext(old_store if path == old_bank else new_store)
+
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(run_factory, "load_bootstrap", return_value=old))
+            stack.enter_context(mock.patch.object(
+                run_factory, "_continuation_receipt", return_value=(qualification, previous)))
+            stack.enter_context(mock.patch.object(
+                run_factory, "_retired_original_entries",
+                return_value=({}, configuration, {
+                    "invocation": {"selector": "heavy/keycloak-heavy/ubuntu-24.04"}})))
+            stack.enter_context(mock.patch.object(
+                run_factory.policy_registry, "load_registry", return_value=object()))
+            stack.enter_context(mock.patch.object(
+                run_factory.preparation, "_config", return_value=(config, None, None)))
+            stack.enter_context(mock.patch.object(
+                ledger, "_observe_historical_bank", return_value=nullcontext()))
+            stack.enter_context(mock.patch.object(ledger, "Ledger", side_effect=open_bank))
+            stack.enter_context(mock.patch.object(
+                run_factory.installation, "_file", side_effect=read_file))
+            stack.enter_context(mock.patch.object(ledger, "digest", side_effect=digest))
+            stack.enter_context(mock.patch.object(ledger.Ledger, "_cleanup_complete"))
+            stack.enter_context(mock.patch.object(ledger.Ledger, "_owned_instance_deleted"))
+            stack.enter_context(mock.patch.object(
+                run_factory.cell_contract, "owned_cell_for_cleanup", return_value=owner))
+            stack.enter_context(mock.patch.object(
+                startup_retirement, "_post_engine_archive_path", return_value=archive))
+            stack.enter_context(mock.patch.object(
+                startup_retirement, "_post_engine_evidence_quota", return_value=nullcontext()))
+            stack.enter_context(mock.patch.object(
+                startup_retirement, "_verify_post_engine_archive"))
+            stack.enter_context(mock.patch.object(
+                incus_admin, "RootIncusAdmin", return_value=admin))
+            stack.enter_context(mock.patch.object(
+                incus_mutation, "RootIncusCleanup", return_value=cleanup))
+            stack.enter_context(mock.patch.object(
+                network_fence, "_bound_policy", return_value=object()))
+            stack.enter_context(mock.patch.object(
+                network_fence, "_removed_observed", return_value={"host_ifindex": 101}))
+            stack.enter_context(mock.patch.object(cleanup_storage, "_absent"))
+            stack.enter_context(mock.patch.object(engine_executor, "_slice_inactive"))
+            stack.enter_context(mock.patch.object(
+                host_api_fence, "_bound", return_value=policy))
+            stack.enter_context(mock.patch.object(
+                host_api_fence, "_host", return_value=nullcontext()))
+            stack.enter_context(mock.patch.object(
+                host_api_fence, "_baseline", return_value=baseline))
+            stack.enter_context(mock.patch.object(
+                host_api_fence, "_readback",
+                return_value=(baseline["nft_table_handle"], 99, 0, deadline)))
+            run_factory._revalidate_closed_vm(
+                retirement, previous, new_bank, bound, native_cleanup=True)
+
+        self.assertEqual(new_store.lease_ids.call_count, 4)
+        self.assertEqual(new_store.host_api_claimants.call_count, 4)
 
     def test_live_revalidator_binds_raw_record_and_rejects_upload_return(self):
         value = failure()
@@ -420,6 +663,12 @@ class Schema47BoundaryTests(unittest.TestCase):
         for index in range(10):
             effects[f"supplement-{index}"] = {
                 "operation": "fence-disable", "target": f"supplement-{index}", "state": "verified"}
+        effects["supplement-9"] = {
+            "operation": "fence-create",
+            "target": "fence:" + operating_cells.FORTY_SEVENTH_LEASE,
+            "state": "verified",
+            "fence": {"host_ifindex": 41},
+        }
         base_record = {
             "state": "closed", "cell_sha256": value["origin"]["lease"]["cell_sha256"],
             "native_terminal": terminal, "effects": effects, "custody": {"state": "returned"},
@@ -488,7 +737,17 @@ class Schema47BoundaryTests(unittest.TestCase):
                 return run_factory._revalidate_forty_seventh_failed_delivery(
                     value, previous, "/new/ledger", descriptor()["successor"])
 
-        self.assertIsNone(execute(base_record))
+        bound = execute(base_record)
+        self.assertIs(type(bound), run_factory._BoundSuccessor)
+        self.assertEqual(bound.canonical_successor, ledger.canonical(descriptor()["successor"]))
+        self.assertEqual(bound.retained_host_gate.canonical_record, ledger.canonical(base_record))
+        self.assertEqual(bound.retained_host_gate.source_identity, (
+            operating_cells.FORTY_SEVENTH_RUN,
+            operating_cells.FORTY_SEVENTH_MAIN,
+            operating_cells.FORTY_SEVENTH_SUCCESSOR_REUSABLE,
+        ))
+        self.assertEqual(bound.retained_host_gate.lease_id, operating_cells.FORTY_SEVENTH_LEASE)
+        self.assertEqual(bound.retained_host_gate.host_ifindex, 41)
         returned_upload = deepcopy(base_record)
         returned_upload["upload_transport"] = None
         with self.assertRaisesRegex(Denied, "continuation-forty-seventh-before-upload"):
@@ -571,13 +830,22 @@ class Schema47BoundaryTests(unittest.TestCase):
         cleanup.readback.side_effect = lambda kind: {
             "state": "present" if kind == "project" else "absent_observed"}
         cleanup.certificates_absent.return_value = True
+        gate = run_factory._RetainedHostGate(
+            canonical_record=ledger.canonical({}),
+            source_identity=(operating_cells.FORTY_SEVENTH_RUN,
+                             operating_cells.FORTY_SEVENTH_MAIN,
+                             operating_cells.FORTY_SEVENTH_SUCCESSOR_REUSABLE),
+            lease_id=operating_cells.FORTY_SEVENTH_LEASE,
+            host_ifindex=41,
+        )
+        bound = run_factory._BoundSuccessor(ledger.canonical(descriptor()["successor"]), gate)
         with (mock.patch.object(run_factory.cell_contract, "owned_cell_for_cleanup", return_value=owner),
               mock.patch.object(incus_admin, "RootIncusAdmin", return_value=admin),
               mock.patch.object(incus_mutation, "RootIncusCleanup", return_value=cleanup),
               mock.patch.object(network_fence, "_bound_policy", return_value=object()),
               self.assertRaisesRegex(Denied, "continuation-forty-seventh-incus-absence")):
             run_factory._revalidate_forty_seventh_absence(
-                config, object(), "selector", object(), {}, "/new/ledger", descriptor()["successor"])
+                config, object(), "selector", object(), {}, "/new/ledger", bound)
 
     def test_double_absence_keeps_fence_storage_and_slice_guards(self):
         owner = SimpleNamespace(
@@ -598,6 +866,15 @@ class Schema47BoundaryTests(unittest.TestCase):
         cleanup.readback.return_value = {"state": "absent_observed"}
         cleanup.certificates_absent.return_value = True
         retained = {}
+        gate = run_factory._RetainedHostGate(
+            canonical_record=ledger.canonical(retained),
+            source_identity=(operating_cells.FORTY_SEVENTH_RUN,
+                             operating_cells.FORTY_SEVENTH_MAIN,
+                             operating_cells.FORTY_SEVENTH_SUCCESSOR_REUSABLE),
+            lease_id=operating_cells.FORTY_SEVENTH_LEASE,
+            host_ifindex=41,
+        )
+        bound = run_factory._BoundSuccessor(ledger.canonical(descriptor()["successor"]), gate)
         with (mock.patch.object(run_factory.cell_contract, "owned_cell_for_cleanup", return_value=owner),
               mock.patch.object(incus_admin, "RootIncusAdmin", return_value=admin),
               mock.patch.object(incus_mutation, "RootIncusCleanup", return_value=cleanup),
@@ -608,15 +885,13 @@ class Schema47BoundaryTests(unittest.TestCase):
               mock.patch.object(cleanup_storage, "_absent") as storage,
               mock.patch.object(engine_executor, "_slice_inactive") as inactive):
             run_factory._revalidate_forty_seventh_absence(
-                config, object(), "selector", object(), retained, "/new/ledger", descriptor()["successor"])
+                config, object(), "selector", object(), retained, "/new/ledger", bound)
         self.assertEqual(cleanup.readback.call_count, 6)
         self.assertEqual(removed.call_count, 2)
         self.assertEqual(fence.call_count, 2)
         for call in fence.call_args_list:
-            self.assertIs(call.kwargs["retained_record"], retained)
-            self.assertEqual(call.kwargs["retained_identity"], (
-                operating_cells.FORTY_SEVENTH_RUN, operating_cells.FORTY_SEVENTH_MAIN,
-                operating_cells.FORTY_SEVENTH_SUCCESSOR_REUSABLE))
+            self.assertIs(call.args[3], bound)
+            self.assertEqual(call.kwargs["original_lease"], operating_cells.FORTY_SEVENTH_LEASE)
         self.assertEqual(storage.call_count, 2)
         self.assertEqual(inactive.call_count, 2)
 

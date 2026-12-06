@@ -91,6 +91,25 @@ class RootRunConfiguration:
     manifest_sha256: str
 
 
+@dataclass(frozen=True)
+class _RetainedHostGate:
+    canonical_record: bytes
+    source_identity: tuple
+    lease_id: str
+    host_ifindex: int
+
+
+@dataclass(frozen=True)
+class _BoundSuccessor:
+    """Keep verified C47 gate evidence on every historical successor read."""
+
+    canonical_successor: bytes
+    retained_host_gate: _RetainedHostGate
+
+    def __getitem__(self, key):
+        return identity.decode_json(self.canonical_successor)[key]
+
+
 _PROOFS = weakref.WeakSet()
 _GUARD = threading.Lock()
 
@@ -964,10 +983,11 @@ def _continuation_origin_observations(bootstrap, qualified):
     fourteenth_catalogues = None
     thirteenth_catalogues = None
     twelfth_catalogues = None
+    successor = descriptor["successor"]
     if schema == 47:
         failed, _, _ = _failed_delivery_receipt(descriptor)
-        _revalidate_forty_seventh_failed_delivery(
-            failed, receipt, bootstrap.value["ledger_path"], descriptor["successor"])
+        successor = _revalidate_forty_seventh_failed_delivery(
+            failed, receipt, bootstrap.value["ledger_path"], successor)
         forty_seventh_catalogues = _forty_seventh_retired_catalogues(failed, receipt)
         schema = 46
     if schema == 46:
@@ -977,19 +997,19 @@ def _continuation_origin_observations(bootstrap, qualified):
         schema = 45
     if schema == 45:
         _revalidate_closed_vm(receipt["retirement"], receipt["previous_qualification"],
-                              bootstrap.value["ledger_path"], descriptor["successor"], native_cleanup=True)
+                              bootstrap.value["ledger_path"], successor, native_cleanup=True)
         forty_fourth_catalogues = receipt["retirement"]["catalogues"]
         receipt = receipt["previous_qualification"]
         schema = 44
     if schema == 44:
         _revalidate_closed_vm(receipt["retirement"], receipt["previous_qualification"],
-                              bootstrap.value["ledger_path"], descriptor["successor"], native_cleanup=True)
+                              bootstrap.value["ledger_path"], successor, native_cleanup=True)
         forty_third_catalogues = receipt["retirement"]["catalogues"]
         receipt = receipt["previous_qualification"]
         schema = 43
     if schema == 43:
         _revalidate_closed_vm(receipt["retirement"], receipt["previous_qualification"],
-                              bootstrap.value["ledger_path"], descriptor["successor"], native_cleanup=True)
+                              bootstrap.value["ledger_path"], successor, native_cleanup=True)
         forty_second_catalogues = receipt["retirement"]["catalogues"]
         receipt = receipt["previous_qualification"]
         schema = 42
@@ -1003,12 +1023,12 @@ def _continuation_origin_observations(bootstrap, qualified):
         schema = 41
     if schema == 41:
         _revalidate_closed_vm(receipt["retirement"], receipt["previous_qualification"],
-                              bootstrap.value["ledger_path"], descriptor["successor"], native_cleanup=True)
+                              bootstrap.value["ledger_path"], successor, native_cleanup=True)
         forty_first_catalogues = receipt["retirement"]["catalogues"]
         receipt = receipt["previous_qualification"]
         schema = 40
     if schema == 40:
-        _revalidate_fortieth_retirement(receipt, bootstrap.value["ledger_path"], descriptor["successor"])
+        _revalidate_fortieth_retirement(receipt, bootstrap.value["ledger_path"], successor)
         fortieth_catalogues = receipt["retirement"]["catalogues"]
         receipt = receipt["previous_qualification"]
         schema = 39
@@ -1022,7 +1042,7 @@ def _continuation_origin_observations(bootstrap, qualified):
         schema = 38
     if schema == 38:
         _revalidate_closed_vm(receipt["retirement"], receipt["previous_qualification"],
-                              bootstrap.value["ledger_path"], descriptor["successor"], native_cleanup=True)
+                              bootstrap.value["ledger_path"], successor, native_cleanup=True)
         thirty_eighth_catalogues = receipt["retirement"]["catalogues"]
         receipt = receipt["previous_qualification"]
         schema = 37
@@ -1048,13 +1068,13 @@ def _continuation_origin_observations(bootstrap, qualified):
         schema = 34
     if schema == 34:
         _revalidate_closed_vm(receipt["retirement"], receipt["previous_qualification"],
-                              bootstrap.value["ledger_path"], descriptor["successor"], native_cleanup=True)
+                              bootstrap.value["ledger_path"], successor, native_cleanup=True)
         thirty_fourth_catalogues = receipt["retirement"]["catalogues"]
         receipt = receipt["previous_qualification"]
         schema = 33
     if schema == 33:
         _revalidate_closed_vm(receipt["retirement"], receipt["previous_qualification"],
-                              bootstrap.value["ledger_path"], descriptor["successor"], native_cleanup=True)
+                              bootstrap.value["ledger_path"], successor, native_cleanup=True)
         thirty_third_catalogues = receipt["retirement"]["catalogues"]
         receipt = receipt["previous_qualification"]
         schema = 32
@@ -1068,7 +1088,7 @@ def _continuation_origin_observations(bootstrap, qualified):
         schema = 31
     if schema == 31:
         _revalidate_closed_vm(receipt["retirement"], receipt["previous_qualification"],
-                              bootstrap.value["ledger_path"], descriptor["successor"], native_cleanup=True)
+                              bootstrap.value["ledger_path"], successor, native_cleanup=True)
         thirty_first_catalogues = receipt["retirement"]["catalogues"]
         receipt = receipt["previous_qualification"]
         schema = 30
@@ -1078,7 +1098,7 @@ def _continuation_origin_observations(bootstrap, qualified):
         receipt = receipt["previous_qualification"]
         schema = 29
     if schema == 29:
-        _revalidate_twenty_ninth_retirement(receipt, bootstrap.value["ledger_path"], descriptor["successor"])
+        _revalidate_twenty_ninth_retirement(receipt, bootstrap.value["ledger_path"], successor)
         twenty_ninth_catalogues = receipt["retirement"]["catalogues"]
         receipt = receipt["previous_qualification"]
         schema = 28
@@ -1098,13 +1118,13 @@ def _continuation_origin_observations(bootstrap, qualified):
         schema = 26
     if schema == 26:
         _revalidate_closed_vm(receipt["retirement"], receipt["previous_qualification"],
-                              bootstrap.value["ledger_path"], descriptor["successor"], native_cleanup=True)
+                              bootstrap.value["ledger_path"], successor, native_cleanup=True)
         twenty_sixth_catalogues = receipt["retirement"]["catalogues"]
         receipt = receipt["previous_qualification"]
         schema = 25
     if schema == 25:
         _revalidate_closed_vm(receipt["retirement"], receipt["previous_qualification"],
-                              bootstrap.value["ledger_path"], descriptor["successor"], native_cleanup=True)
+                              bootstrap.value["ledger_path"], successor, native_cleanup=True)
         twenty_fifth_catalogues = receipt["retirement"]["catalogues"]
         receipt = receipt["previous_qualification"]
         schema = 24
@@ -1115,19 +1135,19 @@ def _continuation_origin_observations(bootstrap, qualified):
         schema = 23
     if schema == 23:
         _revalidate_closed_vm(receipt["retirement"], receipt["previous_qualification"],
-                              bootstrap.value["ledger_path"], descriptor["successor"], native_cleanup=True)
+                              bootstrap.value["ledger_path"], successor, native_cleanup=True)
         twenty_third_catalogues = receipt["retirement"]["catalogues"]
         receipt = receipt["previous_qualification"]
         schema = 22
     if schema == 22:
         _revalidate_closed_vm(receipt["retirement"], receipt["previous_qualification"],
-                              bootstrap.value["ledger_path"], descriptor["successor"], native_cleanup=False)
+                              bootstrap.value["ledger_path"], successor, native_cleanup=False)
         twenty_second_catalogues = receipt["retirement"]["catalogues"]
         receipt = receipt["previous_qualification"]
         schema = 21
     if schema == 21:
         _revalidate_oci_retirement(receipt["retirement"], receipt["previous_qualification"],
-                                  bootstrap.value["ledger_path"], descriptor["successor"],
+                                  bootstrap.value["ledger_path"], successor,
                                   bound_exit=True, verified_start=True, image_copy=True)
         twenty_first_catalogues = receipt["retirement"]["catalogues"]
         receipt = receipt["previous_qualification"]
@@ -1139,20 +1159,20 @@ def _continuation_origin_observations(bootstrap, qualified):
         schema = 19
     if schema == 19:
         _revalidate_oci_retirement(receipt["retirement"], receipt["previous_qualification"],
-                                  bootstrap.value["ledger_path"], descriptor["successor"],
+                                  bootstrap.value["ledger_path"], successor,
                                   bound_exit=True, verified_start=True)
         nineteenth_catalogues = receipt["retirement"]["catalogues"]
         receipt = receipt["previous_qualification"]
         schema = 18
     if schema == 18:
         _revalidate_eighteenth_retirement(receipt["retirement"], receipt["previous_qualification"],
-                                          bootstrap.value["ledger_path"], descriptor["successor"])
+                                          bootstrap.value["ledger_path"], successor)
         eighteenth_catalogues = receipt["retirement"]["catalogues"]
         receipt = receipt["previous_qualification"]
         schema = 17
     if schema == 17:
         _revalidate_seventeenth_retirement(receipt["retirement"], receipt["previous_qualification"],
-                                           bootstrap.value["ledger_path"], descriptor["successor"])
+                                           bootstrap.value["ledger_path"], successor)
         seventeenth_catalogues = receipt["retirement"]["catalogues"]
         receipt = receipt["previous_qualification"]
         schema = 16
@@ -1162,7 +1182,7 @@ def _continuation_origin_observations(bootstrap, qualified):
         schema = 15
     if schema == 15:
         _revalidate_fifteenth_retirement(receipt["retirement"], receipt["previous_qualification"],
-                                        bootstrap.value["ledger_path"], descriptor["successor"])
+                                        bootstrap.value["ledger_path"], successor)
         fifteenth_catalogues = receipt["retirement"]["catalogues"]
         receipt = receipt["previous_qualification"]
         schema = 14
@@ -1180,14 +1200,14 @@ def _continuation_origin_observations(bootstrap, qualified):
         schema = 12
     if schema == 12:
         twelfth_catalogues, receipt = _continuation_origin_c12(
-            receipt, bootstrap.value["ledger_path"], descriptor["successor"])
+            receipt, bootstrap.value["ledger_path"], successor)
         schema = 11
     if schema == 11:
         retirement, receipt = _continuation_origin_c11(receipt, bootstrap.value["ledger_path"])
     if schema in {10, 11}:
         previous_bank, receipt = _continuation_origin_c10(receipt, bootstrap.value["ledger_path"])
     if schema in {9, 10, 11}:
-        _continuation_origin_c9(receipt, bootstrap.value["ledger_path"], descriptor["successor"])
+        _continuation_origin_c9(receipt, bootstrap.value["ledger_path"], successor)
         retired = (forty_seventh_catalogues or forty_fifth_catalogues or forty_fourth_catalogues or forty_third_catalogues or forty_second_catalogues or forty_first_catalogues or fortieth_catalogues or thirty_ninth_catalogues or thirty_eighth_catalogues or thirty_sixth_catalogues
                    or thirty_fourth_catalogues or thirty_third_catalogues or thirty_second_catalogues or thirty_first_catalogues or thirtieth_catalogues
                    or twenty_ninth_catalogues or twenty_eighth_catalogues
@@ -1230,7 +1250,6 @@ def _continuation_origin_observations(bootstrap, qualified):
     _continuation_catalogue(ROOT, counts["native_run_configuration_catalogue"], descriptor, bootstrap.sha256,
                             bootstrap.value["cells"], intake=False,
                             retired=retired["native_run_configuration_catalogue"] if retired is not None else None)
-    successor = descriptor["successor"]
     _require_continuation_bank(bootstrap.value["ledger_path"], successor)
 
 
@@ -1488,12 +1507,12 @@ def _revalidate_forty_seventh_failed_delivery(failed, previous, successor_bank, 
         starts = [row for row in record["effects"].values() if row["operation"] == "engine-start"]
         require(len(starts) == 1, "continuation-forty-seventh-engine-start")
         start = starts[0]
-        engine = expected["engine_start"]
-        require(ledger.digest(start["engine_capture"]) == engine["capture_sha256"]
-                and ledger.digest(start["engine_exit"]) == engine["exit_sha256"]
-                and start["evidence_sha256"] == engine["evidence_sha256"]
-                and start["engine_exit"]["exit_code"] == engine["exit_code"] == 0
-                and start["engine_exit"]["signal"] is engine["signal"] is None,
+        expected_engine = expected["engine_start"]
+        require(ledger.digest(start["engine_capture"]) == expected_engine["capture_sha256"]
+                and ledger.digest(start["engine_exit"]) == expected_engine["exit_sha256"]
+                and start["evidence_sha256"] == expected_engine["evidence_sha256"]
+                and start["engine_exit"]["exit_code"] == expected_engine["exit_code"] == 0
+                and start["engine_exit"]["signal"] is expected_engine["signal"] is None,
                 "continuation-forty-seventh-engine-result")
         upload = expected["upload_state"]
         upload_fields = ("capture_receipt_sha256", "upload_verification",
@@ -1506,20 +1525,38 @@ def _revalidate_forty_seventh_failed_delivery(failed, previous, successor_bank, 
                 and failed["raw_capture"]["release_eligible"] is False,
                 "continuation-forty-seventh-before-upload")
 
+        creators = [row for row in record["effects"].values()
+                    if row["operation"] == "fence-create" and row["state"] == "verified"
+                    and "fence" in row]
+        require(len(creators) == 1, "continuation-forty-seventh-host-gate")
+        retained = _RetainedHostGate(
+            canonical_record=ledger.canonical(record),
+            source_identity=(operating_cells.FORTY_SEVENTH_RUN,
+                             operating_cells.FORTY_SEVENTH_MAIN,
+                             operating_cells.FORTY_SEVENTH_SUCCESSOR_REUSABLE),
+            lease_id=operating_cells.FORTY_SEVENTH_LEASE,
+            host_ifindex=engine._integer(creators[0]["fence"]["host_ifindex"]),
+        )
+        bound_successor = _BoundSuccessor(ledger.canonical(successor), retained)
+
         _revalidate_forty_seventh_absence(
-            config, registry, selector, store, record, successor_bank, successor)
+            config, registry, selector, store, record, successor_bank, bound_successor)
         after, _, after_stamp = installation._file(state_path, MAX_POLICY, private=True)
         require((after, after_stamp) == (before, state_stamp) and store.read(
                 operating_cells.FORTY_SEVENTH_LEASE) == record,
                 "continuation-forty-seventh-original-drift")
     require(load_bootstrap(old.path, old.sha256) == old,
             "continuation-forty-seventh-bootstrap-drift")
+    return bound_successor
 
 
 def _revalidate_forty_seventh_absence(config, registry, selector, store, record,
                                       successor_bank, successor):
     """Freshly prove the exact old C47 scope absent twice; never mutate it."""
     from . import cleanup_storage, engine_executor, incus_admin, incus_mutation, network_fence
+
+    require(type(successor) is _BoundSuccessor,
+            "continuation-forty-seventh-host-gate-binding")
 
     owner = cell_contract.owned_cell_for_cleanup(
         registry, selector, store, operating_cells.FORTY_SEVENTH_LEASE)
@@ -1539,12 +1576,10 @@ def _revalidate_forty_seventh_absence(config, registry, selector, store, record,
                 and all(row.get("project") != target["project"] for row in admin.pool_volumes()),
                 "continuation-forty-seventh-incus-absence")
         removed = network_fence._removed_observed(net_policy, owner, record)
+        require(removed["host_ifindex"] == successor.retained_host_gate.host_ifindex,
+                "continuation-forty-seventh-host-gate")
         _twelfth_host_fence(config, removed["host_ifindex"], successor_bank, successor,
-                            original_lease=operating_cells.FORTY_SEVENTH_LEASE,
-                            retained_record=record,
-                            retained_identity=(operating_cells.FORTY_SEVENTH_RUN,
-                                               operating_cells.FORTY_SEVENTH_MAIN,
-                                               operating_cells.FORTY_SEVENTH_SUCCESSOR_REUSABLE))
+                            original_lease=operating_cells.FORTY_SEVENTH_LEASE)
         cleanup_storage._absent([data["engine"]["storage_root"], data["engine"]["runroot"],
                                  data["output_path"], data["context_path"]])
         engine_executor._slice_inactive(operating_cells.FORTY_SEVENTH_LEASE)
@@ -2648,8 +2683,7 @@ def _twelfth_storage_identities(value, maximum):
 
 
 def _twelfth_host_fence(config, original_ifindex, successor_bank, successor, *,
-                        original_lease=operating_cells.TWELFTH_LEASE,
-                        retained_record=None, retained_identity=None):
+                        original_lease=operating_cells.TWELFTH_LEASE):
     """The original tuple must stay absent even while a successor owns the table."""
     from . import host_api_fence
 
@@ -2668,10 +2702,22 @@ def _twelfth_host_fence(config, original_ifindex, successor_bank, successor, *,
                     "continuation-twelfth-host-fence-baseline")
             if deadline:
                 lease_ids = store.lease_ids()
-                if not lease_ids and retained_record is not None:
+                retained = (successor.retained_host_gate
+                            if type(successor) is _BoundSuccessor else None)
+                if not lease_ids and retained is not None:
+                    record = identity.decode_json(retained.canonical_record)
+                    require(ledger.canonical(record) == retained.canonical_record
+                            and type(retained.lease_id) is str
+                            and re.fullmatch(r"[0-9a-f]{32}", retained.lease_id) is not None
+                            and engine._integer(retained.host_ifindex),
+                            "continuation-twelfth-host-fence-withdrawn")
+                    if original_lease == retained.lease_id:
+                        require(original_ifindex == retained.host_ifindex,
+                                "continuation-twelfth-host-fence-withdrawn")
                     _twelfth_original_withdrawn_host_gate(
-                        retained_record, baseline, original_ifindex, deadline,
-                        original_lease=original_lease, original_identity=retained_identity)
+                        record, baseline, retained.host_ifindex, deadline,
+                        original_lease=retained.lease_id,
+                        original_identity=retained.source_identity)
                     require(store.lease_ids() == lease_ids
                             and not store.host_api_claimants(
                                 baseline["policy_sha256"], baseline["baseline_sha256"]),
