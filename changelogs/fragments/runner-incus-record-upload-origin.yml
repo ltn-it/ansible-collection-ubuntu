@@ -1,0 +1,5 @@
+---
+bugfixes:
+  - >-
+    Allow the authenticated evidence-upload locator to reuse the initial sealed catalogue read while retaining the
+    complete post-read origin, native worker, nonce and OIDC checks, and wait for Root's bounded artifact verification.

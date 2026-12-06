@@ -3611,7 +3611,8 @@ def read_configuration_origin(configuration):
         raise Denied("run-configuration-origin-held") from None
 
 
-def resolve_configuration(bootstrap, selector, manifest_sha256, *, heartbeat=False, initial_run=False):
+def resolve_configuration(bootstrap, selector, manifest_sha256, *, heartbeat=False, initial_run=False,
+                          post_read_origin_only=False):
     """Read-only catalogue selection; caller still performs fresh native auth."""
     _root()
     root = None
@@ -3619,14 +3620,16 @@ def resolve_configuration(bootstrap, selector, manifest_sha256, *, heartbeat=Fal
         require(type(bootstrap) is RootBootstrapPolicy
                 and load_bootstrap(bootstrap.path, bootstrap.sha256, heartbeat=heartbeat) == bootstrap
                 and type(selector) is str and selector in bootstrap.value["cells"], "run-config-resolver")
+        require(type(heartbeat) is bool and type(initial_run) is bool and type(post_read_origin_only) is bool
+                and not (post_read_origin_only and (heartbeat or initial_run)), "run-config-resolver-mode")
         engine._hash(manifest_sha256)
         root = installation._open_directory(ROOT); run_intake._directory_identity(root)
         found = []
-        # The initial derived run and heartbeat only read the sealed
+        # An initial derived run, authenticated upload, or heartbeat only reads the sealed
         # configuration here. The complete origin check after the read and
         # catalogue readback still precede the fresh native challenge.
         catalogue = _current_configuration_catalogue(
-            bootstrap, root, check_origin_before_read=not (heartbeat or initial_run))
+            bootstrap, root, check_origin_before_read=not (heartbeat or initial_run or post_read_origin_only))
         for configuration, receipt in catalogue:
             if configuration.manifest_sha256 == manifest_sha256:
                 require(receipt["invocation"]["bootstrap_sha256"] == bootstrap.sha256

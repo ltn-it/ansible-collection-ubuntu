@@ -1,5 +1,6 @@
 """Actual local socket/CLI contract; modeled server is not native Root admission."""
 from contextlib import redirect_stdout
+import json
 import os
 import sys
 import io
@@ -87,6 +88,64 @@ class InitialChallengeTests(unittest.TestCase):
                 client._authenticated_reply(connected)
         self.assertEqual(wait.call_args.args[-1], 60)
         self.assertEqual(client.FRAME_SECONDS, 5)
+
+    def test_record_upload_waits_for_root_verification_without_widening_prechallenge(self):
+        artifact_id = 101
+        digest = "sha256:" + "d" * 64
+        url = "https://api.github.com/repos/ltn-it/ansible-collection-supplementary/actions/artifacts/101"
+        raw = json.dumps({"id": artifact_id, "digest": digest, "expired": False,
+                          "size_in_bytes": 4096}).encode()
+
+        class Response:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def geturl(self):
+                return url
+
+            def read(self, _):
+                return raw
+
+        connected = SimpleNamespace(recv=lambda _: b"")
+        connection = (connected,)
+        now = int(time.time())
+        result = {"schema": 2, "type": "result", "operation": "record-upload", "lease_id": fixture.LEASE,
+                  "state": "awaiting-native-end", "expires_at": now + 300,
+                  "authorization_expires_at": now + 120, "receipt_sha256": "e" * 64}
+        authentication = SimpleNamespace(_secret=lambda value: value, _NoRedirect=lambda: object())
+        opener = SimpleNamespace(open=lambda *_args, **_kwargs: Response())
+        with patch.object(client, "_authentication", return_value=authentication), \
+             patch.object(client.urllib.request, "build_opener", return_value=opener), \
+             patch.object(client, "_authenticate", return_value=connection), \
+             patch.object(client, "_authenticated_reply", return_value=result) as reply, \
+             patch.object(client, "_stable"), patch.object(client, "_close"), \
+             patch.dict(client.os.environ, {"GITHUB_REPOSITORY": "ltn-it/ansible-collection-supplementary",
+                                             "GITHUB_TOKEN": fixture.API}):
+            self.assertEqual(client.record_upload("registered-cell", artifact_id, digest), result)
+        reply.assert_called_once_with(connected, idle_seconds=125)
+        self.assertEqual(client.RECORD_UPLOAD_RESULT_SECONDS, 125)
+        self.assertEqual(client.DERIVED_PRE_CHALLENGE_SECONDS, 90)
+
+        marker = {"type": "result"}
+        for observed, accepted in ((61, True), (120, True), (125.001, False)):
+            with self.subTest(observed=observed), \
+                 patch.object(client.select, "select",
+                              return_value=([connected], [], []) if observed <= 125 else ([], [], [])) as wait, \
+                 patch.object(client, "_receive", return_value=marker) as receive:
+                if accepted:
+                    self.assertIs(client._authenticated_reply(
+                        connected, idle_seconds=client.RECORD_UPLOAD_RESULT_SECONDS), marker)
+                    receive.assert_called_once_with(connected)
+                else:
+                    with self.assertRaises(client.ClientDenied):
+                        client._authenticated_reply(connected, idle_seconds=client.RECORD_UPLOAD_RESULT_SECONDS)
+                    receive.assert_not_called()
+            self.assertEqual(wait.call_args.args[-1], 125)
 
 
     def test_final_observers_await_the_original_root_result_with_bounded_idle(self):

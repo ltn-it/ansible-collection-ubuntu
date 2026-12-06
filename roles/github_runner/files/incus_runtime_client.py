@@ -53,6 +53,7 @@ MAX_EVIDENCE_TOTAL_BYTES = 512 * 1024 ** 2
 FRAME_SECONDS = 5
 AUTHENTICATION_IDLE_SECONDS = 60
 DERIVED_PRE_CHALLENGE_SECONDS = 90
+RECORD_UPLOAD_RESULT_SECONDS = 125
 FINAL_OBSERVATION_IDLE_SECONDS = 240
 INITIAL_AUTH_CAPABILITY = "initial-auth-idle-v1"
 # Keep the derived runtime's preparation reserve in sync with this lead.
@@ -406,7 +407,11 @@ def record_upload(selector, artifact_id, digest):
     connection = None
     try:
         connection = _authenticate(selector, "record-upload", artifact=artifact)
-        result = _result(_authenticated_reply(connection[0]), "record-upload", None)
+        # Root may spend its sealed <=120-second allowance verifying the
+        # uploaded ZIP after authentication. Keep the five-second frame budget
+        # separate and do not widen any other operation or pre-challenge wait.
+        result = _result(_authenticated_reply(connection[0], idle_seconds=RECORD_UPLOAD_RESULT_SECONDS),
+                         "record-upload", None)
         require(result["state"] == "awaiting-native-end" and connection[0].recv(1) == b"")
         _stable(connection)
         return result

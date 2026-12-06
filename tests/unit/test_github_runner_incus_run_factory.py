@@ -927,7 +927,7 @@ class RootConfigurationTests(unittest.TestCase):
              mock.patch.object(factory, "_continuation_origin_absent", side_effect=observe_origin) as origin:
             self.assertEqual(factory.resolve_configuration(self.bootstrap, self.selector, result.manifest_sha256), result)
             self.assertEqual(sequence, ["origin", "read", "origin"])
-            for options in ({"heartbeat": True}, {"initial_run": True}):
+            for options in ({"heartbeat": True}, {"initial_run": True}, {"post_read_origin_only": True}):
                 with self.subTest(options=options):
                     sequence.clear()
                     origin.side_effect = observe_origin
@@ -939,7 +939,28 @@ class RootConfigurationTests(unittest.TestCase):
                     with self.assertRaisesRegex(Denied, "run-configuration-resolve-held"):
                         factory.resolve_configuration(self.bootstrap, self.selector, result.manifest_sha256, **options)
                     self.assertEqual(sequence, ["read"])
+            with self.assertRaisesRegex(Denied, "run-configuration-resolve-held"):
+                factory.resolve_configuration(self.bootstrap, self.selector, result.manifest_sha256,
+                                              initial_run=True, post_read_origin_only=True)
         self.assertEqual(factory._inventory(Path(result.directory)), before)
+
+    def test_record_upload_locator_selects_post_read_origin_and_fresh_native_handoff(self):
+        result = self.create()
+        rpc = factory.runtime_rpc
+        dispatcher = rpc.BootstrapRuntimeRPC(self.bootstrap.path, self.bootstrap.sha256)
+        outcome = {"schema": 2, "type": "result", "operation": "record-upload"}
+        server, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        with server, client, \
+             mock.patch.object(factory, "resolve_configuration", wraps=factory.resolve_configuration) as resolve, \
+             mock.patch.object(rpc.RuntimeRPC, "_handle_selected", return_value=outcome) as selected:
+            rpc._write(client, {"schema": 2, "cell": self.selector, "operation": "record-upload",
+                                "configuration": result.manifest_sha256})
+            self.assertEqual(dispatcher.handle(server), outcome)
+        resolve.assert_called_once_with(self.bootstrap, self.selector, result.manifest_sha256,
+                                        initial_run=False, post_read_origin_only=True)
+        selected.assert_called_once()
+        self.assertEqual(selected.call_args.args[1], (self.selector, "record-upload"))
+        self.assertIsNotNone(selected.call_args.kwargs["worker_acquisition"])
 
     def test_derived_heartbeat_waits_for_bootstrap_lock_at_entry_and_locator(self):
         from incus_lease_issuer import runtime_entry, runtime_rpc
