@@ -1,0 +1,8 @@
+---
+bugfixes:
+  - >-
+    Retry one transient GitHub history read per bounded TLS worker while preserving the existing authorization
+    deadline, final native revalidation, and fail-closed behavior for repeated or permanent failures.
+  - >-
+    Admit the exact terminal C50 push as a before-intake Schema 50 continuation while preserving its
+    challenge-only bank, unchanged catalogues, closed C49 predecessor, and full native history.
