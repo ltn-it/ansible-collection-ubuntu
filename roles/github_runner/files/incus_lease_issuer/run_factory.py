@@ -101,7 +101,7 @@ class _RetainedHostGate:
 
 @dataclass(frozen=True)
 class _BoundSuccessor:
-    """Keep verified C47 gate evidence on every historical successor read."""
+    """Keep the verified current failed-delivery gate on historical reads."""
 
     canonical_successor: bytes
     retained_host_gate: _RetainedHostGate
@@ -1019,8 +1019,13 @@ def _continuation_origin_observations(bootstrap, qualified):
         forty_ninth_catalogues = _forty_ninth_retired_catalogues(failed, receipt)
         schema = 48
     if schema == 48:
-        historical_successor = _revalidate_forty_eighth_prelease(
-            receipt, bootstrap.value["ledger_path"], raw_successor)
+        current_successor = successor if type(successor) is _BoundSuccessor else None
+        arguments = (receipt, bootstrap.value["ledger_path"], raw_successor)
+        if current_successor is None:
+            historical_successor = _revalidate_forty_eighth_prelease(*arguments)
+        else:
+            historical_successor = _revalidate_forty_eighth_prelease(
+                *arguments, current_successor=current_successor)
         if forty_ninth_catalogues is None:
             successor = historical_successor
         forty_eighth_catalogues = receipt["catalogues"]
@@ -1636,10 +1641,13 @@ def _revalidate_forty_ninth_absence(config, registry, selector, store, record,
         engine_executor._slice_inactive(operating_cells.FORTY_NINTH_LEASE)
 
 
-def _revalidate_forty_seventh_failed_delivery(failed, previous, successor_bank, successor):
+def _revalidate_forty_seventh_failed_delivery(failed, previous, successor_bank, successor, *,
+                                              current_successor=None):
     """Consume the cleaned C47 delivery failure without qualifying or replaying it."""
     from . import operating_custody
 
+    require(current_successor is None or type(current_successor) is _BoundSuccessor,
+            "continuation-forty-seventh-current-host-gate-binding")
     operating_cells.validate_forty_seventh_failed_delivery(failed)
     origin = failed["origin"]
     ref, bank, expected = origin["bootstrap"], origin["bank"], origin["lease"]
@@ -1745,23 +1753,27 @@ def _revalidate_forty_seventh_failed_delivery(failed, previous, successor_bank, 
         bound_successor = _BoundSuccessor(ledger.canonical(successor), retained)
 
         _revalidate_forty_seventh_absence(
-            config, registry, selector, store, record, successor_bank, bound_successor)
+            config, registry, selector, store, record, successor_bank, bound_successor,
+            current_successor=current_successor)
         after, _, after_stamp = installation._file(state_path, MAX_POLICY, private=True)
         require((after, after_stamp) == (before, state_stamp) and store.read(
                 operating_cells.FORTY_SEVENTH_LEASE) == record,
                 "continuation-forty-seventh-original-drift")
     require(load_bootstrap(old.path, old.sha256) == old,
             "continuation-forty-seventh-bootstrap-drift")
-    return bound_successor
+    return bound_successor if current_successor is None else current_successor
 
 
 def _revalidate_forty_seventh_absence(config, registry, selector, store, record,
-                                      successor_bank, successor):
+                                      successor_bank, successor, *, current_successor=None):
     """Freshly prove the exact old C47 scope absent twice; never mutate it."""
     from . import cleanup_storage, engine_executor, incus_admin, incus_mutation, network_fence
 
     require(type(successor) is _BoundSuccessor,
             "continuation-forty-seventh-host-gate-binding")
+    live_successor = successor if current_successor is None else current_successor
+    require(type(live_successor) is _BoundSuccessor,
+            "continuation-forty-seventh-current-host-gate-binding")
 
     owner = cell_contract.owned_cell_for_cleanup(
         registry, selector, store, operating_cells.FORTY_SEVENTH_LEASE)
@@ -1783,7 +1795,7 @@ def _revalidate_forty_seventh_absence(config, registry, selector, store, record,
         removed = network_fence._removed_observed(net_policy, owner, record)
         require(removed["host_ifindex"] == successor.retained_host_gate.host_ifindex,
                 "continuation-forty-seventh-host-gate")
-        _twelfth_host_fence(config, removed["host_ifindex"], successor_bank, successor,
+        _twelfth_host_fence(config, removed["host_ifindex"], successor_bank, live_successor,
                             original_lease=operating_cells.FORTY_SEVENTH_LEASE)
         cleanup_storage._absent([data["engine"]["storage_root"], data["engine"]["runroot"],
                                  data["output_path"], data["context_path"]])
@@ -3149,7 +3161,7 @@ def _revalidate_forty_sixth_prelease(receipt, successor_bank):
         "continuation-forty-sixth")
 
 
-def _revalidate_forty_eighth_prelease(receipt, successor_bank, successor):
+def _revalidate_forty_eighth_prelease(receipt, successor_bank, successor, *, current_successor=None):
     """Re-read the exact Schema-47 anchor, C47 delivery and C48 intake-only state."""
     ref = receipt["previous_bootstrap"]
     original = load_bootstrap(ref["path"], ref["sha256"])
@@ -3162,9 +3174,13 @@ def _revalidate_forty_eighth_prelease(receipt, successor_bank, successor):
             and qualified[1] == receipt["previous_qualification"]
             and failed == receipt["previous_failed_delivery"],
             "continuation-forty-eighth-original-bootstrap")
-    bound_successor = _revalidate_forty_seventh_failed_delivery(
-        receipt["previous_failed_delivery"], receipt["previous_qualification"],
-        successor_bank, successor)
+    arguments = (receipt["previous_failed_delivery"], receipt["previous_qualification"],
+                 successor_bank, successor)
+    if current_successor is None:
+        bound_successor = _revalidate_forty_seventh_failed_delivery(*arguments)
+    else:
+        bound_successor = _revalidate_forty_seventh_failed_delivery(
+            *arguments, current_successor=current_successor)
     _revalidate_sealed_intake_only_prelease(
         receipt, successor_bank, 47, operating_cells.FORTY_EIGHTH_RUN,
         operating_cells.FORTY_EIGHTH_MAIN, operating_cells.FORTY_EIGHTH_REUSABLE,
