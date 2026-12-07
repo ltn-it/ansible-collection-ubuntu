@@ -1018,7 +1018,7 @@ def _continuation_origin_observations(bootstrap, qualified):
     successor = raw_successor
     if schema == 50:
         successor = _revalidate_fiftieth_prelease(
-            receipt, bootstrap.value["ledger_path"])
+            receipt, bootstrap.value["ledger_path"], raw_successor)
         fiftieth_catalogues = receipt["retirement"]["catalogues"]
         receipt = receipt["previous_qualification"]
         schema = 48
@@ -3157,7 +3157,7 @@ def _revalidate_prelease_origin(retirement, successor_bank, schema, run_id, sour
     require(load_bootstrap(original.path, original.sha256) == original, reason + "-original-drift")
 
 
-def _revalidate_fiftieth_prelease(receipt, successor_bank):
+def _revalidate_fiftieth_prelease(receipt, successor_bank, successor):
     """Preserve C50's challenge-only bank and its exact Schema-49 history."""
     retired = receipt["retirement"]
     previous = {
@@ -3180,12 +3180,12 @@ def _revalidate_fiftieth_prelease(receipt, successor_bank):
     failed, _, _ = _failed_delivery_receipt(qualified[0])
     require(failed == receipt["previous_failed_delivery"],
             "continuation-fiftieth-previous-delivery")
-    successor = _revalidate_forty_ninth_failed_delivery(
+    bound_successor = _revalidate_forty_ninth_failed_delivery(
         failed, receipt["previous_qualification"], successor_bank,
-        qualified[0]["successor"])
+        successor)
     require(load_bootstrap(original.path, original.sha256) == original,
             "continuation-fiftieth-original-drift")
-    return successor
+    return bound_successor
 
 
 def _revalidate_twentieth_prelease(receipt, successor_bank):

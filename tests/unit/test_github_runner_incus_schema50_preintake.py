@@ -1,10 +1,12 @@
 """Schema-50 continuation for the exact C50 before-intake failure."""
 
+import os
+import sys
+import tempfile
+import unittest
 from copy import deepcopy
 from pathlib import Path
-import sys
 from types import SimpleNamespace
-import unittest
 from unittest import mock
 
 
@@ -12,7 +14,7 @@ FILES = Path(__file__).resolve().parents[2] / "roles/github_runner/files"
 sys.path.insert(0, str(FILES))
 
 from incus_lease_issuer import ledger, operating_cells, run_factory, runtime_rpc
-from incus_lease_issuer.identity import Denied
+from incus_lease_issuer.identity import Denied, Identity
 
 
 WORKFLOW = "374a272832e899dfeda45115c2050948539414fb8a010cc717caa12803312f3e"
@@ -172,13 +174,14 @@ class Schema50PreIntakeTests(unittest.TestCase):
         ):
             operating_cells.fiftieth_previous_catalogues(previous, failed)
 
-    def test_prelease_revalidation_uses_historical_c50_successor_for_c49_gate(self):
+    def test_prelease_revalidation_authenticates_c50_but_binds_current_c51_successor(self):
         receipt = _qualification()
         historical_successor = {
             "source_sha": operating_cells.FIFTIETH_MAIN,
             "run_id": operating_cells.FIFTIETH_RUN,
             "reusable_sha": operating_cells.FIFTIETH_REUSABLE,
         }
+        current_successor = _descriptor()["successor"]
         descriptor = {"schema": 49, "successor": historical_successor}
         original = SimpleNamespace(
             path=receipt["retirement"]["original_bootstrap"]["path"],
@@ -196,14 +199,83 @@ class Schema50PreIntakeTests(unittest.TestCase):
             mock.patch.object(run_factory, "_revalidate_forty_ninth_failed_delivery",
                               return_value=bound) as c49,
         ):
-            self.assertIs(run_factory._revalidate_fiftieth_prelease(receipt, "/new/ledger"), bound)
+            self.assertIs(run_factory._revalidate_fiftieth_prelease(
+                receipt, "/new/ledger", current_successor), bound)
         prelease.assert_called_once()
         self.assertEqual(prelease.call_args.args[1:5],
                          ("/new/ledger", 49, operating_cells.FIFTIETH_RUN,
                           operating_cells.FIFTIETH_MAIN))
         c49.assert_called_once_with(
             receipt["previous_failed_delivery"], receipt["previous_qualification"],
-            "/new/ledger", historical_successor)
+            "/new/ledger", current_successor)
+
+    def test_prelease_bound_successor_accepts_real_c51_lease_and_rejects_c50_identity(self):
+        receipt = _qualification()
+        historical_successor = {
+            "source_sha": operating_cells.FIFTIETH_MAIN,
+            "run_id": operating_cells.FIFTIETH_RUN,
+            "reusable_sha": operating_cells.FIFTIETH_REUSABLE,
+        }
+        current_successor = _descriptor()["successor"]
+        descriptor = {"schema": 49, "successor": historical_successor}
+        original = SimpleNamespace(
+            path=receipt["retirement"]["original_bootstrap"]["path"],
+            sha256=receipt["retirement"]["original_bootstrap"]["sha256"],
+            value={"operating_continuation": descriptor},
+        )
+
+        def bind_current(_failed, _previous, _bank, successor):
+            return run_factory._BoundSuccessor(ledger.canonical(successor), object())
+
+        with (
+            mock.patch.object(run_factory, "_revalidate_prelease_origin"),
+            mock.patch.object(run_factory, "load_bootstrap", return_value=original),
+            mock.patch.object(run_factory, "_continuation_receipt",
+                              return_value=(descriptor, receipt["previous_qualification"], {}, None)),
+            mock.patch.object(run_factory, "_failed_delivery_receipt",
+                              return_value=(receipt["previous_failed_delivery"], object(), object())),
+            mock.patch.object(run_factory, "_revalidate_forty_ninth_failed_delivery",
+                              side_effect=bind_current),
+        ):
+            bound = run_factory._revalidate_fiftieth_prelease(
+                receipt, "/new/ledger", current_successor)
+
+        now = 1_800_000_000
+        worker = ledger.Worker(uid=2101, runner_id=78, pid=12345, start_ticks=987654,
+                               boot_id="12345678-1234-4234-8234-123456789abc")
+        policy = {
+            "custodian_ref": "synthetic-custodian-reference",
+            "storage_ref": "synthetic-private-store-reference",
+            "approval_ref": "synthetic-policy-reference-not-operating-acceptance",
+            "retention_seconds": 3600,
+            "max_lease_seconds": 1800,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            bank = Path(directory).resolve() / "ledger"
+            bank.mkdir(mode=0o700)
+            ledger.Ledger.initialize(bank, owner_uid=os.getuid(), clock=lambda: now)
+            with ledger.Ledger(bank, owner_uid=os.getuid(), clock=lambda: now) as store:
+                policy_sha = store.archive_policy(policy)
+                challenge = store.challenge(worker)
+                identity = Identity(
+                    run_id=current_successor["run_id"], job_id=902, check_run_id=731,
+                    runner_id=worker.runner_id, service_uid=worker.uid,
+                    caller_sha=current_successor["source_sha"],
+                    reusable_sha=current_successor["reusable_sha"], valid_until=now + 300,
+                    token_id_sha256="d" * 64, audience=challenge["audience"])
+                store.prepare(challenge["nonce"], worker, identity,
+                              policy_sha256=policy_sha, cell_sha256="e" * 64,
+                              deadline=now + 120)
+            actual_ledger = ledger.Ledger
+            with mock.patch.object(
+                    run_factory.ledger, "Ledger",
+                    side_effect=lambda path, clock: actual_ledger(
+                        path, owner_uid=os.getuid(), clock=clock)):
+                run_factory._require_continuation_bank(str(bank), bound)
+                historical = run_factory._BoundSuccessor(
+                    ledger.canonical(historical_successor), object())
+                with self.assertRaisesRegex(Denied, "continuation-original-or-unknown-lease"):
+                    run_factory._require_continuation_bank(str(bank), historical)
 
     def test_native_family_uses_exact_c50_run_checks_and_projection(self):
         get = object()
