@@ -1,0 +1,6 @@
+---
+bugfixes:
+  - >-
+    github_runner - allow a complete namespace census to stabilize after more
+    than 32 discarded process snapshots while preserving the original
+    ten-second deadline, finite anti-spin bound, and hard reference denials.
