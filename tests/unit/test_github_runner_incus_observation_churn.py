@@ -124,7 +124,7 @@ class ObservationChurnTests(unittest.TestCase):
                                side_effect=Denied("fence-proc-terminal-group-unproven")) as acquire:
             with self.assertRaisesRegex(Denied, "fence-proc-acquire-unstable"):
                 network_fence._namespace_refs_drained(3, "actual-info", 25882)
-        self.assertEqual(acquire.call_count, 32)
+        self.assertEqual(acquire.call_count, network_fence._PROC_CENSUS_ACQUIRE_LIMIT)
 
     def test_unproven_terminal_group_reacquisition_keeps_original_deadline(self):
         with mock.patch.object(network_fence.time, "monotonic", side_effect=[10, 10, 20]), \
@@ -152,13 +152,21 @@ class ObservationChurnTests(unittest.TestCase):
             network_fence._namespace_refs_drained(3, "actual-info", 25882)
         self.assertEqual(acquire.call_args_list, [mock.call(3, "actual-info", 25882, 20)] * 11)
 
+    def test_thirty_two_discarded_scans_can_finish_on_the_next_acquisition(self):
+        transient = [Denied("fence-proc-fds-changed")] * 32
+        with mock.patch.object(network_fence.time, "monotonic", return_value=10), \
+             mock.patch.object(network_fence, "_namespace_refs_drained_once",
+                               side_effect=[*transient, None]) as acquire:
+            network_fence._namespace_refs_drained(3, "actual-info", 25882)
+        self.assertEqual(acquire.call_args_list, [mock.call(3, "actual-info", 25882, 20)] * 33)
+
     def test_reacquisition_exhaustion_is_a_hold(self):
         with mock.patch.object(network_fence.time, "monotonic", return_value=10), \
              mock.patch.object(network_fence, '_namespace_refs_drained_once',
                                side_effect=Denied('fence-proc-fds-changed')) as acquire:
             with self.assertRaisesRegex(Denied, 'fence-proc-acquire-unstable'):
                 network_fence._namespace_refs_drained(3, 'info', 25882)
-        self.assertEqual(acquire.call_count, 32)
+        self.assertEqual(acquire.call_count, network_fence._PROC_CENSUS_ACQUIRE_LIMIT)
 
     def test_deadline_expiry_prevents_another_complete_acquire(self):
         with mock.patch.object(network_fence.time, 'monotonic', side_effect=[10, 10, 20]), \

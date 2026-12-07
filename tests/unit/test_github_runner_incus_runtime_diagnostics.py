@@ -53,7 +53,7 @@ class DiagnosticsTests(unittest.TestCase):
             with self.assertRaises(network_fence.KernelHold):
                 with identity._diagnostic_request():
                     network_fence._namespace_refs_drained(-1, None, 0)
-        self.assertEqual(scan.call_count, 32)
+        self.assertEqual(scan.call_count, network_fence._PROC_CENSUS_ACQUIRE_LIMIT)
         record = self.record()
         self.assertEqual((record["stage"], record["reason"]),
                          ("namespace-census", "fence-proc-acquire-unstable"))
@@ -472,7 +472,10 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(obj.handle(connected), {"type": "failure"})
         self.assertIs(begin.call_args.args[0], connected)
         self.assertEqual(resolve.call_args.args[1:], ("approved-heavy", "b" * 64))
-        self.assertEqual(resolve.call_args.kwargs, {"initial_run": True})
+        self.assertEqual(resolve.call_args.kwargs, {
+            "initial_run": True,
+            "post_read_origin_only": False,
+        })
         discard.assert_called_once_with(acquisition)
         self.assertEqual(writes.call_count, 1)
         self.log.assert_called_once()

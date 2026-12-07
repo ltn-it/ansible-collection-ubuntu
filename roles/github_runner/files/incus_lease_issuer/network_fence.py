@@ -999,6 +999,7 @@ _PROC_CENSUS_REACQUIRE = {
     "fence-proc-group-exited",
     "fence-proc-terminal-group-unproven",
 }
+_PROC_CENSUS_ACQUIRE_LIMIT = 256
 
 
 def _check_terminal_group(process, pidfd, before):
@@ -1038,9 +1039,10 @@ def _task_stat(task, tid, process, pidfd, leader):
 def _namespace_refs_drained(witness_fd, info, cookie):
     """Reacquire whole observations after churn under the original deadline."""
     deadline = time.monotonic() + 10
-    # A burst of quickly discarded snapshots can consume the attempt limit
-    # before the observation deadline. Each retry still scans every reference.
-    for _ in range(32):
+    # Keep a finite anti-spin ceiling above the number of complete acquisitions
+    # that can normally fit inside the unchanged deadline. Each retry still
+    # scans every reference and every hard denial still propagates immediately.
+    for _ in range(_PROC_CENSUS_ACQUIRE_LIMIT):
         require(time.monotonic() < deadline, "fence-proc-bounds")
         try:
             _namespace_refs_drained_once(witness_fd, info, cookie, deadline)

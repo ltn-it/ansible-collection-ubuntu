@@ -118,6 +118,8 @@ def continuation_origin():
 
 
 def validate_continuation_descriptor(value, workflow_sha256, reusable_sha):
+    if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 49:
+        return _validate_forty_ninth_descriptor(value, workflow_sha256, reusable_sha)
     if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 48:
         return _validate_forty_eighth_descriptor(value, workflow_sha256, reusable_sha)
     if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 47:
@@ -254,7 +256,7 @@ def validate_continuation_commit(commit_native, value, caller_sha, run_id, reusa
                     40: FORTIETH_MAIN, 41: FORTY_FIRST_MAIN, 42: FORTY_SECOND_MAIN,
                     43: FORTY_THIRD_MAIN, 44: FORTY_FOURTH_MAIN, 45: FORTY_FIFTH_MAIN,
                     46: FORTY_SIXTH_DELIVERY_MAIN, 47: FORTY_SEVENTH_MAIN,
-                    48: FORTY_EIGHTH_DELIVERY_MAIN}
+                    48: FORTY_EIGHTH_DELIVERY_MAIN, 49: FORTY_NINTH_MAIN}
     require(type(parents) is list and 1 <= len(parents) <= 2
             and all(type(p) is dict and type(p.get("sha")) is str and re.fullmatch("[0-9a-f]{40}", p["sha"])
                     for p in parents) and parents[0]["sha"] == predecessors[value["schema"]]
@@ -4388,3 +4390,138 @@ def _validate_forty_eighth_qualification(value):
             and PurePosixPath(bootstrap["path"]).parent == PurePosixPath(bank["path"]).parent,
             "continuation-forty-eighth-original-locators")
     return identities
+
+
+# C49 reached a real Heavy VM and exited its engine successfully, but the
+# native job failed before capture or upload.  It must first be closed through
+# retained custody and the ordinary Root finalizer.  Only the resulting exact
+# immutable failure document may authorize the next protected push.  Future
+# successor pins remain unpublished until that push is reviewed.
+FORTY_NINTH_MAIN = "56847154828e33523230a89f171a25f4d7262e58"
+FORTY_NINTH_RUN = 47740026757
+FORTY_NINTH_CHECKS = (146372424697, 146383748812)
+FORTY_NINTH_GRAPH = "3185d2eb3d8cf6d2921c73288bb58d26e67e2f6f1fff5590932c9d26707eb060"
+FORTY_NINTH_REUSABLE = "4d3747b86d39469aa10dd614014ede3ea1b3d33d"
+FORTY_NINTH_LEASE = "3702c648d71bd0a1ce1cb6fc193809a1"
+FORTY_NINTH_REASON = "failed-delivery-before-capture-and-upload"
+FORTY_NINTH_FAILED_DELIVERY = "a94b2fd3ab9aa87fdb6a82856a9062b8c755d5f9a6b7d502787d973358b36cd0"
+FORTY_NINTH_SUCCESSOR_REUSABLE = "4d3747b86d39469aa10dd614014ede3ea1b3d33d"
+FORTY_NINTH_SUCCESSOR_WORKFLOW = "be94d08888f1d37167f6f65d93158ab43daa09d380587bf9335e255a4a107157"
+
+
+def forty_ninth_native_projection(run, inventory, checks):
+    return _terminal_native_projection(run, inventory, checks, FORTY_NINTH_REUSABLE,
+                                       FORTY_NINTH_GRAPH, FORTY_NINTH_CHECKS,
+                                       FORTY_NINTH_MAIN)
+
+
+def _validate_forty_ninth_descriptor(value, workflow_sha256, reusable_sha):
+    require(type(FORTY_NINTH_FAILED_DELIVERY) is str
+            and type(FORTY_NINTH_SUCCESSOR_REUSABLE) is str
+            and type(FORTY_NINTH_SUCCESSOR_WORKFLOW) is str,
+            "continuation-forty-ninth-successor-unpublished")
+    engine_policy._hash(FORTY_NINTH_FAILED_DELIVERY)
+    cell_contract._commit(FORTY_NINTH_MAIN)
+    cell_contract._commit(FORTY_NINTH_SUCCESSOR_REUSABLE)
+    engine_policy._hash(FORTY_NINTH_SUCCESSOR_WORKFLOW)
+    engine_policy._keys(value, {"schema", "reason", "qualification", "failed_delivery", "successor"})
+    qualification = engine_policy._keys(value["qualification"], {"path", "sha256"})
+    failed = engine_policy._keys(value["failed_delivery"], {"path", "sha256"})
+    for ref in (qualification, failed):
+        engine_policy._path(ref["path"])
+        engine_policy._hash(ref["sha256"])
+    require(value["reason"] == FORTY_NINTH_REASON
+            and qualification["sha256"] == FORTY_EIGHTH_QUALIFICATION
+            and failed["sha256"] == FORTY_NINTH_FAILED_DELIVERY,
+            "continuation-forty-ninth-delivery-binding")
+    successor = value["successor"]
+    _validate_pinned_operating_successor(
+        successor, workflow_sha256, reusable_sha,
+        first_parent=FORTY_NINTH_MAIN,
+        expected_workflow=FORTY_NINTH_SUCCESSOR_WORKFLOW,
+        expected_reusable=FORTY_NINTH_SUCCESSOR_REUSABLE,
+        reason="continuation-forty-ninth-successor")
+    require(successor["source_sha"] != FORTY_NINTH_MAIN
+            and successor["run_id"] > FORTY_NINTH_RUN,
+            "continuation-forty-ninth-replay")
+    return value
+
+
+def validate_forty_ninth_failed_delivery(value):
+    """Validate the immutable closed C49 failure; never grant future pins."""
+    require(type(FORTY_NINTH_FAILED_DELIVERY) is str,
+            "continuation-forty-ninth-successor-unpublished")
+    engine_policy._hash(FORTY_NINTH_FAILED_DELIVERY)
+    engine_policy._keys(value, {"schema", "state", "previous_qualification_sha256",
+                                "native_forty_ninth", "origin", "private_archive"})
+    require(type(value["schema"]) is int and value["schema"] == 1
+            and value["state"] == FORTY_NINTH_REASON
+            and value["previous_qualification_sha256"] == FORTY_EIGHTH_QUALIFICATION
+            and ledger.digest(value) == FORTY_NINTH_FAILED_DELIVERY,
+            "continuation-forty-ninth-failed-delivery")
+    graph = engine_policy._keys(value["native_forty_ninth"], {"run", "jobs"})
+    run = graph["run"]
+    jobs = graph["jobs"]
+    require(type(run) is dict and run.get("id") == FORTY_NINTH_RUN
+            and run.get("head_sha") == FORTY_NINTH_MAIN
+            and type(run.get("run_attempt")) is int and run["run_attempt"] == 1
+            and run.get("event") == "push" and run.get("conclusion") == "failure"
+            and type(jobs) is list and len(jobs) == 24
+            and all(type(row) is dict and type(row.get("id")) is int for row in jobs)
+            and {row["id"] for row in jobs} >= set(FORTY_NINTH_CHECKS)
+            and ledger.digest(graph) == FORTY_NINTH_GRAPH,
+            "continuation-forty-ninth-native-graph")
+
+    origin = engine_policy._keys(value["origin"], {"bootstrap", "bank", "lease", "entries"})
+    bootstrap = engine_policy._keys(origin["bootstrap"], {"path", "sha256", "device", "inode"})
+    bank = engine_policy._keys(origin["bank"], {"path", "device", "inode", "state_file_sha256",
+                                                 "state_file_device", "state_file_inode"})
+    for path in (bootstrap["path"], bank["path"]):
+        engine_policy._path(path)
+    for digest in (bootstrap["sha256"], bank["state_file_sha256"]):
+        engine_policy._hash(digest)
+    require(PurePosixPath(bootstrap["path"]).parent == PurePosixPath(bank["path"]).parent
+            and all(type(row[field]) is int and row[field] > 0
+                    for row, fields in ((bootstrap, ("device", "inode")),
+                                        (bank, ("device", "inode", "state_file_device", "state_file_inode")))
+                    for field in fields),
+            "continuation-forty-ninth-original-locators")
+
+    entries = engine_policy._keys(origin["entries"], {"configuration", "intake"})
+    for entry in entries.values():
+        engine_policy._keys(entry, {"name", "device", "inode", "receipt_sha256", "inventory_sha256"})
+        for field in ("name", "receipt_sha256", "inventory_sha256"):
+            engine_policy._hash(entry[field])
+        require(type(entry["device"]) is int and entry["device"] > 0
+                and type(entry["inode"]) is int and entry["inode"] > 0,
+                "continuation-forty-ninth-original-entry")
+    require(entries["configuration"]["name"] != entries["intake"]["name"],
+            "continuation-forty-ninth-original-entry")
+
+    lease = engine_policy._keys(origin["lease"], {"id", "state", "closed_record_sha256",
+        "cell_sha256", "native_terminal_sha256", "native_sha256", "effect_count",
+        "cleanup_pair_count", "engine_start", "upload_state"})
+    engine_start = engine_policy._keys(lease["engine_start"],
+        {"capture_sha256", "exit_sha256", "evidence_sha256", "exit_code", "signal"})
+    upload = engine_policy._keys(lease["upload_state"], {"custody_present", "capture_receipt_sha256",
+        "upload_verification", "uploaded_evidence", "upload_transport"})
+    require(lease["id"] == FORTY_NINTH_LEASE
+            and lease["state"] == "closed"
+            and type(lease["effect_count"]) is int and lease["effect_count"] > 0
+            and type(lease["cleanup_pair_count"]) is int and lease["cleanup_pair_count"] > 0
+            and engine_start["exit_code"] == 0 and engine_start["signal"] is None
+            and upload["custody_present"] is True
+            and all(upload[field] is None for field in ("capture_receipt_sha256", "upload_verification",
+                                                        "uploaded_evidence", "upload_transport")),
+            "continuation-forty-ninth-closed-record-binding")
+    for digest in (lease["closed_record_sha256"], lease["cell_sha256"],
+                   lease["native_terminal_sha256"], lease["native_sha256"],
+                   engine_start["capture_sha256"], engine_start["exit_sha256"],
+                   engine_start["evidence_sha256"]):
+        engine_policy._hash(digest)
+
+    archive = engine_policy._keys(value["private_archive"], {"kind", "manifest_sha256"})
+    require(archive["kind"] == "custody-failure",
+            "continuation-forty-ninth-private-archive")
+    engine_policy._hash(archive["manifest_sha256"])
+    return value
