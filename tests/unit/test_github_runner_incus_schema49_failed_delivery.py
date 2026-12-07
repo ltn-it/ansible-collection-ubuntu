@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack, contextmanager
 from copy import deepcopy
+import json
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ from unittest import mock
 
 
 FILES = Path(__file__).resolve().parents[2] / "roles/github_runner/files"
+FIXTURE = Path(__file__).resolve().parent / "fixtures/g06-c49-failed-delivery-before-upload.json"
 sys.path.insert(0, str(FILES))
 
 from incus_lease_issuer import ledger, operating_cells, run_factory, runtime_rpc
@@ -129,10 +131,26 @@ def _published(failed):
 class Schema49DocumentTests(unittest.TestCase):
     def test_unpublished_real_closure_and_future_pins_fail_closed(self):
         failed = _failed_delivery()
-        with self.assertRaisesRegex(Denied, "continuation-forty-ninth-successor-unpublished"):
-            operating_cells.validate_continuation_descriptor(_descriptor(failed), WORKFLOW, REUSABLE)
-        with self.assertRaisesRegex(Denied, "continuation-forty-ninth-successor-unpublished"):
-            operating_cells.validate_forty_ninth_failed_delivery(failed)
+        with (
+            mock.patch.object(operating_cells, "FORTY_NINTH_FAILED_DELIVERY", None),
+            mock.patch.object(operating_cells, "FORTY_NINTH_SUCCESSOR_REUSABLE", None),
+            mock.patch.object(operating_cells, "FORTY_NINTH_SUCCESSOR_WORKFLOW", None),
+        ):
+            with self.assertRaisesRegex(Denied, "continuation-forty-ninth-successor-unpublished"):
+                operating_cells.validate_continuation_descriptor(_descriptor(failed), WORKFLOW, REUSABLE)
+            with self.assertRaisesRegex(Denied, "continuation-forty-ninth-successor-unpublished"):
+                operating_cells.validate_forty_ninth_failed_delivery(failed)
+
+    def test_exact_published_failed_delivery_fixture_is_canonical_and_accepted(self):
+        raw = FIXTURE.read_bytes()
+        failed = json.loads(raw)
+        self.assertEqual(raw, ledger.canonical(failed))
+        self.assertEqual(ledger.digest(failed), operating_cells.FORTY_NINTH_FAILED_DELIVERY)
+        self.assertEqual(
+            ledger.digest(failed["native_forty_ninth"]),
+            operating_cells.FORTY_NINTH_GRAPH,
+        )
+        self.assertIs(operating_cells.validate_forty_ninth_failed_delivery(failed), failed)
 
     def test_exact_closed_exit_zero_failure_and_successor_descriptor_are_accepted(self):
         failed = _failed_delivery()

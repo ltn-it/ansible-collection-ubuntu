@@ -472,7 +472,10 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(obj.handle(connected), {"type": "failure"})
         self.assertIs(begin.call_args.args[0], connected)
         self.assertEqual(resolve.call_args.args[1:], ("approved-heavy", "b" * 64))
-        self.assertEqual(resolve.call_args.kwargs, {"initial_run": True})
+        self.assertEqual(resolve.call_args.kwargs, {
+            "initial_run": True,
+            "post_read_origin_only": False,
+        })
         discard.assert_called_once_with(acquisition)
         self.assertEqual(writes.call_count, 1)
         self.log.assert_called_once()
