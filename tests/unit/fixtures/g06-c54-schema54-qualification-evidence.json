@@ -1,0 +1,35 @@
+{
+  "bank": {
+    "challenges": 2,
+    "leases": 0,
+    "state_sha256": "0eb61d438018c4b4ff7cafdbe06ffc028d6b47cd9daafedfe2a84a7c2d0d1c48",
+    "tokens": 0
+  },
+  "catalogue_counts": {
+    "configuration": 32,
+    "intake": 42
+  },
+  "current_run_entries": {
+    "configuration": 0,
+    "intake": 0
+  },
+  "github_reads": 8,
+  "github_writes": 0,
+  "host_effects": 0,
+  "host_reads": 0,
+  "host_writes": 0,
+  "native_graph_sha256": "d078e2b5e1912bc474b355e8f9149eb84c95621e90d9eb37688f50e50f73198f",
+  "previous_qualification_sha256": "f9c54488cc5502ec0c71eaa0136f68c0d392efcb9f3950676b5ca45c56088cfb",
+  "qualification_sha256": "dbe756f8a37998e528212298c80e2efdb406d1916b42fae4bf9c1b34cd87ea98",
+  "schema": 1,
+  "source_evidence_sha256": {
+    "01-stage-result.json": "10cd12ae215ee449c59d38fbe6a3074dd56914456e3d45df3e4ea278a484d241",
+    "06-terminal-vm-readback.json": "539140d2d01f3871b0fb9ba548a0bbe651ae412fbc5cec945756243c8cd8d7f6",
+    "07-terminal-entry-counts.json": "bb836b5915810fe529d7c28bcf7f784aa5635878eb5a9a2bbf7682f4dae40bad",
+    "08-terminal-ledger.json": "26cc0fa54f75e7f638181e793971abf315fd87f65043be8538cd0b1bdb700cfc",
+    "c53-schema53-qualification.json": "f9c54488cc5502ec0c71eaa0136f68c0d392efcb9f3950676b5ca45c56088cfb",
+    "c54-runtime-diagnostic-48089462787.json": "087fcb5ecd261099c7c1dae4cd082b8384ca2b9012198f7df45b39de90f27d6c"
+  },
+  "state": "C54_SCHEMA54_QUALIFICATION_OFFLINE_MATERIALIZED",
+  "vm_stage": "project-pending"
+}

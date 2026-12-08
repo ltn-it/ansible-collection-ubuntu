@@ -1,0 +1,7 @@
+---
+bugfixes:
+  - >-
+    Reduce native-history wall time and preserve retry reserve under the unchanged
+    authentication deadline by using six bounded request-local TLS readers while
+    preserving every historical read, stability check, identity check, and retry
+    limit.
