@@ -118,6 +118,8 @@ def continuation_origin():
 
 
 def validate_continuation_descriptor(value, workflow_sha256, reusable_sha):
+    if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 51:
+        return _validate_fifty_first_descriptor(value, workflow_sha256, reusable_sha)
     if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 50:
         return _validate_fiftieth_descriptor(value, workflow_sha256, reusable_sha)
     if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 49:
@@ -259,7 +261,7 @@ def validate_continuation_commit(commit_native, value, caller_sha, run_id, reusa
                     43: FORTY_THIRD_MAIN, 44: FORTY_FOURTH_MAIN, 45: FORTY_FIFTH_MAIN,
                     46: FORTY_SIXTH_DELIVERY_MAIN, 47: FORTY_SEVENTH_MAIN,
                     48: FORTY_EIGHTH_DELIVERY_MAIN, 49: FORTY_NINTH_MAIN,
-                    50: FIFTIETH_MAIN}
+                    50: FIFTIETH_MAIN, 51: FIFTY_FIRST_MAIN}
     require(type(parents) is list and 1 <= len(parents) <= 2
             and all(type(p) is dict and type(p.get("sha")) is str and re.fullmatch("[0-9a-f]{40}", p["sha"])
                     for p in parents) and parents[0]["sha"] == predecessors[value["schema"]]
@@ -316,6 +318,8 @@ ORIGIN_NO_INTAKE = "6019bd8ca2ee3b2784ed90a9c759a7585170a8e385f259e1f4727b308355
 
 
 def validate_continuation_qualification(value):
+    if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 51:
+        return _validate_fifty_first_qualification(value)
     if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 50:
         return _validate_fiftieth_qualification(value)
     if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 48:
@@ -4627,4 +4631,74 @@ def _validate_fiftieth_qualification(value):
             "continuation-fiftieth-original-locators")
     require(retired["catalogues"] == expected,
             "continuation-fiftieth-no-native-intake")
+    return identities
+
+
+# C51 reached one sealed native intake but no configuration, lease or VM. Its
+# exact terminal graph and unchanged challenge-only bank authorize one
+# protected successor while retaining every earlier qualified catalogue.
+FIFTY_FIRST_MAIN = "22a62dfc2000c3f73cf1da831580abb156d7b772"
+FIFTY_FIRST_RUN = 47933721263
+FIFTY_FIRST_CHECKS = (147033423241, 147044511339)
+FIFTY_FIRST_GRAPH = "03b8bf86c76e12f76939a4533beedfb50b03ee8546674dde726cde76e573eb88"
+FIFTY_FIRST_REUSABLE = "4d3747b86d39469aa10dd614014ede3ea1b3d33d"
+FIFTY_FIRST_BOOTSTRAP = "0196d8a5078e3af01c3a5236cbcc190aa67ee0caac0f69d9a52705e23b1f862f"
+FIFTY_FIRST_QUALIFICATION = "d13d66eac623e3274e00a9ffb678c38d8e283e4206795c8dbdb50f14fcce4457"
+FIFTY_FIRST_REASON = "terminal-original-push-after-sealed-intake-without-lease"
+FIFTY_FIRST_SUCCESSOR_REUSABLE = "4d3747b86d39469aa10dd614014ede3ea1b3d33d"
+FIFTY_FIRST_SUCCESSOR_WORKFLOW = "be0bffc59079999c944f5394ca6ab881767a011827ea5a8465ef5685ed12f51e"
+
+
+def fifty_first_native_projection(run, inventory, checks):
+    return _terminal_native_projection(run, inventory, checks, FIFTY_FIRST_REUSABLE,
+                                       FIFTY_FIRST_GRAPH, FIFTY_FIRST_CHECKS,
+                                       FIFTY_FIRST_MAIN)
+
+
+def _validate_fifty_first_descriptor(value, workflow_sha256, reusable_sha):
+    require(type(FIFTY_FIRST_SUCCESSOR_REUSABLE) is str
+            and type(FIFTY_FIRST_SUCCESSOR_WORKFLOW) is str,
+            "continuation-fifty-first-successor-unpublished")
+    cell_contract._commit(FIFTY_FIRST_MAIN)
+    cell_contract._commit(FIFTY_FIRST_SUCCESSOR_REUSABLE)
+    engine_policy._hash(FIFTY_FIRST_SUCCESSOR_WORKFLOW)
+    engine_policy._keys(value, {"schema", "reason", "qualification", "successor"})
+    ref = engine_policy._keys(value["qualification"], {"path", "sha256"})
+    engine_policy._path(ref["path"])
+    require(type(value["schema"]) is int and value["schema"] == 51
+            and value["reason"] == FIFTY_FIRST_REASON
+            and ref["sha256"] == FIFTY_FIRST_QUALIFICATION,
+            "continuation-fifty-first-qualification")
+    successor = value["successor"]
+    _validate_pinned_operating_successor(
+        successor, workflow_sha256, reusable_sha,
+        first_parent=FIFTY_FIRST_MAIN,
+        expected_workflow=FIFTY_FIRST_SUCCESSOR_WORKFLOW,
+        expected_reusable=FIFTY_FIRST_SUCCESSOR_REUSABLE,
+        reason="continuation-fifty-first-successor")
+    require(successor["source_sha"] != FIFTY_FIRST_MAIN
+            and successor["run_id"] > FIFTY_FIRST_RUN,
+            "continuation-fifty-first-replay")
+    return value
+
+
+def _validate_fifty_first_qualification(value):
+    engine_policy._keys(value, {"schema", "purpose", "native_fifty_first",
+                                "previous_qualification", "previous_bootstrap",
+                                "previous_bank", "sealed_intake", "catalogues"})
+    require(type(value["schema"]) is int and value["schema"] == 51
+            and value["purpose"] == FIFTY_FIRST_REASON
+            and ledger.digest(value) == FIFTY_FIRST_QUALIFICATION
+            and ledger.digest(value["native_fifty_first"]) == FIFTY_FIRST_GRAPH,
+            "continuation-fifty-first-history")
+    previous = value["previous_qualification"]
+    require(type(previous) is dict and previous.get("schema") == 50,
+            "continuation-fifty-first-previous-schema")
+    identities = _validate_fiftieth_qualification(previous)
+    _validate_sealed_intake_only_catalogues(
+        value, previous["retirement"]["catalogues"], "continuation-fifty-first")
+    bootstrap, bank = value["previous_bootstrap"], value["previous_bank"]
+    require(bootstrap["sha256"] == FIFTY_FIRST_BOOTSTRAP
+            and PurePosixPath(bootstrap["path"]).parent == PurePosixPath(bank["path"]).parent,
+            "continuation-fifty-first-original-locators")
     return identities
