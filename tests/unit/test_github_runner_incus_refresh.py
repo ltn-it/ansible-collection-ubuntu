@@ -79,6 +79,7 @@ class RootRefreshTests(unittest.TestCase):
         self.old_raw = (self.context / "binding.json").read_bytes()
         self.instance = refresh.RootRefresher(str(self.io.config), self.io.sha)
         self.nft_calls = []
+        self.owned_calls = []
         self.sequence = 0
 
     def body(self, *, operation="refresh"):
@@ -113,10 +114,12 @@ class RootRefreshTests(unittest.TestCase):
             with preparation.preparation_lock(str(self.io.config), self.io.sha):
                 self.fail("the full refresh sequence must hold the preparation lock")
 
-    def owned(self, *_args, **_kwargs):
+    def owned(self, *_args, **kwargs):
+        allow_expiring = kwargs.get("allow_expiring", False)
+        self.owned_calls.append(allow_expiring)
         deadline = min(self.store.read(self.lease)["expires_at"],
                        self.store.read(self.lease)["authorizations"][-1]["valid_until"])
-        return ({}, 1000, 4, deadline)
+        return ({}, 0 if allow_expiring else 1000, 4, deadline)
 
     def nft(self, _policy, _prepared, *argv, payload=None):
         self.assert_locked()
@@ -237,6 +240,10 @@ class RootRefreshTests(unittest.TestCase):
         self.assertEqual(result.expires_at, before["expires_at"])
         self.assertEqual(self.store.read(self.lease)["expires_at"], before["expires_at"])
         self.assertEqual(len(self.nft_calls), 1)
+        self.assertEqual(self.owned_calls, [True, True, False, False])
+        self.assertEqual([(row["operation"], row["state"]) for row in self.effects("context-refresh")
+                          + self.effects("fence-renew")],
+                         [("context-refresh", "verified"), ("fence-renew", "verified")])
 
     def test_wrong_operation_or_finished_native_job_cannot_refresh_publish_or_renew(self):
         before = self.store.read(self.lease)

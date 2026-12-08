@@ -159,9 +159,9 @@ class RootFenceComponentTests(unittest.TestCase):
                                                "timeout": ttl + 1, "expires": ttl}}]
         return {"nftables": [{"metainfo": {"json_schema_version": 1}}, *rows]}
 
-    def check_readback(self, data, maximum=0):
+    def check_readback(self, data, maximum=0, **kwargs):
         with mock.patch.object(fence, "_nft", return_value=ledger.canonical(data)):
-            return fence._rules_readback(self.policy, self.prepared, maximum_ms=maximum)
+            return fence._rules_readback(self.policy, self.prepared, maximum_ms=maximum, **kwargs)
 
     def test_root_private_policy_rejects_drift_schema_host_and_shared_subnet(self):
         cases = ({"backend_ipv4": "127.0.0.1"}, {"backend_ipv4": "8.8.8.8"}, {"backend_ipv4": "169.254.1.1"},
@@ -271,6 +271,34 @@ class RootFenceComponentTests(unittest.TestCase):
         with self.assertRaises(Denied):
             self.check_readback(original, maximum=29999)
         self.assertEqual(self.check_readback(original, maximum=30000)[1], 29000)
+
+    def test_only_renew_prewrite_mode_accepts_exact_one_zero_absent_old_element(self):
+        deadline = int(time.time()) + 120
+        live = self.readback(ttl=1, deadline=deadline)
+        self.assertEqual(self.check_readback(live, maximum=2000), (1, 1000, 4, deadline))
+        value = deepcopy(live)
+        element = next(row["set"] for row in value["nftables"] if "set" in row)["elem"][0]["elem"]
+        element["expires"] = 0
+        with self.assertRaisesRegex(Denied, "fence-timer-bound"):
+            self.check_readback(value, maximum=1000)
+        self.assertEqual(self.check_readback(value, maximum=1000, allow_expiring=True),
+                         (1, 0, 4, deadline))
+        # An already absent old element is the stricter deny-side baseline;
+        # the complete table, rules and absolute gate remain authenticated.
+        absent = self.readback(deadline=deadline)
+        self.assertEqual(self.check_readback(absent, allow_expiring=True),
+                         (1, 0, 4, deadline))
+        changed = deepcopy(value)
+        next(row["set"] for row in changed["nftables"] if "set" in row)["elem"][0]["elem"]["val"] = {
+            "concat": ["10.10.20.31", self.policy.port]}
+        with self.assertRaisesRegex(Denied, "fence-timer-bound"):
+            self.check_readback(changed, maximum=1000, allow_expiring=True)
+        untimed = deepcopy(value)
+        next(row["set"] for row in untimed["nftables"] if "set" in row)["elem"][0]["elem"]["timeout"] = 0
+        with self.assertRaisesRegex(Denied, "fence-timer-bound"):
+            self.check_readback(untimed, maximum=1000, allow_expiring=True)
+        with self.assertRaisesRegex(Denied, "fence-expiring-read-mode"):
+            self.check_readback(value, maximum=1000, allow_expiring=1)
 
     def test_existing_issuance_reserve_covers_fractional_clock_and_maximum_apply_delay(self):
         record = {"expires_at": 1800000136, "authorizations": [{"valid_until": 1800000200}]}
@@ -595,7 +623,7 @@ class RootFenceComponentTests(unittest.TestCase):
         record = self.store.read(self.lease)
         deadline = min(record["expires_at"], record["authorizations"][-1]["valid_until"])
         issued = float(int(time.time())) + 0.1
-        clock = {"now": issued, "applied": None, "ttl": None}
+        clock = {"now": issued, "applied": None, "ttl": None, "prewrite_reads": 0}
         def nft(_policy, _prepared, *argv, payload=None):
             if payload is not None:
                 # The actual Root renewal builds this closed transaction.
@@ -604,16 +632,28 @@ class RootFenceComponentTests(unittest.TestCase):
                 clock["applied"] = issued + 5
                 clock["now"] = clock["applied"] + 0.1
                 return b""
-            data = self.readback()
-            if clock["applied"] is not None:
+            if clock["applied"] is None:
+                clock["prewrite_reads"] += 1
+                if clock["prewrite_reads"] == 1:
+                    # Exact C55 boundary: the old element is still reported,
+                    # but nft's whole-second projection has reached zero.
+                    data = self.readback(ttl=1, deadline=deadline)
+                    element = next(row["set"] for row in data["nftables"] if "set" in row)["elem"][0]["elem"]
+                    element["expires"] = 0
+                else:
+                    # It may naturally disappear before the second fresh
+                    # pre-write read.  Empty is stricter than the old grant.
+                    data = self.readback(deadline=deadline)
+            else:
                 remaining = int(clock["ttl"]-(clock["now"]-clock["applied"]))
                 data = self.readback(ttl=remaining, deadline=deadline)
                 next(row["set"] for row in data["nftables"] if "set" in row)["elem"][0]["elem"]["timeout"] = clock["ttl"]
             return ledger.canonical(data)
-        def owned(policy, prepared, store, *, maximum_ms=0):
+        def owned(policy, prepared, store, *, maximum_ms=0, allow_expiring=False):
             # Namespace/links already modeled by create_fixture; retain the
             # real bounded JSON parser instead of modeling its result.
-            _table, expires, gate, actual_deadline = fence._rules_readback(policy, prepared, maximum_ms=maximum_ms)
+            _table, expires, gate, actual_deadline = fence._rules_readback(
+                policy, prepared, maximum_ms=maximum_ms, allow_expiring=allow_expiring)
             return {}, expires, gate, actual_deadline
         with mock.patch.object(fence, "_worker"), mock.patch.object(fence, "_signed"), \
              mock.patch.object(host_fence, "grant"), \
@@ -627,6 +667,22 @@ class RootFenceComponentTests(unittest.TestCase):
         effects = [row for row in self.effects() if row["operation"] == "fence-renew"]
         self.assertEqual([row["state"] for row in effects], ["verified"])
         self.assertEqual(effects[0]["fence_authorization"]["allow_expires_at"], deadline)
+        self.assertEqual(clock["prewrite_reads"], 2)
+
+    def test_renew_rechecks_second_prewrite_and_never_reuses_expiring_projection_on_drift(self):
+        self.create_fixture()
+        record = self.store.read(self.lease)
+        deadline = min(record["expires_at"], record["authorizations"][-1]["valid_until"])
+        owned = mock.Mock(side_effect=[({}, 0, 4, deadline), Denied("fence-kernel-ownership-drift")])
+        with mock.patch.object(fence, "_worker"), mock.patch.object(fence, "_signed"), \
+             mock.patch.object(host_fence, "grant"), mock.patch.object(fence, "_owned", owned), \
+             mock.patch.object(fence, "_nft") as nft:
+            with self.assertRaisesRegex(fence.FenceUnknown, "fence-effect-unknown"):
+                self.call(fence.renew)
+        self.assertEqual(owned.call_count, 2)
+        nft.assert_not_called()
+        effects = [row for row in self.effects() if row["operation"] == "fence-renew"]
+        self.assertEqual([row["state"] for row in effects], ["unknown"])
 
     def test_invalid_latest_signed_context_denies_before_grant_intent(self):
         self.create_fixture()

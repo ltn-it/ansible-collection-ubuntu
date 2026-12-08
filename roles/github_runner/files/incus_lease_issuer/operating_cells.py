@@ -118,6 +118,8 @@ def continuation_origin():
 
 
 def validate_continuation_descriptor(value, workflow_sha256, reusable_sha):
+    if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 55:
+        return _validate_fifty_fifth_descriptor(value, workflow_sha256, reusable_sha)
     if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 54:
         return _validate_fifty_fourth_descriptor(value, workflow_sha256, reusable_sha)
     if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 53:
@@ -268,7 +270,8 @@ def validate_continuation_commit(commit_native, value, caller_sha, run_id, reusa
                     46: FORTY_SIXTH_DELIVERY_MAIN, 47: FORTY_SEVENTH_MAIN,
                     48: FORTY_EIGHTH_DELIVERY_MAIN, 49: FORTY_NINTH_MAIN,
                     50: FIFTIETH_MAIN, 51: FIFTY_FIRST_MAIN, 52: FIFTY_SECOND_MAIN,
-                    53: FIFTY_THIRD_MAIN, 54: FIFTY_FOURTH_MAIN}
+                    53: FIFTY_THIRD_MAIN, 54: FIFTY_FOURTH_MAIN,
+                    55: FIFTY_FIFTH_MAIN}
     require(type(parents) is list and 1 <= len(parents) <= 2
             and all(type(p) is dict and type(p.get("sha")) is str and re.fullmatch("[0-9a-f]{40}", p["sha"])
                     for p in parents) and parents[0]["sha"] == predecessors[value["schema"]]
@@ -4969,3 +4972,189 @@ def _validate_fifty_fourth_qualification(value):
     require(retired["catalogues"] == previous["catalogues"],
             "continuation-fifty-fourth-no-native-intake")
     return identities
+
+
+# C55 reached one native lease and closed it after the engine failed before
+# capture or upload.  Its immutable native graph, final record, two archives,
+# independent absence readback and exact catalogue entries authorize one
+# successor without replaying the failed effects.
+FIFTY_FIFTH_MAIN = "007450474958cba2e2d1eb928ada6414d4e4fb6e"
+FIFTY_FIFTH_RUN = 48151299844
+FIFTY_FIFTH_CHECKS = (147784742089, 147803463614)
+FIFTY_FIFTH_GRAPH = "0678041e72e9b3aa66a8238eae48c67cd20879c68f5711e99cf04646b94828bb"
+FIFTY_FIFTH_REUSABLE = "4d3747b86d39469aa10dd614014ede3ea1b3d33d"
+FIFTY_FIFTH_LEASE = "0e86c0bade1704063d46c62b553e4727"
+FIFTY_FIFTH_REASON = "failed-delivery-before-capture-and-upload"
+FIFTY_FIFTH_CLOSED_RECORD = "32a30cfbc089c04e398b85e4b1d19273a1b40f94e7ace91daf2436da6ea41fa8"
+FIFTY_FIFTH_PRIVATE_ARCHIVE_PATH = (
+    "/run/g7565c022/r/0e86c0bade1704063d46c62b553e4727.post-engine-evidence")
+FIFTY_FIFTH_PRIVATE_ARCHIVE = "09f3a21d6656e559ee5c2a33d263b327c2359359408e2d812734926714014032"
+FIFTY_FIFTH_PRIVATE_ARCHIVE_MEMBERS = (
+    "original.json", "stderr.log", "stdout.log", "terminal.json")
+FIFTY_FIFTH_RECONCILED_RECORD = "4f65c0fc8361e438d9b0d6dbd4c1fa9b516046f63833c2aeffff37633f64bfb5"
+FIFTY_FIFTH_RECONCILIATION_EVIDENCE = (
+    "656a99f120d40ea030885bd73e09c82a0bfe0892eafcbd380a528572075809b1")
+FIFTY_FIFTH_RECONCILIATION_ARCHIVE_PATH = (
+    "/run/g7565c022/r/0e86c0bade1704063d46c62b553e4727.stop-readback-evidence")
+FIFTY_FIFTH_RECONCILIATION_ARCHIVE = (
+    "6e157d6f50bd3b6b4a596fde675ec221183d9f5d0f3fcd8610b76c2791b04715")
+FIFTY_FIFTH_RESOURCE_ABSENCE = "cdb70e9fa6903c2f1eebd12ce423fe13c4ca6c5436c0302923e26252f7011471"
+FIFTY_FIFTH_VERIFY_PROGRAM = "eab964f12efabd47228f39ccb2b55d8cb40f5a0f4928415734dca36c74e25fe8"
+FIFTY_FIFTH_VERIFY_RECEIPT = "3a4367bc8e079ced12cffbcf6e1afee78aee4f36957e6198a0e2c867b577a195"
+FIFTY_FIFTH_FAILED_DELIVERY = "29c42f22c080a6fb28ddb8cddeb34e4a176db2170e31210df993069a311dea6c"
+FIFTY_FIFTH_SUCCESSOR_REUSABLE = "4d3747b86d39469aa10dd614014ede3ea1b3d33d"
+FIFTY_FIFTH_SUCCESSOR_WORKFLOW = "47ec84c88fa6fba902133a12cd233b6be5bc8804ec786720cdec9fb18834c25b"
+
+
+def fifty_fifth_native_projection(run, inventory, checks):
+    return _terminal_native_projection(run, inventory, checks, FIFTY_FIFTH_REUSABLE,
+                                       FIFTY_FIFTH_GRAPH, FIFTY_FIFTH_CHECKS,
+                                       FIFTY_FIFTH_MAIN)
+
+
+def _validate_fifty_fifth_descriptor(value, workflow_sha256, reusable_sha):
+    require(type(FIFTY_FIFTH_FAILED_DELIVERY) is str
+            and type(FIFTY_FIFTH_SUCCESSOR_REUSABLE) is str
+            and type(FIFTY_FIFTH_SUCCESSOR_WORKFLOW) is str,
+            "continuation-fifty-fifth-successor-unpublished")
+    engine_policy._hash(FIFTY_FIFTH_FAILED_DELIVERY)
+    cell_contract._commit(FIFTY_FIFTH_MAIN)
+    cell_contract._commit(FIFTY_FIFTH_SUCCESSOR_REUSABLE)
+    engine_policy._hash(FIFTY_FIFTH_SUCCESSOR_WORKFLOW)
+    engine_policy._keys(value,
+                        {"schema", "reason", "qualification", "failed_delivery", "successor"})
+    qualification = engine_policy._keys(value["qualification"], {"path", "sha256"})
+    failed = engine_policy._keys(value["failed_delivery"], {"path", "sha256"})
+    for ref in (qualification, failed):
+        engine_policy._path(ref["path"])
+        engine_policy._hash(ref["sha256"])
+    require(type(value["schema"]) is int and value["schema"] == 55
+            and value["reason"] == FIFTY_FIFTH_REASON
+            and qualification["sha256"] == FIFTY_FOURTH_QUALIFICATION
+            and failed["sha256"] == FIFTY_FIFTH_FAILED_DELIVERY,
+            "continuation-fifty-fifth-delivery-binding")
+    successor = value["successor"]
+    _validate_pinned_operating_successor(
+        successor, workflow_sha256, reusable_sha,
+        first_parent=FIFTY_FIFTH_MAIN,
+        expected_workflow=FIFTY_FIFTH_SUCCESSOR_WORKFLOW,
+        expected_reusable=FIFTY_FIFTH_SUCCESSOR_REUSABLE,
+        reason="continuation-fifty-fifth-successor")
+    require(successor["source_sha"] != FIFTY_FIFTH_MAIN
+            and successor["run_id"] > FIFTY_FIFTH_RUN,
+            "continuation-fifty-fifth-replay")
+    return value
+
+
+def validate_fifty_fifth_failed_delivery(value):
+    """Validate the immutable closed C55 failure; never grant future pins."""
+    require(type(FIFTY_FIFTH_FAILED_DELIVERY) is str,
+            "continuation-fifty-fifth-successor-unpublished")
+    engine_policy._hash(FIFTY_FIFTH_FAILED_DELIVERY)
+    engine_policy._keys(value, {"schema", "state", "previous_qualification_sha256",
+                                "native_fifty_fifth", "origin", "private_archive",
+                                "reconciliation"})
+    require(type(value["schema"]) is int and value["schema"] == 1
+            and value["state"] == FIFTY_FIFTH_REASON
+            and value["previous_qualification_sha256"] == FIFTY_FOURTH_QUALIFICATION
+            and ledger.digest(value) == FIFTY_FIFTH_FAILED_DELIVERY,
+            "continuation-fifty-fifth-failed-delivery")
+    graph = engine_policy._keys(value["native_fifty_fifth"], {"run", "jobs"})
+    run = graph["run"]
+    jobs = graph["jobs"]
+    require(type(run) is dict and run.get("id") == FIFTY_FIFTH_RUN
+            and run.get("head_sha") == FIFTY_FIFTH_MAIN
+            and type(run.get("run_attempt")) is int and run["run_attempt"] == 1
+            and run.get("event") == "push" and run.get("conclusion") == "failure"
+            and type(jobs) is list and len(jobs) == 24
+            and all(type(row) is dict and type(row.get("id")) is int for row in jobs)
+            and len({row["id"] for row in jobs}) == len(jobs)
+            and {row["id"] for row in jobs} >= set(FIFTY_FIFTH_CHECKS)
+            and ledger.digest(graph) == FIFTY_FIFTH_GRAPH,
+            "continuation-fifty-fifth-native-graph")
+
+    origin = engine_policy._keys(value["origin"], {"bootstrap", "bank", "lease", "entries"})
+    bootstrap = engine_policy._keys(origin["bootstrap"], {"path", "sha256", "device", "inode"})
+    bank = engine_policy._keys(origin["bank"], {"path", "device", "inode", "state_file_sha256",
+                                                 "state_file_device", "state_file_inode",
+                                                 "generation"})
+    for path in (bootstrap["path"], bank["path"]):
+        engine_policy._path(path)
+    for digest in (bootstrap["sha256"], bank["state_file_sha256"]):
+        engine_policy._hash(digest)
+    require(PurePosixPath(bootstrap["path"]).parent == PurePosixPath(bank["path"]).parent
+            and all(type(row[field]) is int and row[field] > 0
+                    for row, fields in ((bootstrap, ("device", "inode")),
+                                        (bank, ("device", "inode", "state_file_device",
+                                                "state_file_inode", "generation")))
+                    for field in fields),
+            "continuation-fifty-fifth-original-locators")
+
+    entries = engine_policy._keys(origin["entries"], {"configuration", "intake"})
+    for entry in entries.values():
+        engine_policy._keys(entry,
+                            {"name", "device", "inode", "receipt_sha256", "inventory_sha256"})
+        for field in ("name", "receipt_sha256", "inventory_sha256"):
+            engine_policy._hash(entry[field])
+        require(type(entry["device"]) is int and entry["device"] > 0
+                and type(entry["inode"]) is int and entry["inode"] > 0,
+                "continuation-fifty-fifth-original-entry")
+    require(entries["configuration"]["name"] != entries["intake"]["name"],
+            "continuation-fifty-fifth-original-entry")
+
+    lease = engine_policy._keys(origin["lease"], {"id", "state", "closed_record_sha256",
+        "cell_sha256", "native_terminal_sha256", "native_sha256", "effect_count",
+        "cleanup_pair_count", "engine_start", "upload_state"})
+    engine_start = engine_policy._keys(lease["engine_start"],
+        {"capture_sha256", "exit_sha256", "evidence_sha256", "exit_code", "signal"})
+    upload = engine_policy._keys(lease["upload_state"], {"custody_present", "capture_receipt_sha256",
+        "upload_verification", "uploaded_evidence", "upload_transport"})
+    require(lease["id"] == FIFTY_FIFTH_LEASE
+            and lease["state"] == "closed"
+            and lease["closed_record_sha256"] == FIFTY_FIFTH_CLOSED_RECORD
+            and type(lease["effect_count"]) is int and lease["effect_count"] > 0
+            and type(lease["cleanup_pair_count"]) is int and lease["cleanup_pair_count"] > 0
+            and engine_start["exit_code"] == 1 and engine_start["signal"] is None
+            and upload["custody_present"] is True
+            and all(upload[field] is None for field in ("capture_receipt_sha256",
+                                                        "upload_verification",
+                                                        "uploaded_evidence",
+                                                        "upload_transport")),
+            "continuation-fifty-fifth-closed-record-binding")
+    for digest in (lease["closed_record_sha256"], lease["cell_sha256"],
+                   lease["native_terminal_sha256"], lease["native_sha256"],
+                   engine_start["capture_sha256"], engine_start["exit_sha256"],
+                   engine_start["evidence_sha256"]):
+        engine_policy._hash(digest)
+
+    archive = engine_policy._keys(
+        value["private_archive"], {"kind", "path", "manifest_sha256", "members"})
+    require(archive["kind"] == "custody-failure"
+            and archive["path"] == FIFTY_FIFTH_PRIVATE_ARCHIVE_PATH
+            and archive["manifest_sha256"] == FIFTY_FIFTH_PRIVATE_ARCHIVE
+            and type(archive["members"]) is list
+            and tuple(sorted(archive["members"])) == tuple(sorted(FIFTY_FIFTH_PRIVATE_ARCHIVE_MEMBERS))
+            and len(archive["members"]) == len(set(archive["members"])),
+            "continuation-fifty-fifth-private-archive")
+    engine_policy._path(archive["path"])
+    engine_policy._hash(archive["manifest_sha256"])
+
+    reconciliation = engine_policy._keys(value["reconciliation"], {
+        "prior_record_sha256", "evidence_sha256", "archive_path", "archive_sha256",
+        "resource_absence_sha256", "verification_program_sha256",
+        "verification_receipt_sha256"})
+    require(reconciliation == {
+                "prior_record_sha256": FIFTY_FIFTH_RECONCILED_RECORD,
+                "evidence_sha256": FIFTY_FIFTH_RECONCILIATION_EVIDENCE,
+                "archive_path": FIFTY_FIFTH_RECONCILIATION_ARCHIVE_PATH,
+                "archive_sha256": FIFTY_FIFTH_RECONCILIATION_ARCHIVE,
+                "resource_absence_sha256": FIFTY_FIFTH_RESOURCE_ABSENCE,
+                "verification_program_sha256": FIFTY_FIFTH_VERIFY_PROGRAM,
+                "verification_receipt_sha256": FIFTY_FIFTH_VERIFY_RECEIPT,
+            }, "continuation-fifty-fifth-reconciliation")
+    engine_policy._path(reconciliation["archive_path"])
+    for field in ("prior_record_sha256", "evidence_sha256", "archive_sha256",
+                  "resource_absence_sha256", "verification_program_sha256",
+                  "verification_receipt_sha256"):
+        engine_policy._hash(reconciliation[field])
+    return value
