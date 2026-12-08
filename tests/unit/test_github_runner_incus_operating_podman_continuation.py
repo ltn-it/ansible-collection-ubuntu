@@ -1198,6 +1198,7 @@ class PodmanContinuationTests(unittest.TestCase):
             with self.assertRaisesRegex(identity.Denied, "continuation-twelfth-host-fence-baseline"):
                 run_factory._twelfth_host_fence(config, 41, "/unit/bank", bound)
             store.host_api_claimants.return_value = ("a" * 32,)
+            store.lease_ids.return_value = ("a" * 32,)
             store.read.return_value = active
             readback.return_value = (111, 99, 100, 5000)
             run_factory._twelfth_host_fence(config, 41, "/unit/bank", bound)

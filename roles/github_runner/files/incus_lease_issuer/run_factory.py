@@ -3214,6 +3214,30 @@ def _twelfth_successor_host_grant_snapshot(store, successor, original_lease, lea
     return granted, tuple(snapshot)
 
 
+def _twelfth_retained_host_gate(store, baseline, original_ifindex, original_lease,
+                                retained, deadline, lease_ids, successor_snapshot,
+                                claimants):
+    """Bind the unchanged host deadline to C55 before any C56 grant marker."""
+    reason = "continuation-twelfth-host-fence-withdrawn"
+    record = identity.decode_json(retained.canonical_record)
+    require(ledger.canonical(record) == retained.canonical_record
+            and type(retained.lease_id) is str
+            and re.fullmatch(r"[0-9a-f]{32}", retained.lease_id) is not None
+            and engine._integer(retained.host_ifindex), reason)
+    if original_lease == retained.lease_id:
+        require(original_ifindex == retained.host_ifindex, reason)
+    _twelfth_original_withdrawn_host_gate(
+        record, baseline, retained.host_ifindex, deadline,
+        original_lease=retained.lease_id,
+        original_identity=retained.source_identity)
+    require(store.lease_ids() == lease_ids
+            and all(ledger.canonical(store.read(lease_id)) == raw
+                    for lease_id, raw in successor_snapshot)
+            and store.host_api_claimants(
+                baseline["policy_sha256"], baseline["baseline_sha256"]) == claimants,
+            reason)
+
+
 def _twelfth_host_fence(config, original_ifindex, successor_bank, successor, *,
                         original_lease=operating_cells.TWELFTH_LEASE):
     """The original tuple must stay absent even while a successor owns the table."""
@@ -3239,25 +3263,9 @@ def _twelfth_host_fence(config, original_ifindex, successor_bank, successor, *,
                 granted, successor_snapshot = _twelfth_successor_host_grant_snapshot(
                     store, successor, original_lease, lease_ids)
                 if not granted and retained is not None:
-                    record = identity.decode_json(retained.canonical_record)
-                    require(ledger.canonical(record) == retained.canonical_record
-                            and type(retained.lease_id) is str
-                            and re.fullmatch(r"[0-9a-f]{32}", retained.lease_id) is not None
-                            and engine._integer(retained.host_ifindex),
-                            "continuation-twelfth-host-fence-withdrawn")
-                    if original_lease == retained.lease_id:
-                        require(original_ifindex == retained.host_ifindex,
-                                "continuation-twelfth-host-fence-withdrawn")
-                    _twelfth_original_withdrawn_host_gate(
-                        record, baseline, retained.host_ifindex, deadline,
-                        original_lease=retained.lease_id,
-                        original_identity=retained.source_identity)
-                    require(store.lease_ids() == lease_ids
-                            and all(ledger.canonical(store.read(lease_id)) == raw
-                                    for lease_id, raw in successor_snapshot)
-                            and not store.host_api_claimants(
-                                baseline["policy_sha256"], baseline["baseline_sha256"]),
-                            "continuation-twelfth-host-fence-withdrawn")
+                    _twelfth_retained_host_gate(
+                        store, baseline, original_ifindex, original_lease,
+                        retained, deadline, lease_ids, successor_snapshot, ())
                 else:
                     _twelfth_withdrawn_host_gate(store, baseline, original_ifindex, successor, deadline,
                                                 original_lease=original_lease)
@@ -3281,6 +3289,11 @@ def _twelfth_host_fence(config, original_ifindex, successor_bank, successor, *,
         require(len({row["authorization_sha256"] for row in renewals}) == len(renewals),
                 "continuation-twelfth-host-fence-authorization")
         grant = max(renewals, key=lambda row: row["issued_boot_ns"], default=None)
+        lease_ids = store.lease_ids()
+        granted, successor_snapshot = _twelfth_successor_host_grant_snapshot(
+            store, successor, original_lease, lease_ids)
+        retained = (successor.retained_host_gate
+                    if type(successor) is _BoundSuccessor else None)
         pair = None
         if grant is not None:
             pair = (grant["host_ifindex"], grant["peer_ipv4"])
@@ -3289,6 +3302,14 @@ def _twelfth_host_fence(config, original_ifindex, successor_bank, successor, *,
                     "continuation-twelfth-host-fence-original-tuple")
         handle, _, expires, deadline = host_api_fence._readback(
             policy, tuple_value=pair, maximum_ms=5400000, allow_expiring=True)
+        if not granted and retained is not None and deadline:
+            require(handle == baseline["nft_table_handle"] and expires == 0
+                    and creators[0]["fence"]["host_ifindex"] != retained.host_ifindex,
+                    "continuation-twelfth-host-fence-original-tuple")
+            _twelfth_retained_host_gate(
+                store, baseline, original_ifindex, original_lease,
+                retained, deadline, lease_ids, successor_snapshot, claimants)
+            return
         require(handle == baseline["nft_table_handle"]
                 and (deadline == expires == 0 or grant is not None and deadline == grant["allow_expires_at"])
                 and store.read(claimants[0]) == active

@@ -380,6 +380,9 @@ class Schema55RuntimeTests(unittest.TestCase):
         baseline = {
             "baseline_sha256": "a" * 64,
             "policy_sha256": "b" * 64,
+            "boot_id": worker.boot_id,
+            "host_netns_device": 61,
+            "host_netns_inode": 62,
             "nft_table_handle": 111,
         }
         deadline = now + 600
@@ -472,6 +475,72 @@ class Schema55RuntimeTests(unittest.TestCase):
                 run_factory._twelfth_host_fence(
                     config, 41, str(bank), bound, original_lease=retained_lease)
             readback.assert_called_once_with(fence_policy)
+
+            with actual_ledger(bank, owner_uid=os.getuid(), clock=lambda: now) as store:
+                lease_id = store.lease_ids()[0]
+                effect = store.begin(lease_id, "fence-create", "fence:" + lease_id)
+                store.bind_fence(
+                    lease_id, effect, policy_sha256="f" * 64,
+                    boot_id=worker.boot_id, netns_device=51, netns_inode=52,
+                    host_ifindex=99, peer_ifindex=100, nft_table_handle=222)
+                store.bind_host_api_fence(
+                    lease_id, effect, policy_sha256=baseline["policy_sha256"],
+                    baseline_sha256=baseline["baseline_sha256"],
+                    boot_id=worker.boot_id, host_netns_device=61,
+                    host_netns_inode=62, nft_table_handle=baseline["nft_table_handle"])
+                store.record(lease_id, effect, "verified", evidence_sha256="f" * 64)
+            with (
+                mock.patch.object(
+                    run_factory.ledger, "Ledger",
+                    side_effect=lambda path, clock=time.time: actual_ledger(
+                        path, owner_uid=os.getuid(), clock=clock)),
+                mock.patch.object(host_api_fence, "_bound", return_value=fence_policy),
+                mock.patch.object(host_api_fence, "_host", return_value=nullcontext()),
+                mock.patch.object(host_api_fence, "_baseline", return_value=baseline),
+                mock.patch.object(
+                    host_api_fence, "_readback",
+                    return_value=(baseline["nft_table_handle"], 99, 0, deadline)) as readback,
+            ):
+                run_factory._twelfth_host_fence(
+                    config, 41, str(bank), bound, original_lease=retained_lease)
+            readback.assert_called_once_with(
+                fence_policy, tuple_value=None, maximum_ms=5400000, allow_expiring=True)
+
+            with actual_ledger(bank, owner_uid=os.getuid(), clock=lambda: now) as store:
+                lease_id = store.lease_ids()[0]
+                record = store.read(lease_id)
+                archived = record["authorizations"][-1]
+                grant_deadline = min(record["expires_at"], archived["valid_until"])
+                renewal = store.begin(
+                    lease_id, "fence-renew",
+                    "fence:" + lease_id + ":" + archived["token_id_sha256"])
+                store.bind_fence_authorization(
+                    lease_id, renewal, authorization_sha256=ledger.digest(archived),
+                    allow_expires_at=grant_deadline, issued_boot_ns=1_000_000_000,
+                    expires_boot_ns=61_000_000_000)
+                store.bind_host_api_authorization(
+                    lease_id, renewal, baseline_sha256=baseline["baseline_sha256"],
+                    host_ifindex=99, peer_ipv4="10.250.23.2",
+                    authorization_sha256=ledger.digest(archived),
+                    allow_expires_at=grant_deadline, issued_boot_ns=1_000_000_000,
+                    expires_boot_ns=61_000_000_000)
+            with (
+                mock.patch.object(
+                    run_factory.ledger, "Ledger",
+                    side_effect=lambda path, clock=time.time: actual_ledger(
+                        path, owner_uid=os.getuid(), clock=clock)),
+                mock.patch.object(host_api_fence, "_bound", return_value=fence_policy),
+                mock.patch.object(host_api_fence, "_host", return_value=nullcontext()),
+                mock.patch.object(host_api_fence, "_baseline", return_value=baseline),
+                mock.patch.object(
+                    host_api_fence, "_readback",
+                    return_value=(baseline["nft_table_handle"], 99, 0, deadline)),
+            ):
+                with self.assertRaisesRegex(
+                        Denied, "continuation-twelfth-host-fence-read-drift"):
+                    run_factory._twelfth_host_fence(
+                        config, 41, str(bank), bound,
+                        original_lease=retained_lease)
 
     def test_valid_closed_record_archive_and_catalogue_chain_are_revalidated(self):
         failed = _failed_delivery()
