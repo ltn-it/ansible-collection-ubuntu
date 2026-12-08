@@ -196,12 +196,22 @@ def _acquire_prepared_run_snapshot(proof, connected_socket, selected, token, api
         again = admission.require_intake_post_download_reader(
             proof, connected_socket, selected, token, api_token)
         require(again[0] == worker and again[1] == who, "intake-native-drift")
+        archive_fds = (artifact_fd, source_fd, controller_fd)
+        validated_stamps = {
+            name: list(installation._stamp(os.fstat(descriptor)))
+            for name, descriptor in zip(ARCHIVES, archive_fds)
+        }
         snapshot = _validate_archives(proven, artifact_fd=artifact_fd,
                                       source_fd=source_fd, controller_fd=controller_fd)
         again = admission.require_intake_seal_native(proof, connected_socket, selected, token, api_token)
         require(again[0] == worker and again[1] == who and time.monotonic() < deadline,
                 "intake-native-drift")
-        return snapshot
+        current_stamps = {
+            name: list(installation._stamp(os.fstat(descriptor)))
+            for name, descriptor in zip(ARCHIVES, archive_fds)
+        }
+        require(current_stamps == validated_stamps, "intake-preseal-archive-drift")
+        return snapshot, validated_stamps
     except Exception as error:
         identity._diagnostic_failed("snapshot-acquisition", error)
         raise Denied("intake-snapshot-held") from None
@@ -624,14 +634,29 @@ def stage_run_snapshot(proof, connected_socket, selected, token, api_token, *, e
             acquire = _acquire_prepared_run_snapshot if offer_snapshot else acquire_run_snapshot
             prepared = ({"worker": worker, "who": who, "request": request, "deadline": deadline}
                         if offer_snapshot else {})
-            snapshot = acquire(proof, connected_socket, selected, token, api_token, **prepared,
+            acquired = acquire(proof, connected_socket, selected, token, api_token, **prepared,
                 **dict(zip(("artifact_fd", "source_fd", "controller_fd"), fds)))
+            if offer_snapshot:
+                require(type(acquired) is tuple and len(acquired) == 2,
+                        "intake-prepared-result")
+                snapshot, validated_stamps = acquired
+            else:
+                snapshot, validated_stamps = acquired, None
             require(snapshot.acquisition.artifact == request.artifact
                     and snapshot.acquisition.source.commit_sha == request.source.commit_sha
                     and snapshot.acquisition.controller.commit_sha == request.controller.commit_sha,
                     "intake-stage-request-drift")
             require(_entries(stage) == INVENTORY - {"sealed.json"}, "intake-stage-inventory")
-            stamps = {filename: list(installation._stamp(os.fstat(fd))) for filename, fd in zip(ARCHIVES, fds)}
+            current_stamps = {
+                filename: list(installation._stamp(os.fstat(fd)))
+                for filename, fd in zip(ARCHIVES, fds)
+            }
+            if offer_snapshot:
+                require(current_stamps == validated_stamps,
+                        "intake-preseal-archive-drift")
+                stamps = validated_stamps
+            else:
+                stamps = current_stamps
             _write_at(stage, "sealed.json", {"schema": 1, "binding": binding, "intent_sha256": intent_sha,
                 "snapshot": asdict(snapshot), "archive_stamps": stamps})
         # A newly created digest-only offer has already acquired and validated

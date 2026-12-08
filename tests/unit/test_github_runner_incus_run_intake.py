@@ -22,7 +22,7 @@ import test_github_runner_incus_collector as collector_fixtures
 FILES = Path(__file__).resolve().parents[2] / "roles/github_runner/files"
 sys.path.insert(0, str(FILES))
 from incus_lease_issuer import (collector, generation_acquisition as acquisition, identity, installation, kernel,
-                                ledger, run_intake as intake, service)
+                                ledger, run_factory, run_intake as intake, service)
 from incus_lease_issuer.identity import Denied
 
 
@@ -438,6 +438,84 @@ class RootStageTests(unittest.TestCase):
             self.created_offer_readback(result)
         self.assertEqual(target.read_bytes(), raw)
         self.assertTrue(saved.is_file())
+
+    def test_created_offer_rejects_in_place_archive_change_during_preseal_native_check(self):
+        observed = {}
+
+        class OfferProof:
+            policy = SimpleNamespace(purpose="execution")
+            snapshot_receipt_sha256 = None
+
+        def mutate_archive(*_):
+            [stage] = list(self.root.iterdir())
+            target = stage / "source.tar.gz"
+            before = target.stat()
+            with target.open("r+b", buffering=0) as stream:
+                original = stream.read(1)
+                self.assertEqual(len(original), 1)
+                stream.seek(0)
+                stream.write(bytes([original[0] ^ 0xff]))
+                os.fsync(stream.fileno())
+            after = target.stat()
+            observed.update(before=before, after=after)
+            return self.ticket()
+
+        with mock.patch.object(run_factory, "BootstrapNativeProof", OfferProof), \
+             mock.patch.object(intake.admission, "require_intake_reader", side_effect=self.ticket), \
+             mock.patch.object(intake.admission, "require_intake_native", side_effect=self.ticket), \
+             mock.patch.object(intake.admission, "require_intake_post_download_reader",
+                               side_effect=self.ticket), \
+             mock.patch.object(intake.admission, "require_intake_seal_native",
+                               side_effect=mutate_archive), \
+             mock.patch.object(acquisition.http.client, "HTTPSConnection", side_effect=self.fx.factory):
+            with self.assertRaisesRegex(Denied, "^intake-stage-held$"):
+                intake.stage_run_snapshot(
+                    OfferProof(), object(), self.selected, "fake-oidc", self.helper.token,
+                    offer_snapshot=True)
+        self.assertEqual(
+            (observed["before"].st_dev, observed["before"].st_ino, observed["before"].st_size),
+            (observed["after"].st_dev, observed["after"].st_ino, observed["after"].st_size))
+        [stage] = list(self.root.iterdir())
+        self.assertFalse((stage / "sealed.json").exists())
+
+    def test_created_offer_rejects_archive_change_after_validation_before_preseal(self):
+        observed = {}
+        validate_archives = intake._validate_archives
+
+        class OfferProof:
+            policy = SimpleNamespace(purpose="execution")
+            snapshot_receipt_sha256 = None
+
+        def validate_then_mutate(proven, **descriptors):
+            snapshot = validate_archives(proven, **descriptors)
+            descriptor = descriptors["source_fd"]
+            before = os.fstat(descriptor)
+            original = os.pread(descriptor, 1, 0)
+            self.assertEqual(len(original), 1)
+            os.pwrite(descriptor, bytes([original[0] ^ 0xff]), 0)
+            os.fsync(descriptor)
+            after = os.fstat(descriptor)
+            observed.update(before=before, after=after)
+            return snapshot
+
+        with mock.patch.object(run_factory, "BootstrapNativeProof", OfferProof), \
+             mock.patch.object(intake.admission, "require_intake_reader", side_effect=self.ticket), \
+             mock.patch.object(intake.admission, "require_intake_native", side_effect=self.ticket), \
+             mock.patch.object(intake.admission, "require_intake_post_download_reader",
+                               side_effect=self.ticket), \
+             mock.patch.object(intake.admission, "require_intake_seal_native",
+                               side_effect=self.ticket), \
+             mock.patch.object(intake, "_validate_archives", side_effect=validate_then_mutate), \
+             mock.patch.object(acquisition.http.client, "HTTPSConnection", side_effect=self.fx.factory):
+            with self.assertRaisesRegex(Denied, "^intake-stage-held$"):
+                intake.stage_run_snapshot(
+                    OfferProof(), object(), self.selected, "fake-oidc", self.helper.token,
+                    offer_snapshot=True)
+        self.assertEqual(
+            (observed["before"].st_dev, observed["before"].st_ino, observed["before"].st_size),
+            (observed["after"].st_dev, observed["after"].st_ino, observed["after"].st_size))
+        [stage] = list(self.root.iterdir())
+        self.assertFalse((stage / "sealed.json").exists())
 
     def test_different_current_matrix_job_reuses_bytes_preserves_original_job(self):
         first = self.stage()
