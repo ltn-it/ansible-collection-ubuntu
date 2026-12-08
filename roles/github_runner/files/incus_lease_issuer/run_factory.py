@@ -1086,8 +1086,12 @@ def _continuation_origin_observations(bootstrap, qualified):
         schema = 50
     if schema == 50:
         current_successor = successor if type(successor) is _BoundSuccessor else None
-        historical_successor = _revalidate_fiftieth_prelease(
-            receipt, bootstrap.value["ledger_path"], raw_successor)
+        arguments = (receipt, bootstrap.value["ledger_path"], raw_successor)
+        if current_successor is None:
+            historical_successor = _revalidate_fiftieth_prelease(*arguments)
+        else:
+            historical_successor = _revalidate_fiftieth_prelease(
+                *arguments, current_successor=current_successor)
         if current_successor is None:
             successor = historical_successor
         fiftieth_catalogues = receipt["retirement"]["catalogues"]
@@ -1559,10 +1563,13 @@ def _revalidate_closed_vm(retirement, previous, successor_bank, successor, *, na
                 "continuation-twenty-second-original-drift")
 
 
-def _revalidate_forty_ninth_failed_delivery(failed, previous, successor_bank, successor):
+def _revalidate_forty_ninth_failed_delivery(failed, previous, successor_bank, successor, *,
+                                            current_successor=None):
     """Consume the closed C49 delivery failure without replaying its effects."""
     from . import operating_custody, startup_retirement
 
+    require(current_successor is None or type(current_successor) is _BoundSuccessor,
+            "continuation-forty-ninth-current-host-gate-binding")
     operating_cells.validate_forty_ninth_failed_delivery(failed)
     origin = failed["origin"]
     ref, bank, expected = origin["bootstrap"], origin["bank"], origin["lease"]
@@ -1678,23 +1685,27 @@ def _revalidate_forty_ninth_failed_delivery(failed, previous, successor_bank, su
         bound_successor = _BoundSuccessor(ledger.canonical(successor), retained)
 
         _revalidate_forty_ninth_absence(
-            config, registry, selector, store, record, successor_bank, bound_successor)
+            config, registry, selector, store, record, successor_bank, bound_successor,
+            current_successor=current_successor)
         after, _, after_stamp = installation._file(state_path, MAX_POLICY, private=True)
         require((after, after_stamp) == (before, state_stamp)
                 and store.read(operating_cells.FORTY_NINTH_LEASE) == record,
                 "continuation-forty-ninth-original-drift")
     require(load_bootstrap(old.path, old.sha256) == old,
             "continuation-forty-ninth-bootstrap-drift")
-    return bound_successor
+    return bound_successor if current_successor is None else current_successor
 
 
 def _revalidate_forty_ninth_absence(config, registry, selector, store, record,
-                                    successor_bank, successor):
+                                    successor_bank, successor, *, current_successor=None):
     """Freshly prove the exact old C49 scope absent twice; never mutate it."""
     from . import cleanup_storage, engine_executor, incus_admin, incus_mutation, network_fence
 
     require(type(successor) is _BoundSuccessor,
             "continuation-forty-ninth-host-gate-binding")
+    live_successor = successor if current_successor is None else current_successor
+    require(type(live_successor) is _BoundSuccessor,
+            "continuation-forty-ninth-current-host-gate-binding")
     owner = cell_contract.owned_cell_for_cleanup(
         registry, selector, store, operating_cells.FORTY_NINTH_LEASE)
     target = owner.incus
@@ -1715,15 +1726,15 @@ def _revalidate_forty_ninth_absence(config, registry, selector, store, record,
         removed = network_fence._removed_observed(net_policy, owner, record)
         require(removed["host_ifindex"] == successor.retained_host_gate.host_ifindex,
                 "continuation-forty-ninth-host-gate")
-        _twelfth_host_fence(config, removed["host_ifindex"], successor_bank, successor,
+        _twelfth_host_fence(config, removed["host_ifindex"], successor_bank, live_successor,
                             original_lease=operating_cells.FORTY_NINTH_LEASE)
         cleanup_storage._absent([data["engine"]["storage_root"], data["engine"]["runroot"],
                                  data["output_path"], data["context_path"]])
         engine_executor._slice_inactive(operating_cells.FORTY_NINTH_LEASE)
 
 
-def _require_fifty_fifth_empty_successor_bank(path, previous_bank):
-    """Prove the newly staged bank exists, is empty and cannot alias C55."""
+def _require_fifty_fifth_successor_bank(path, previous_bank, successor):
+    """Prove the staged bank is distinct and contains only the exact successor."""
     directory = installation._open_directory(path)
     try:
         stamp = os.fstat(directory)
@@ -1732,9 +1743,7 @@ def _require_fifty_fifth_empty_successor_bank(path, previous_bank):
                 "continuation-fifty-fifth-bank-alias")
     finally:
         os.close(directory)
-    with ledger.Ledger(path) as current, current._transaction(read_only=True) as state:
-        require(not state["leases"] and not state["tokens"],
-                "continuation-fifty-fifth-successor-bank")
+    _require_continuation_bank(path, successor)
 
 
 def _revalidate_fifty_fifth_failed_delivery(failed, previous, successor_bank, successor):
@@ -1744,7 +1753,7 @@ def _revalidate_fifty_fifth_failed_delivery(failed, previous, successor_bank, su
     operating_cells.validate_fifty_fifth_failed_delivery(failed)
     origin = failed["origin"]
     ref, bank, expected = origin["bootstrap"], origin["bank"], origin["lease"]
-    _require_fifty_fifth_empty_successor_bank(successor_bank, bank)
+    _require_fifty_fifth_successor_bank(successor_bank, bank, successor)
     old = load_bootstrap(ref["path"], ref["sha256"])
     qualified = _continuation_receipt(old.value)
     require(old.file_stamp[:2] == (ref["device"], ref["inode"])
@@ -3435,8 +3444,10 @@ def _revalidate_prelease_origin(retirement, successor_bank, schema, run_id, sour
     require(load_bootstrap(original.path, original.sha256) == original, reason + "-original-drift")
 
 
-def _revalidate_fiftieth_prelease(receipt, successor_bank, successor):
+def _revalidate_fiftieth_prelease(receipt, successor_bank, successor, *, current_successor=None):
     """Preserve C50's challenge-only bank and its exact Schema-49 history."""
+    require(current_successor is None or type(current_successor) is _BoundSuccessor,
+            "continuation-fiftieth-current-host-gate-binding")
     retired = receipt["retirement"]
     previous = {
         "previous_bootstrap": retired["original_bootstrap"],
@@ -3458,12 +3469,15 @@ def _revalidate_fiftieth_prelease(receipt, successor_bank, successor):
     failed, _, _ = _failed_delivery_receipt(qualified[0])
     require(failed == receipt["previous_failed_delivery"],
             "continuation-fiftieth-previous-delivery")
-    bound_successor = _revalidate_forty_ninth_failed_delivery(
-        failed, receipt["previous_qualification"], successor_bank,
-        successor)
+    arguments = (failed, receipt["previous_qualification"], successor_bank, successor)
+    if current_successor is None:
+        bound_successor = _revalidate_forty_ninth_failed_delivery(*arguments)
+    else:
+        bound_successor = _revalidate_forty_ninth_failed_delivery(
+            *arguments, current_successor=current_successor)
     require(load_bootstrap(original.path, original.sha256) == original,
             "continuation-fiftieth-original-drift")
-    return bound_successor
+    return bound_successor if current_successor is None else current_successor
 
 
 def _revalidate_fifty_first_prelease(receipt, successor_bank):

@@ -188,7 +188,10 @@ class Schema50PreIntakeTests(unittest.TestCase):
             sha256=receipt["retirement"]["original_bootstrap"]["sha256"],
             value={"operating_continuation": descriptor},
         )
-        bound = object()
+        historical_bound = run_factory._BoundSuccessor(
+            ledger.canonical(historical_successor), object())
+        current_bound = run_factory._BoundSuccessor(
+            ledger.canonical(current_successor), object())
         with (
             mock.patch.object(run_factory, "_revalidate_prelease_origin") as prelease,
             mock.patch.object(run_factory, "load_bootstrap", return_value=original),
@@ -197,17 +200,18 @@ class Schema50PreIntakeTests(unittest.TestCase):
             mock.patch.object(run_factory, "_failed_delivery_receipt",
                               return_value=(receipt["previous_failed_delivery"], object(), object())),
             mock.patch.object(run_factory, "_revalidate_forty_ninth_failed_delivery",
-                              return_value=bound) as c49,
+                              return_value=historical_bound) as c49,
         ):
             self.assertIs(run_factory._revalidate_fiftieth_prelease(
-                receipt, "/new/ledger", current_successor), bound)
+                receipt, "/new/ledger", current_successor,
+                current_successor=current_bound), current_bound)
         prelease.assert_called_once()
         self.assertEqual(prelease.call_args.args[1:5],
                          ("/new/ledger", 49, operating_cells.FIFTIETH_RUN,
                           operating_cells.FIFTIETH_MAIN))
         c49.assert_called_once_with(
             receipt["previous_failed_delivery"], receipt["previous_qualification"],
-            "/new/ledger", current_successor)
+            "/new/ledger", current_successor, current_successor=current_bound)
 
     def test_prelease_bound_successor_accepts_real_c51_lease_and_rejects_c50_identity(self):
         receipt = _qualification()

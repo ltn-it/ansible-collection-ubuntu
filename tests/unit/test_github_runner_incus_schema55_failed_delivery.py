@@ -3,8 +3,11 @@
 from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 import sys
+import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -15,7 +18,7 @@ sys.path.insert(0, str(FILES))
 
 from incus_lease_issuer import (ledger, operating_cells, operating_custody,
                                 run_factory, startup_retirement)
-from incus_lease_issuer.identity import Denied
+from incus_lease_issuer.identity import Denied, Identity
 
 
 FIXTURE = (Path(__file__).resolve().parent / "fixtures" /
@@ -289,7 +292,7 @@ class Schema55RuntimeTests(unittest.TestCase):
 
         with (
             mock.patch.object(operating_cells, "validate_fifty_fifth_failed_delivery"),
-            mock.patch.object(run_factory, "_require_fifty_fifth_empty_successor_bank",
+            mock.patch.object(run_factory, "_require_fifty_fifth_successor_bank",
                               side_effect=StopAfterSuccessorBank) as empty,
             mock.patch.object(run_factory, "load_bootstrap") as load,
             self.assertRaises(StopAfterSuccessorBank),
@@ -297,8 +300,63 @@ class Schema55RuntimeTests(unittest.TestCase):
             run_factory._revalidate_fifty_fifth_failed_delivery(
                 failed, {"schema": 54}, "/private/c56/ledger",
                 _descriptor(failed)["successor"])
-        empty.assert_called_once_with("/private/c56/ledger", failed["origin"]["bank"])
+        empty.assert_called_once_with(
+            "/private/c56/ledger", failed["origin"]["bank"],
+            _descriptor(failed)["successor"])
         load.assert_not_called()
+
+    def test_successor_bank_accepts_empty_then_exact_prepared_records_for_later_reads(self):
+        failed = _failed_delivery()
+        successor = _descriptor(failed)["successor"]
+        now = 1_800_000_000
+        worker = ledger.Worker(uid=2101, runner_id=78, pid=12345, start_ticks=987654,
+                               boot_id="12345678-1234-4234-8234-123456789abc")
+        policy = {
+            "custodian_ref": "synthetic-custodian-reference",
+            "storage_ref": "synthetic-private-store-reference",
+            "approval_ref": "synthetic-policy-reference-not-operating-acceptance",
+            "retention_seconds": 3600,
+            "max_lease_seconds": 1800,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            bank = Path(directory).resolve() / "ledger"
+            bank.mkdir(mode=0o700)
+            ledger.Ledger.initialize(bank, owner_uid=os.getuid(), clock=lambda: now)
+            actual_ledger = ledger.Ledger
+            with (
+                mock.patch.object(
+                    run_factory.installation, "_open_directory",
+                    side_effect=lambda path: os.open(
+                        path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))),
+                mock.patch.object(
+                    run_factory.ledger, "Ledger",
+                    side_effect=lambda path, clock=time.time: actual_ledger(
+                        path, owner_uid=os.getuid(), clock=clock)),
+            ):
+                # The prepare boundary sees the new, still-empty C56 bank.
+                run_factory._require_fifty_fifth_successor_bank(
+                    str(bank), failed["origin"]["bank"], successor)
+                with actual_ledger(bank, owner_uid=os.getuid(), clock=lambda: now) as store:
+                    policy_sha = store.archive_policy(policy)
+                    challenge = store.challenge(worker)
+                    identity = Identity(
+                        run_id=successor["run_id"], job_id=902, check_run_id=731,
+                        runner_id=worker.runner_id, service_uid=worker.uid,
+                        caller_sha=successor["source_sha"],
+                        reusable_sha=successor["reusable_sha"], valid_until=now + 300,
+                        token_id_sha256="d" * 64, audience=challenge["audience"])
+                    store.prepare(challenge["nonce"], worker, identity,
+                                  policy_sha256=policy_sha, cell_sha256="e" * 64,
+                                  deadline=now + 120)
+                # Configuration and observer origin revalidation both see the
+                # exact authorized C56 lease and its Ledger-validated token.
+                for _ in ("configuration", "observer"):
+                    run_factory._require_fifty_fifth_successor_bank(
+                        str(bank), failed["origin"]["bank"], successor)
+                historical = dict(successor, source_sha=operating_cells.FIFTY_FIFTH_MAIN)
+                with self.assertRaisesRegex(Denied, "continuation-original-or-unknown-lease"):
+                    run_factory._require_fifty_fifth_successor_bank(
+                        str(bank), failed["origin"]["bank"], historical)
 
     def test_valid_closed_record_archive_and_catalogue_chain_are_revalidated(self):
         failed = _failed_delivery()
@@ -425,7 +483,7 @@ class Schema55RuntimeTests(unittest.TestCase):
         with ExitStack() as stack:
             stack.enter_context(_published(failed))
             empty = stack.enter_context(mock.patch.object(
-                run_factory, "_require_fifty_fifth_empty_successor_bank"))
+                run_factory, "_require_fifty_fifth_successor_bank"))
             stack.enter_context(mock.patch.object(run_factory, "load_bootstrap", return_value=old))
             stack.enter_context(mock.patch.object(
                 run_factory, "_continuation_receipt",
@@ -460,7 +518,7 @@ class Schema55RuntimeTests(unittest.TestCase):
                 failed, previous, successor_bank, successor)
 
         self.assertIsInstance(result, run_factory._BoundSuccessor)
-        empty.assert_called_once_with(successor_bank, failed["origin"]["bank"])
+        empty.assert_called_once_with(successor_bank, failed["origin"]["bank"], successor)
         self.assertEqual(verifier.call_args_list, [
             mock.call(archive, manifest, failed["private_archive"]["manifest_sha256"]),
             mock.call(reconciliation_archive, reconciliation_manifest,
@@ -504,7 +562,7 @@ class Schema55RuntimeTests(unittest.TestCase):
             mock.patch.object(run_factory, "_revalidate_fifty_second_prelease"),
             mock.patch.object(run_factory, "_revalidate_fifty_first_prelease"),
             mock.patch.object(run_factory, "_revalidate_fiftieth_prelease",
-                              return_value=historical),
+                              return_value=historical) as c50,
             mock.patch.object(run_factory, "_revalidate_forty_eighth_prelease",
                               side_effect=EndOfRelevantChain) as c48,
             self.assertRaises(EndOfRelevantChain),
@@ -512,6 +570,8 @@ class Schema55RuntimeTests(unittest.TestCase):
             run_factory._continuation_origin_observations(
                 SimpleNamespace(value={"ledger_path": "/private/c56/ledger"}),
                 ({"schema": 55, "successor": successor}, receipt54, {}, None))
+        c50.assert_called_once_with(
+            receipt50, "/private/c56/ledger", successor, current_successor=current)
         c48.assert_called_once_with(
             receipt48, "/private/c56/ledger", successor, current_successor=current)
 

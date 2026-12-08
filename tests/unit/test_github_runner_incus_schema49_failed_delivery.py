@@ -274,7 +274,8 @@ class Schema49RuntimeTests(unittest.TestCase):
                 failed, previous, "/private/new-ledger", _descriptor(failed)["successor"])
         entries.assert_not_called()
 
-    def _exercise_archive_revalidation(self, manifest, expected_error=None):
+    def _exercise_archive_revalidation(self, manifest, expected_error=None,
+                                       current_successor=None):
         failed = _failed_delivery()
         previous = {"schema": 48}
         successor = _descriptor(failed)["successor"]
@@ -409,11 +410,13 @@ class Schema49RuntimeTests(unittest.TestCase):
                 run_factory, "_revalidate_forty_ninth_absence"))
             if expected_error is None:
                 result = run_factory._revalidate_forty_ninth_failed_delivery(
-                    failed, previous, successor_bank, successor)
+                    failed, previous, successor_bank, successor,
+                    current_successor=current_successor)
             else:
                 with self.assertRaisesRegex(Denied, expected_error):
                     run_factory._revalidate_forty_ninth_failed_delivery(
-                        failed, previous, successor_bank, successor)
+                        failed, previous, successor_bank, successor,
+                        current_successor=current_successor)
                 result = None
 
         self.assertEqual(record, original_record)
@@ -429,6 +432,30 @@ class Schema49RuntimeTests(unittest.TestCase):
         verifier.assert_called_once_with(
             archive, manifest, _failed_delivery()["private_archive"]["manifest_sha256"])
         absence.assert_called_once()
+
+    def test_current_successor_survives_complete_c49_archive_revalidation(self):
+        manifest = {
+            "kind": "custody-failure",
+            "lease_id": operating_cells.FORTY_NINTH_LEASE,
+        }
+        current_gate = run_factory._RetainedHostGate(
+            canonical_record=ledger.canonical({"closed": "c55"}),
+            source_identity=(55, "c" * 40, "d" * 40),
+            lease_id="e" * 32,
+            host_ifindex=73,
+        )
+        current = run_factory._BoundSuccessor(
+            ledger.canonical({
+                "run_id": 56,
+                "source_sha": "f" * 40,
+                "reusable_sha": "1" * 40,
+            }),
+            current_gate,
+        )
+        result, _, absence, _ = self._exercise_archive_revalidation(
+            manifest, current_successor=current)
+        self.assertIs(result, current)
+        self.assertIs(absence.call_args.kwargs["current_successor"], current)
 
     def test_tampered_private_archive_is_rejected_before_absence_acceptance(self):
         manifest = {
@@ -487,6 +514,20 @@ class Schema49RuntimeTests(unittest.TestCase):
 
     def test_double_absence_keeps_c49_fence_storage_slice_and_record_immutable(self):
         owner, config, record, bound = self._absence_inputs()
+        current_gate = run_factory._RetainedHostGate(
+            canonical_record=ledger.canonical({"closed": "c55"}),
+            source_identity=(55, "c" * 40, "d" * 40),
+            lease_id="e" * 32,
+            host_ifindex=73,
+        )
+        current = run_factory._BoundSuccessor(
+            ledger.canonical({
+                "run_id": 56,
+                "source_sha": "f" * 40,
+                "reusable_sha": "1" * 40,
+            }),
+            current_gate,
+        )
         original_record = deepcopy(record)
         admin = mock.Mock(); admin.pool_volumes.return_value = []
         cleanup = mock.Mock()
@@ -504,13 +545,14 @@ class Schema49RuntimeTests(unittest.TestCase):
             mock.patch.object(engine_executor, "_slice_inactive") as inactive,
         ):
             run_factory._revalidate_forty_ninth_absence(
-                config, object(), "selector", object(), record, "/new/ledger", bound)
+                config, object(), "selector", object(), record, "/new/ledger", bound,
+                current_successor=current)
         self.assertEqual(record, original_record)
         self.assertEqual(cleanup.readback.call_count, 6)
         self.assertEqual(removed.call_count, 2)
         self.assertEqual(fence.call_count, 2)
         for call in fence.call_args_list:
-            self.assertIs(call.args[3], bound)
+            self.assertIs(call.args[3], current)
             self.assertEqual(call.kwargs["original_lease"], operating_cells.FORTY_NINTH_LEASE)
         self.assertEqual(storage.call_count, 2)
         self.assertEqual(inactive.call_count, 2)
