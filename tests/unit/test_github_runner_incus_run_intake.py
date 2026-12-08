@@ -5,6 +5,7 @@ removed before calls, demonstrating that the new memory path needs no file.
 The separate intake-ticket/native dispatcher integration is not modeled as PASS.
 """
 from dataclasses import asdict, replace
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -16,10 +17,12 @@ from unittest import mock
 
 import test_github_runner_incus_generation_acquisition as transport
 import test_github_runner_incus_generation_publisher as archives
+import test_github_runner_incus_collector as collector_fixtures
 
 FILES = Path(__file__).resolve().parents[2] / "roles/github_runner/files"
 sys.path.insert(0, str(FILES))
-from incus_lease_issuer import generation_acquisition as acquisition, identity, ledger, run_intake as intake
+from incus_lease_issuer import (collector, generation_acquisition as acquisition, identity, installation, kernel,
+                                ledger, run_intake as intake, service)
 from incus_lease_issuer.identity import Denied
 
 
@@ -330,6 +333,37 @@ class RootStageTests(unittest.TestCase):
         self.native_calls += 1
         return self.worker, self.who, 240
 
+    def collector_post_download(self, closures):
+        fixture = collector_fixtures.CollectorCompositionTests(methodName="runTest")
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+
+        class Socket:
+            def fileno(self):
+                return 123
+
+        def verify(*_):
+            with ExitStack() as stack:
+                stack.enter_context(mock.patch.object(collector.os, "geteuid", return_value=0))
+                stack.enter_context(mock.patch.object(collector, "_controls", return_value={}))
+                stack.enter_context(mock.patch.object(service, "read_service", return_value=fixture.service))
+                stack.enter_context(mock.patch.object(installation, "verify_installation", return_value=fixture.proof))
+                stack.enter_context(mock.patch.object(kernel, "read_peer", return_value=fixture.peer))
+                stack.enter_context(mock.patch.object(kernel, "read_boot_id",
+                                                      return_value=collector_fixtures.lineage_fixtures.BOOT))
+                stack.enter_context(mock.patch.object(kernel, "read_chain", return_value=fixture.fixture.snapshots))
+                stack.enter_context(mock.patch.object(collector.time, "monotonic", return_value=10))
+                observed = stack.enter_context(mock.patch.object(
+                    collector, "_joined_closures", side_effect=closures))
+                sock = Socket()
+                first, token = collector.begin_worker_acquisition(
+                    sock, fixture.policy, finish_maps_retry_until=12)
+                self.assertEqual(collector.finish_worker_acquisition(token, sock, fixture.policy), first)
+                self.assertEqual(observed.call_count, len(closures))
+            return self.ticket()
+
+        return verify
+
     def stage(self, ticket=None, *, expected_receipt_sha256=None):
         with mock.patch.object(intake.admission, "require_intake_native", create=True,
                                side_effect=self.ticket if ticket is None else ticket), \
@@ -390,11 +424,30 @@ class RootStageTests(unittest.TestCase):
 
     def test_full_gate_is_required_after_sealed_archive_readback(self):
         current = (self.worker, self.who, 240)
-        with mock.patch.object(intake.admission, "require_intake_reader", side_effect=self.ticket):
+        with mock.patch.object(intake.admission, "require_intake_reader", side_effect=self.ticket), \
+             mock.patch.object(intake.admission, "require_intake_post_download_reader", side_effect=self.ticket):
             with self.assertRaisesRegex(Denied, "^intake-stage-held$"):
                 self.stage(ticket=[current, current, Denied("final historical resource state changed")])
         directory, = self.root.iterdir()
         self.assertEqual(set(self.stamps(directory)), intake.INVENTORY)
+        self.assertEqual(self.downloads(), 1)
+
+    def test_post_download_collector_stabilizes_before_sealing_real_archives(self):
+        closures = [("begin",), ("begin",), ("first-final",), ("stable-final",), ("stable-final",)]
+        with mock.patch.object(intake.admission, "require_intake_post_download_reader",
+                               side_effect=self.collector_post_download(closures)):
+            result = self.stage()
+        self.assertEqual(set(self.stamps(result.directory)), intake.INVENTORY)
+        self.assertEqual(self.downloads(), 1)
+
+    def test_post_download_collector_continuing_drift_remains_unsealed(self):
+        closures = [("begin",), ("begin",), ("first-final",), ("changed",), ("still-changing",)]
+        with mock.patch.object(intake.admission, "require_intake_post_download_reader",
+                               side_effect=self.collector_post_download(closures)):
+            with self.assertRaisesRegex(Denied, "^intake-stage-held$"):
+                self.stage()
+        directory, = self.root.iterdir()
+        self.assertEqual(set(self.stamps(directory)), intake.INVENTORY - {"sealed.json"})
         self.assertEqual(self.downloads(), 1)
 
     def test_partial_original_intent_holds_without_second_acquisition_or_repair(self):

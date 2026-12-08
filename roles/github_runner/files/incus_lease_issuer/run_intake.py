@@ -150,7 +150,8 @@ def acquire_run_snapshot(proof, connected_socket, selected, token, api_token, *,
             request.max_archive_bytes, request.max_tree_entries, request.max_file_bytes, remaining)
         proven = _acquire_memory(request, api_token, artifact_fd=artifact_fd,
                                  source_fd=source_fd, controller_fd=controller_fd, _absolute_deadline=deadline)
-        again = admission.require_intake_reader(proof, connected_socket, selected, token, api_token)
+        again = admission.require_intake_post_download_reader(
+            proof, connected_socket, selected, token, api_token)
         require(again[0] == worker and again[1] == who, "intake-native-drift")
         snapshot = _validate_archives(proven, artifact_fd=artifact_fd,
                                       source_fd=source_fd, controller_fd=controller_fd)
@@ -192,7 +193,8 @@ def _acquire_prepared_run_snapshot(proof, connected_socket, selected, token, api
         proven = _acquire_memory(prepared, api_token, artifact_fd=artifact_fd,
                                  source_fd=source_fd, controller_fd=controller_fd,
                                  _absolute_deadline=deadline)
-        again = admission.require_intake_reader(proof, connected_socket, selected, token, api_token)
+        again = admission.require_intake_post_download_reader(
+            proof, connected_socket, selected, token, api_token)
         require(again[0] == worker and again[1] == who, "intake-native-drift")
         snapshot = _validate_archives(proven, artifact_fd=artifact_fd,
                                       source_fd=source_fd, controller_fd=controller_fd)

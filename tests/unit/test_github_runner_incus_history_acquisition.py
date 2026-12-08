@@ -550,6 +550,9 @@ class HistoryAcquisitionTests(unittest.TestCase):
             self.assert_fiftieth_preintake_native_families(through_c46)
         with self.subTest(schema=51):
             self.assert_fifty_first_sealed_intake_native_families(through_c46)
+        with self.subTest(schema=52):
+            self.assert_fifty_first_sealed_intake_native_families(
+                through_c46, fifty_second=True)
 
     def assert_forty_seventh_failed_delivery_native_family(self, phases):
         receipt = self.receipt
@@ -724,13 +727,14 @@ class HistoryAcquisitionTests(unittest.TestCase):
                     f._continuation_native_histories(self.get, descriptor, receipt50)
                 validator.return_value = expected
 
-    def assert_fifty_first_sealed_intake_native_families(self, phases):
+    def assert_fifty_first_sealed_intake_native_families(self, phases, *, fifty_second=False):
         receipt = self.receipt
         failed47 = {"native_forty_seventh": {"fixture": "forty_seventh"}}
         current48 = {"fixture": "forty_eighth"}
         failed49 = {"native_forty_ninth": {"fixture": "forty_ninth"}}
         current50 = {"fixture": "fiftieth"}
         current51 = {"fixture": "fifty_first"}
+        current52 = {"fixture": "fifty_second"}
         with ExitStack() as stack:
             legacy = self.wrapped(stack)
             checks = {}
@@ -755,7 +759,11 @@ class HistoryAcquisitionTests(unittest.TestCase):
                 "previous_qualification": receipt50,
                 "native_fifty_first": current51,
             }
-            validators = (
+            receipt52 = {
+                "previous_qualification": receipt51,
+                "native_fifty_second": current52,
+            }
+            validators = [
                 stack.enter_context(patch.object(
                     f, "_continuation_forty_seventh_native",
                     return_value=failed47["native_forty_seventh"])),
@@ -768,17 +776,24 @@ class HistoryAcquisitionTests(unittest.TestCase):
                     f, "_continuation_fiftieth_native", return_value=current50)),
                 stack.enter_context(patch.object(
                     f, "_continuation_fifty_first_native", return_value=current51)),
-            )
-            descriptor = {"schema": 51}
-            f._continuation_native_histories(self.get, descriptor, receipt51)
+            ]
+            if fifty_second:
+                validators.append(stack.enter_context(patch.object(
+                    f, "_continuation_fifty_second_native", return_value=current52)))
+            descriptor = {"schema": 52 if fifty_second else 51}
+            f._continuation_native_histories(
+                self.get, descriptor, receipt52 if fifty_second else receipt51)
             self.assertCountEqual(legacy["finished"], NAMES)
             for check in checks.values():
                 check.assert_called_once_with(self.get)
             for validator in validators:
                 validator.assert_called_once_with(self.get)
             validators[-1].return_value = {"fixture": "different"}
-            with self.assertRaisesRegex(Denied, "continuation-fifty-first-native-drift"):
-                f._continuation_native_histories(self.get, descriptor, receipt51)
+            reason = ("continuation-fifty-second-native-drift" if fifty_second
+                      else "continuation-fifty-first-native-drift")
+            with self.assertRaisesRegex(Denied, reason):
+                f._continuation_native_histories(
+                    self.get, descriptor, receipt52 if fifty_second else receipt51)
 
     def assert_continuation_native_family_drift_rejected(self, schema, phases, *, check_all_drift=False):
         receipt = self.receipt

@@ -164,7 +164,7 @@ def load_bootstrap(path, expected_sha256, *, heartbeat=False):
                         runtime["initial_transition_timeout_seconds"])
     runtime_rpc._validate_early_renewal(runtime)
     continuation = value.get("operating_continuation")
-    if type(continuation) is dict and continuation.get("schema") in {25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51}:
+    if type(continuation) is dict and continuation.get("schema") in {25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52}:
         require(runtime.get("renewal_lead_seconds") == runtime_rpc.EARLY_RENEWAL_LEAD_SECONDS,
                 "bootstrap-twenty-fifth-renewal-policy")
     require(type(runtime["capture"]) is dict, "bootstrap-runtime-capture")
@@ -312,7 +312,10 @@ def _continuation_receipt(value):
     receipt = identity.decode_json(raw)
     require(raw == ledger.canonical(receipt), "continuation-qualification-canonical")
     require(type(receipt) is dict, "continuation-qualification-object")
-    if descriptor["schema"] == 51 or receipt.get("schema") == 51:
+    if descriptor["schema"] == 52 or receipt.get("schema") == 52:
+        require(descriptor["schema"] == receipt.get("schema") == 52,
+                "continuation-fifty-second-receipt-kind")
+    elif descriptor["schema"] == 51 or receipt.get("schema") == 51:
         require(descriptor["schema"] == receipt.get("schema") == 51,
                 "continuation-fifty-first-receipt-kind")
     elif descriptor["schema"] == 50 or receipt.get("schema") == 50:
@@ -983,6 +986,7 @@ def _continuation_origin_observations(bootstrap, qualified):
     schema = descriptor["schema"]
     previous_bank = None
     retirement = None
+    fifty_second_catalogues = None
     fifty_first_catalogues = None
     fiftieth_catalogues = None
     forty_ninth_catalogues = None
@@ -1020,6 +1024,11 @@ def _continuation_origin_observations(bootstrap, qualified):
     twelfth_catalogues = None
     raw_successor = descriptor["successor"]
     successor = raw_successor
+    if schema == 52:
+        _revalidate_fifty_second_prelease(receipt, bootstrap.value["ledger_path"])
+        fifty_second_catalogues = receipt["retirement"]["catalogues"]
+        receipt = receipt["previous_qualification"]
+        schema = 51
     if schema == 51:
         _revalidate_fifty_first_prelease(receipt, bootstrap.value["ledger_path"])
         fifty_first_catalogues = receipt["catalogues"]
@@ -1274,7 +1283,7 @@ def _continuation_origin_observations(bootstrap, qualified):
         previous_bank, receipt = _continuation_origin_c10(receipt, bootstrap.value["ledger_path"])
     if schema in {9, 10, 11}:
         _continuation_origin_c9(receipt, bootstrap.value["ledger_path"], successor)
-        retired = (fifty_first_catalogues or fiftieth_catalogues or forty_ninth_catalogues or forty_eighth_catalogues or forty_seventh_catalogues or forty_fifth_catalogues or forty_fourth_catalogues or forty_third_catalogues or forty_second_catalogues or forty_first_catalogues or fortieth_catalogues or thirty_ninth_catalogues or thirty_eighth_catalogues or thirty_sixth_catalogues
+        retired = (fifty_second_catalogues or fifty_first_catalogues or fiftieth_catalogues or forty_ninth_catalogues or forty_eighth_catalogues or forty_seventh_catalogues or forty_fifth_catalogues or forty_fourth_catalogues or forty_third_catalogues or forty_second_catalogues or forty_first_catalogues or fortieth_catalogues or thirty_ninth_catalogues or thirty_eighth_catalogues or thirty_sixth_catalogues
                    or thirty_fourth_catalogues or thirty_third_catalogues or thirty_second_catalogues or thirty_first_catalogues or thirtieth_catalogues
                    or twenty_ninth_catalogues or twenty_eighth_catalogues
                    or twenty_sixth_catalogues or twenty_fifth_catalogues
@@ -3204,6 +3213,56 @@ def _revalidate_fifty_first_prelease(receipt, successor_bank):
         operating_cells.FIFTY_FIRST_CHECKS[0], "continuation-fifty-first")
 
 
+def _revalidate_fifty_second_prelease(receipt, successor_bank):
+    """Keep C52's exact unsealed intake prefix outside the next run."""
+    retired = receipt["retirement"]
+    previous = {
+        "previous_bootstrap": retired["original_bootstrap"],
+        "previous_bank": retired["original_bank"],
+        "previous_qualification": receipt["previous_qualification"],
+    }
+    _revalidate_prelease_origin(
+        previous, successor_bank, 51, operating_cells.FIFTY_SECOND_RUN,
+        operating_cells.FIFTY_SECOND_MAIN, "continuation-fifty-second")
+    _revalidate_fifty_second_intake_prefix(retired["intake_prefix"])
+
+
+def _revalidate_fifty_second_intake_prefix(prefix):
+    """Re-read C52's four-file prefix without sealing, adopting or deleting it."""
+    path = Path(run_intake.ROOT) / prefix["name"]
+    fd = installation._open_directory(str(path))
+    try:
+        stamp = run_intake._directory_identity(fd)
+        intent, digest, intent_stamp = run_intake._read_at(fd, "intent.json")
+        require(stamp[:2] == (prefix["device"], prefix["inode"])
+                and digest == prefix["intent_sha256"]
+                and run_intake._entries(fd) == run_intake.INVENTORY - {"sealed.json"},
+                "continuation-fifty-second-unsealed-intake")
+        binding, job = intent["binding"], intent["original_job"]
+        require(intent["schema"] == binding["schema"] == 1
+                and ledger.digest(binding) == prefix["name"]
+                and binding["source"] == {
+                    "repository": SOURCE, "repository_id": 1103407173,
+                    "commit_sha": operating_cells.FIFTY_SECOND_MAIN,
+                }
+                and binding["controller"] == {
+                    "repository": VALIDATION, "repository_id": 1269461997,
+                    "commit_sha": operating_cells.FIFTY_SECOND_REUSABLE,
+                }
+                and binding["artifact"]["run_id"] == job["run_id"] == operating_cells.FIFTY_SECOND_RUN
+                and binding["artifact"]["head_sha"] == operating_cells.FIFTY_SECOND_MAIN
+                and binding["artifact"]["run_attempt"] == 1
+                and job["job_id"] == job["check_run_id"] == operating_cells.FIFTY_SECOND_CHECKS[0],
+                "continuation-fifty-second-original-job")
+        require(_fifth_retired_entry(path) == prefix["inventory_sha256"]
+                and run_intake._read_at(fd, "intent.json")[1:] == (digest, intent_stamp)
+                and run_intake._entries(fd) == run_intake.INVENTORY - {"sealed.json"}
+                and run_intake._directory_identity(fd) == stamp,
+                "continuation-fifty-second-original-intake-drift")
+    finally:
+        os.close(fd)
+
+
 def _revalidate_twentieth_prelease(receipt, successor_bank):
     _revalidate_sealed_intake_only_prelease(
         receipt, successor_bank, 19, operating_cells.TWENTIETH_RUN, operating_cells.TWENTIETH_MAIN,
@@ -3359,6 +3418,10 @@ def _revalidate_thirtieth_intake_prefix(prefix):
 def _continuation_native_histories(get, descriptor, receipt, *, allow_resume=None):
     """Join independent reads with two retries per worker and four overall."""
     generation = descriptor["schema"]
+    fifty_second = receipt if generation == 52 else None
+    if fifty_second is not None:
+        receipt = fifty_second["previous_qualification"]
+        generation = 51
     fifty_first = receipt if generation == 51 else None
     if fifty_first is not None:
         receipt = fifty_first["previous_qualification"]
@@ -3686,6 +3749,9 @@ def _continuation_native_histories(get, descriptor, receipt, *, allow_resume=Non
     if fifty_first is not None:
         families.append((_continuation_fifty_first_native, {}, fifty_first["native_fifty_first"],
                          "continuation-fifty-first-native-drift"))
+    if fifty_second is not None:
+        families.append((_continuation_fifty_second_native, {}, fifty_second["native_fifty_second"],
+                         "continuation-fifty-second-native-drift"))
     retry_lock = threading.Lock()
     retry_workers = {}
     retry_total = 0
@@ -3729,23 +3795,27 @@ def _continuation_native_histories(get, descriptor, receipt, *, allow_resume=Non
 
 @identity._diagnostic_step("native-current")
 def _native(connected, selected, nonce, token, api_token, *, check_origin=True, check_host_resources=True,
-            history_resume_until=None, maps_retry_until=None):
+            history_resume_until=None, maps_retry_until=None, finish_maps_retry_until=None):
     admission._secret(token); admission._secret(api_token)
     resumed = False
     controls = _controls(selected.bootstrap)
     admission._socket(connected)
-    if maps_retry_until is None:
+    if maps_retry_until is None and finish_maps_retry_until is None:
         worker, acquisition = collector.begin_worker_acquisition(connected, selected.bootstrap.collector)
-    else:
+    elif finish_maps_retry_until is None:
         worker, acquisition = collector.begin_worker_acquisition(
             connected, selected.bootstrap.collector, maps_retry_until=maps_retry_until)
+    else:
+        worker, acquisition = collector.begin_worker_acquisition(
+            connected, selected.bootstrap.collector,
+            finish_maps_retry_until=finish_maps_retry_until)
     try:
         require(type(worker) is ledger.Worker, "bootstrap-native-worker")
         worker.validate()
         base = selected.bootstrap.value["source_identity"]
         require(worker.runner_id == base["runner_id"] and worker.uid == base["service_uid"], "bootstrap-native-worker")
         continuation = selected.bootstrap.value.get("operating_continuation") or {}
-        queue_deadline = history_resume_until if continuation.get("schema") in {35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51} else None
+        queue_deadline = history_resume_until if continuation.get("schema") in {35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52} else None
         who, workflow = identity.verify_github_workflow_assignment(token, selected.identity, audience=ledger.AUDIENCE + nonce,
             peer_uid=worker.uid, access_token=api_token, clock=time.time, queued_parent_retry_until=queue_deadline)
         reader = identity.HTTPSReader()
@@ -3857,7 +3927,7 @@ def verify_bootstrap_native(connected, bootstrap, selector, nonce, token, api_to
         # observer also starts with private reads, then checks the full host
         # after catalogue resolution and again before returning a receipt.
         continuation = bootstrap.value.get("operating_continuation") or {}
-        private_observation = purpose == "observer" and continuation.get("schema") in {39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51}
+        private_observation = purpose == "observer" and continuation.get("schema") in {39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52}
         worker, who, controls, started = _native(connected, selected, nonce, token, api_token,
             check_host_resources=not (split_intake or private_observation), history_resume_until=challenge["expires_at"])
         require(worker == before, "bootstrap-native-drift")
@@ -3879,11 +3949,13 @@ def require_bootstrap_native(proof, connected, selected, token, api_token, *, re
                                      resample_maps=resample_maps)
 
 
-def require_bootstrap_intake_reader(proof, connected, selected, token, api_token):
+def require_bootstrap_intake_reader(proof, connected, selected, token, api_token, *, resample_finish_maps=False):
     """Revalidate the current job while reading or validating private intake bytes."""
     require(type(proof) is BootstrapNativeProof and proof.policy.purpose == "execution",
             "bootstrap-native-proof")
-    return _require_bootstrap_native(proof, connected, selected, token, api_token, check_host_resources=False)
+    return _require_bootstrap_native(proof, connected, selected, token, api_token,
+                                     check_host_resources=False,
+                                     resample_finish_maps=resample_finish_maps)
 
 
 def require_bootstrap_observer_reader(proof, connected, selected, token, api_token):
@@ -3894,7 +3966,8 @@ def require_bootstrap_observer_reader(proof, connected, selected, token, api_tok
 
 
 @identity._diagnostic_step("bootstrap-final-native")
-def _require_bootstrap_native(proof, connected, selected, token, api_token, *, check_host_resources, resample_maps=False):
+def _require_bootstrap_native(proof, connected, selected, token, api_token, *, check_host_resources,
+                              resample_maps=False, resample_finish_maps=False):
     _root()
     try:
         require(type(proof) is BootstrapNativeProof, "bootstrap-native-proof")
@@ -3906,11 +3979,14 @@ def _require_bootstrap_native(proof, connected, selected, token, api_token, *, c
         require(ledger.digest(_challenge(selected, proof.nonce, proof.worker, proof.snapshot_receipt_sha256))
                 == proof.challenge_sha256,
                 "bootstrap-challenge-drift")
-        require(not resample_maps or check_host_resources and selected.purpose == "execution",
+        require(not (resample_maps and resample_finish_maps)
+                and (not (resample_maps or resample_finish_maps)
+                     or selected.purpose == "execution"),
                 "bootstrap-configuration-purpose")
         worker, who, controls, started = _native(connected, selected, proof.nonce, token, api_token,
             check_origin=False, check_host_resources=check_host_resources,
-            maps_retry_until=proof.expires_monotonic if resample_maps else None)
+            maps_retry_until=proof.expires_monotonic if resample_maps else None,
+            finish_maps_retry_until=proof.expires_monotonic if resample_finish_maps else None)
         require((worker, who, controls, started) == (proof.worker, proof.identity, proof.controls_sha256, proof.job_started_at),
                 "bootstrap-native-drift")
         remaining = min(600, int(proof.expires_monotonic - time.monotonic()), who.valid_until - int(time.time()) - 31)
@@ -4147,7 +4223,7 @@ def _current_configuration_catalogue(bootstrap, root, *, check_origin_before_rea
                 failed, receipt)["native_run_configuration_catalogue"]
         elif descriptor["schema"] == 10:
             retired = receipt["previous_qualification"]["retirement"]["catalogues"]["native_run_configuration_catalogue"]
-        elif descriptor["schema"] in {5, 6, 9, 11, 12, 13, 14, 15, 17, 18, 19, 21, 22, 23, 24, 25, 26, 28, 29, 30, 31, 33, 34, 35, 36, 37, 38, 40, 41, 42, 43, 44, 45, 50}:
+        elif descriptor["schema"] in {5, 6, 9, 11, 12, 13, 14, 15, 17, 18, 19, 21, 22, 23, 24, 25, 26, 28, 29, 30, 31, 33, 34, 35, 36, 37, 38, 40, 41, 42, 43, 44, 45, 50, 52}:
             retired = receipt["retirement"]["catalogues"]["native_run_configuration_catalogue"]
         elif descriptor["schema"] == 27:
             retired = receipt["previous_qualification"]["retirement"]["catalogues"]["native_run_configuration_catalogue"]
@@ -4202,7 +4278,7 @@ def _find_existing_configuration(bootstrap, selector, observer_proof, *, purpose
         found = []
         who = observer_proof.identity
         continuation = bootstrap.value.get("operating_continuation") or {}
-        private_observation = purpose == "observer" and continuation.get("schema") in {39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51}
+        private_observation = purpose == "observer" and continuation.get("schema") in {39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52}
         for result, receipt in _current_configuration_catalogue(bootstrap, root,
                 check_origin_before_read=not private_observation):
             row = receipt["invocation"]
@@ -5292,3 +5368,9 @@ def _continuation_fifty_first_native(get):
     return _terminal_family(get, operating_cells.FIFTY_FIRST_RUN,
                             operating_cells.FIFTY_FIRST_CHECKS,
                             operating_cells.fifty_first_native_projection)
+
+
+def _continuation_fifty_second_native(get):
+    return _terminal_family(get, operating_cells.FIFTY_SECOND_RUN,
+                            operating_cells.FIFTY_SECOND_CHECKS,
+                            operating_cells.fifty_second_native_projection)

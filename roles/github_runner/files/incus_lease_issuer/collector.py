@@ -690,11 +690,18 @@ def _worker_bracket(connected_unix_socket, policy, proof=None, *, maps_retry_unt
         raise Denied("collector-acquisition-denied") from None
 
 
-def begin_worker_acquisition(connected_unix_socket, policy, *, maps_retry_until=None):
+def begin_worker_acquisition(connected_unix_socket, policy, *, maps_retry_until=None,
+                             finish_maps_retry_until=None):
+    # One acquisition may stabilize mappings at one boundary only. Existing
+    # callers use the initial boundary; the split-intake post-download reader
+    # uses the final boundary that failed in C52.
+    require(maps_retry_until is None or finish_maps_retry_until is None,
+            "collector-maps-retry-boundary")
     binding, proof = _worker_bracket(connected_unix_socket, policy, maps_retry_until=maps_retry_until)
     token = _WorkerAcquisition()
     state = (weakref.ref(connected_unix_socket), connected_unix_socket.fileno(),
-             os.getpid(), threading.get_ident(), policy, binding, proof)
+             os.getpid(), threading.get_ident(), policy, binding, proof,
+             finish_maps_retry_until)
     with _ACQUISITION_GUARD:
         _ACQUISITIONS[token] = state
     return binding, token
@@ -713,11 +720,13 @@ def finish_worker_acquisition(token, connected_unix_socket, policy):
         with _ACQUISITION_GUARD:
             state = _ACQUISITIONS.pop(token, None)
         require(state is not None, "collector-provisional-proof")
-        connected, fd, pid, thread, original_policy, first, proof = state
+        connected, fd, pid, thread, original_policy, first, proof, finish_maps_retry_until = state
         require(connected() is connected_unix_socket and fd == connected_unix_socket.fileno()
                 and pid == os.getpid() and thread == threading.get_ident()
                 and policy == original_policy, "collector-provisional-binding")
-        final, _ = _worker_bracket(connected_unix_socket, policy, proof)
+        final, _ = _worker_bracket(
+            connected_unix_socket, policy, proof,
+            maps_retry_until=finish_maps_retry_until)
         final_proof = installation.verify_installation(policy.service.installation)
         require(final_proof == proof and final == first, "collector-trust-changed")
         return final

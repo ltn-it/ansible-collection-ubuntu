@@ -376,6 +376,17 @@ def require_intake_reader(proof, connected_socket, selected, token, api_token):
     return require_intake_native(proof, connected_socket, selected, token, api_token)
 
 
+def require_intake_post_download_reader(proof, connected_socket, selected, token, api_token):
+    """Revalidate after archive IO with one bounded mapping resample."""
+    from . import run_factory
+
+    if type(proof) is run_factory.BootstrapNativeProof:
+        return run_factory.require_bootstrap_intake_reader(
+            proof, connected_socket, selected, token, api_token,
+            resample_finish_maps=True)
+    return require_intake_native(proof, connected_socket, selected, token, api_token)
+
+
 def require_intake_seal_native(proof, connected_socket, selected, token, api_token):
     """Revalidate before sealing private archives, within the existing proof."""
     from . import run_factory

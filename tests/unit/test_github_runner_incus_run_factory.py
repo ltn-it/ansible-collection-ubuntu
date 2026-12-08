@@ -396,8 +396,11 @@ class RootBootstrapTests(unittest.TestCase):
         self.native.job.update(id=906, check_run_url=identity.API + "/repos/" + crypto.REPOSITORY + "/check-runs/735")
         challenge = factory.challenge_bootstrap(self.server, self.bootstrap, self.selector)
         self.native.claims["aud"] = challenge["audience"]
-        observer = factory.verify_bootstrap_native(self.server, self.bootstrap, self.selector, challenge["nonce"],
-            self.native.token(), "synthetic-job-token", purpose="observer")
+        with mock.patch.object(collector, "begin_worker_acquisition",
+                               wraps=collector.begin_worker_acquisition) as begin:
+            observer = factory.verify_bootstrap_native(self.server, self.bootstrap, self.selector, challenge["nonce"],
+                self.native.token(), "synthetic-job-token", purpose="observer")
+        begin.assert_called_once_with(self.server, self.bootstrap.collector)
         self.assertEqual(observer.policy.custody_policy_sha256, post_engine)
 
     def test_real_signature_socket_nonce_ledger_and_opaque_proof_without_fake_cell(self):
@@ -421,6 +424,28 @@ class RootBootstrapTests(unittest.TestCase):
                 token, "synthetic-job-token")
         begin.assert_called_once_with(self.server, self.bootstrap.collector,
                                       maps_retry_until=proof.expires_monotonic)
+        self.assertEqual((worker, who), (proof.worker, proof.identity))
+
+    def test_initial_execution_acquisition_remains_strict(self):
+        with mock.patch.object(collector, "begin_worker_acquisition",
+                               wraps=collector.begin_worker_acquisition) as begin:
+            self.mint()
+        begin.assert_called_once_with(self.server, self.bootstrap.collector)
+
+    def test_post_download_reader_resamples_but_ordinary_reader_remains_strict(self):
+        proof, token = self.mint()
+        with mock.patch.object(collector, "begin_worker_acquisition",
+                               wraps=collector.begin_worker_acquisition) as begin:
+            worker, who, _ = admission.require_intake_reader(
+                proof, self.server, proof.policy, token, "synthetic-job-token")
+        begin.assert_called_once_with(self.server, self.bootstrap.collector)
+        self.assertEqual((worker, who), (proof.worker, proof.identity))
+        with mock.patch.object(collector, "begin_worker_acquisition",
+                               wraps=collector.begin_worker_acquisition) as begin:
+            worker, who, _ = admission.require_intake_post_download_reader(
+                proof, self.server, proof.policy, token, "synthetic-job-token")
+        begin.assert_called_once_with(self.server, self.bootstrap.collector,
+                                      finish_maps_retry_until=proof.expires_monotonic)
         self.assertEqual((worker, who), (proof.worker, proof.identity))
 
     def test_configuration_requires_distinct_nonce_for_exact_snapshot(self):
