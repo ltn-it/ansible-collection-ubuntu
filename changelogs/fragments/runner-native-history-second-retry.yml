@@ -1,0 +1,6 @@
+---
+bugfixes:
+  - >-
+    Allow a native history reader to recover from one additional transient
+    HTTPS failure while preserving the existing four-request global retry cap
+    and all deadline checks.

@@ -147,12 +147,26 @@ class HistoryAcquisitionTests(unittest.TestCase):
         self.assertEqual(state["active"], 0)
         self.assertCountEqual(state["finished"], NAMES)
 
+    def test_same_history_get_may_use_two_transient_retries(self):
+        prefix = "/actions/runs/" + str(cells.SEVENTH_RUN)
+        calls = collections.Counter()
+
+        def get(path):
+            calls[path] += 1
+            if path == prefix and calls[path] <= 2:
+                raise Denied("https-transient-read-failed")
+            return self.get(path)
+
+        self.assertTrue(f._continuation_native_histories(
+            get, self.descriptor, self.receipt, allow_resume=lambda: True))
+        self.assertEqual(calls[prefix], 3)
+
     def test_history_resume_is_denied_on_expiry_permanent_or_repeated_failure(self):
         prefix = "/actions/runs/" + str(cells.SEVENTH_RUN)
         for failure, allowed, wanted, count in (
             ("https-transient-read-failed", False, "bootstrap-native-expired", 1),
             ("https-status", True, "https-status", 1),
-            ("https-transient-read-failed", True, "https-transient-read-failed", 2),
+            ("https-transient-read-failed", True, "https-transient-read-failed", 3),
         ):
             calls = []
 
@@ -216,7 +230,7 @@ class HistoryAcquisitionTests(unittest.TestCase):
         self.assertEqual(len(threads), 4)
         self.assertTrue(all(calls[path] == 2 for path in runs))
 
-    def test_resume_refuses_second_transient_on_the_same_history_worker(self):
+    def test_resume_allows_second_transient_on_the_same_history_worker(self):
         prefix = "/actions/runs/" + str(cells.SEVENTH_RUN)
         jobs = prefix + "/attempts/1/jobs?per_page=100&page=1"
         calls = collections.Counter()
@@ -227,10 +241,42 @@ class HistoryAcquisitionTests(unittest.TestCase):
                 raise Denied("https-transient-read-failed")
             return self.get(path)
 
-        with self.assertRaisesRegex(Denied, "https-transient-read-failed"):
-            f._continuation_native_histories(get, self.descriptor, self.receipt, allow_resume=lambda: True)
+        self.assertTrue(f._continuation_native_histories(
+            get, self.descriptor, self.receipt, allow_resume=lambda: True))
         self.assertEqual(calls[prefix], 2)
-        self.assertEqual(calls[jobs], 1)
+        self.assertEqual(calls[jobs], 3)  # Two stability reads plus the retry.
+
+    def test_resume_keeps_the_existing_four_retry_global_cap(self):
+        runs = {"/actions/runs/" + str(values[0]["id"]) for values in self.args[:4]}
+        calls = collections.Counter()
+        lock = threading.Lock()
+        first_gate = threading.Barrier(4, timeout=5)
+        full = threading.Event()
+        retry_gate = threading.Barrier(4, action=full.set, timeout=5)
+        denied = []
+
+        def get(path):
+            with lock:
+                calls[path] += 1
+                first = path in runs and calls[path] == 1
+                accepted = path in runs and calls[path] == 2
+                over_cap = full.is_set() and path not in runs and not denied
+                if over_cap:
+                    denied.append(path)
+            if first:
+                first_gate.wait()
+                raise Denied("https-transient-read-failed")
+            if accepted:
+                retry_gate.wait()
+            if over_cap:
+                raise Denied("https-transient-read-failed")
+            return self.get(path)
+
+        with self.assertRaisesRegex(Denied, "https-transient-read-failed"):
+            f._continuation_native_histories(
+                get, self.descriptor, self.receipt, allow_resume=lambda: True)
+        self.assertEqual(len(denied), 1)
+        self.assertTrue(all(calls[path] >= 2 for path in runs))
 
     def test_resumed_history_rechecks_job_anchor_and_deadline_before_host_proof(self):
         from incus_lease_issuer import runtime_entry
@@ -502,6 +548,8 @@ class HistoryAcquisitionTests(unittest.TestCase):
             self.assert_forty_ninth_failed_delivery_native_families(through_c46)
         with self.subTest(schema=50):
             self.assert_fiftieth_preintake_native_families(through_c46)
+        with self.subTest(schema=51):
+            self.assert_fifty_first_sealed_intake_native_families(through_c46)
 
     def assert_forty_seventh_failed_delivery_native_family(self, phases):
         receipt = self.receipt
@@ -675,6 +723,62 @@ class HistoryAcquisitionTests(unittest.TestCase):
                 with self.assertRaisesRegex(Denied, reason):
                     f._continuation_native_histories(self.get, descriptor, receipt50)
                 validator.return_value = expected
+
+    def assert_fifty_first_sealed_intake_native_families(self, phases):
+        receipt = self.receipt
+        failed47 = {"native_forty_seventh": {"fixture": "forty_seventh"}}
+        current48 = {"fixture": "forty_eighth"}
+        failed49 = {"native_forty_ninth": {"fixture": "forty_ninth"}}
+        current50 = {"fixture": "fiftieth"}
+        current51 = {"fixture": "fifty_first"}
+        with ExitStack() as stack:
+            legacy = self.wrapped(stack)
+            checks = {}
+            for phase in phases:
+                graph = {"fixture": phase}
+                native = ({"sealed_terminal": {"fixture": "sealed"}, "final_graph": graph}
+                          if phase == "forty_fifth" else graph)
+                receipt = {"previous_qualification": receipt, f"native_{phase}": native}
+                checks[phase] = stack.enter_context(
+                    patch.object(f, f"_continuation_{phase}_native", return_value=graph))
+            receipt48 = {
+                "previous_qualification": receipt,
+                "previous_failed_delivery": failed47,
+                "native_forty_eighth": current48,
+            }
+            receipt50 = {
+                "previous_qualification": receipt48,
+                "previous_failed_delivery": failed49,
+                "native_fiftieth": current50,
+            }
+            receipt51 = {
+                "previous_qualification": receipt50,
+                "native_fifty_first": current51,
+            }
+            validators = (
+                stack.enter_context(patch.object(
+                    f, "_continuation_forty_seventh_native",
+                    return_value=failed47["native_forty_seventh"])),
+                stack.enter_context(patch.object(
+                    f, "_continuation_forty_eighth_native", return_value=current48)),
+                stack.enter_context(patch.object(
+                    f, "_continuation_forty_ninth_native",
+                    return_value=failed49["native_forty_ninth"])),
+                stack.enter_context(patch.object(
+                    f, "_continuation_fiftieth_native", return_value=current50)),
+                stack.enter_context(patch.object(
+                    f, "_continuation_fifty_first_native", return_value=current51)),
+            )
+            descriptor = {"schema": 51}
+            f._continuation_native_histories(self.get, descriptor, receipt51)
+            self.assertCountEqual(legacy["finished"], NAMES)
+            for check in checks.values():
+                check.assert_called_once_with(self.get)
+            for validator in validators:
+                validator.assert_called_once_with(self.get)
+            validators[-1].return_value = {"fixture": "different"}
+            with self.assertRaisesRegex(Denied, "continuation-fifty-first-native-drift"):
+                f._continuation_native_histories(self.get, descriptor, receipt51)
 
     def assert_continuation_native_family_drift_rejected(self, schema, phases, *, check_all_drift=False):
         receipt = self.receipt

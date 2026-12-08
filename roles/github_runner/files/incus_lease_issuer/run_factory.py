@@ -164,7 +164,7 @@ def load_bootstrap(path, expected_sha256, *, heartbeat=False):
                         runtime["initial_transition_timeout_seconds"])
     runtime_rpc._validate_early_renewal(runtime)
     continuation = value.get("operating_continuation")
-    if type(continuation) is dict and continuation.get("schema") in {25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50}:
+    if type(continuation) is dict and continuation.get("schema") in {25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51}:
         require(runtime.get("renewal_lead_seconds") == runtime_rpc.EARLY_RENEWAL_LEAD_SECONDS,
                 "bootstrap-twenty-fifth-renewal-policy")
     require(type(runtime["capture"]) is dict, "bootstrap-runtime-capture")
@@ -312,7 +312,10 @@ def _continuation_receipt(value):
     receipt = identity.decode_json(raw)
     require(raw == ledger.canonical(receipt), "continuation-qualification-canonical")
     require(type(receipt) is dict, "continuation-qualification-object")
-    if descriptor["schema"] == 50 or receipt.get("schema") == 50:
+    if descriptor["schema"] == 51 or receipt.get("schema") == 51:
+        require(descriptor["schema"] == receipt.get("schema") == 51,
+                "continuation-fifty-first-receipt-kind")
+    elif descriptor["schema"] == 50 or receipt.get("schema") == 50:
         require(descriptor["schema"] == receipt.get("schema") == 50,
                 "continuation-fiftieth-receipt-kind")
     elif descriptor["schema"] == 49 or receipt.get("schema") == 49:
@@ -980,6 +983,7 @@ def _continuation_origin_observations(bootstrap, qualified):
     schema = descriptor["schema"]
     previous_bank = None
     retirement = None
+    fifty_first_catalogues = None
     fiftieth_catalogues = None
     forty_ninth_catalogues = None
     forty_eighth_catalogues = None
@@ -1016,6 +1020,11 @@ def _continuation_origin_observations(bootstrap, qualified):
     twelfth_catalogues = None
     raw_successor = descriptor["successor"]
     successor = raw_successor
+    if schema == 51:
+        _revalidate_fifty_first_prelease(receipt, bootstrap.value["ledger_path"])
+        fifty_first_catalogues = receipt["catalogues"]
+        receipt = receipt["previous_qualification"]
+        schema = 50
     if schema == 50:
         successor = _revalidate_fiftieth_prelease(
             receipt, bootstrap.value["ledger_path"], raw_successor)
@@ -1265,7 +1274,7 @@ def _continuation_origin_observations(bootstrap, qualified):
         previous_bank, receipt = _continuation_origin_c10(receipt, bootstrap.value["ledger_path"])
     if schema in {9, 10, 11}:
         _continuation_origin_c9(receipt, bootstrap.value["ledger_path"], successor)
-        retired = (fiftieth_catalogues or forty_ninth_catalogues or forty_eighth_catalogues or forty_seventh_catalogues or forty_fifth_catalogues or forty_fourth_catalogues or forty_third_catalogues or forty_second_catalogues or forty_first_catalogues or fortieth_catalogues or thirty_ninth_catalogues or thirty_eighth_catalogues or thirty_sixth_catalogues
+        retired = (fifty_first_catalogues or fiftieth_catalogues or forty_ninth_catalogues or forty_eighth_catalogues or forty_seventh_catalogues or forty_fifth_catalogues or forty_fourth_catalogues or forty_third_catalogues or forty_second_catalogues or forty_first_catalogues or fortieth_catalogues or thirty_ninth_catalogues or thirty_eighth_catalogues or thirty_sixth_catalogues
                    or thirty_fourth_catalogues or thirty_third_catalogues or thirty_second_catalogues or thirty_first_catalogues or thirtieth_catalogues
                    or twenty_ninth_catalogues or twenty_eighth_catalogues
                    or twenty_sixth_catalogues or twenty_fifth_catalogues
@@ -3188,6 +3197,13 @@ def _revalidate_fiftieth_prelease(receipt, successor_bank, successor):
     return bound_successor
 
 
+def _revalidate_fifty_first_prelease(receipt, successor_bank):
+    _revalidate_sealed_intake_only_prelease(
+        receipt, successor_bank, 50, operating_cells.FIFTY_FIRST_RUN,
+        operating_cells.FIFTY_FIRST_MAIN, operating_cells.FIFTY_FIRST_REUSABLE,
+        operating_cells.FIFTY_FIRST_CHECKS[0], "continuation-fifty-first")
+
+
 def _revalidate_twentieth_prelease(receipt, successor_bank):
     _revalidate_sealed_intake_only_prelease(
         receipt, successor_bank, 19, operating_cells.TWENTIETH_RUN, operating_cells.TWENTIETH_MAIN,
@@ -3341,8 +3357,12 @@ def _revalidate_thirtieth_intake_prefix(prefix):
 
 @identity._diagnostic_step("native-histories")
 def _continuation_native_histories(get, descriptor, receipt, *, allow_resume=None):
-    """Join independent reads, with at most one transient GET retry per worker."""
+    """Join independent reads with two retries per worker and four overall."""
     generation = descriptor["schema"]
+    fifty_first = receipt if generation == 51 else None
+    if fifty_first is not None:
+        receipt = fifty_first["previous_qualification"]
+        generation = 50
     fiftieth = receipt if generation == 50 else None
     if fiftieth is not None:
         forty_ninth = fiftieth["previous_failed_delivery"]
@@ -3663,24 +3683,35 @@ def _continuation_native_histories(get, descriptor, receipt, *, allow_resume=Non
     if fiftieth is not None:
         families.append((_continuation_fiftieth_native, {}, fiftieth["native_fiftieth"],
                          "continuation-fiftieth-native-drift"))
+    if fifty_first is not None:
+        families.append((_continuation_fifty_first_native, {}, fifty_first["native_fifty_first"],
+                         "continuation-fifty-first-native-drift"))
     retry_lock = threading.Lock()
-    retry_workers = set()
+    retry_workers = {}
+    retry_total = 0
 
     def read_history(path):
-        try:
-            return get(path)
-        except Denied as error:
-            if allow_resume is None or error.args != ("https-transient-read-failed",):
-                raise
-            worker = threading.get_ident()
-            with retry_lock:
-                if worker in retry_workers:
+        nonlocal retry_total
+        worker = threading.get_ident()
+        retried = False
+        while True:
+            try:
+                result = get(path)
+            except Denied as error:
+                if allow_resume is None or error.args != ("https-transient-read-failed",):
                     raise
+                with retry_lock:
+                    retries = retry_workers.get(worker, 0)
+                    if retries >= 2 or retry_total >= 4:
+                        raise
+                    require(allow_resume(), "bootstrap-native-expired")
+                    retry_workers[worker] = retries + 1
+                    retry_total += 1
+                retried = True
+                continue
+            if retried:
                 require(allow_resume(), "bootstrap-native-expired")
-                retry_workers.add(worker)
-        result = get(path)
-        require(allow_resume(), "bootstrap-native-expired")
-        return result
+            return result
 
     reader = get if allow_resume is None else read_history
     with ThreadPoolExecutor(max_workers=4) as executor:
@@ -3691,9 +3722,9 @@ def _continuation_native_histories(get, descriptor, receipt, *, allow_resume=Non
                    for helper, arguments, _, reason in schedule}
         for _, _, expected, reason in families:
             require(pending[reason].result() == expected, reason)
-    if retry_workers:
+    if retry_total:
         require(allow_resume(), "bootstrap-native-expired")
-    return bool(retry_workers)
+    return bool(retry_total)
 
 
 @identity._diagnostic_step("native-current")
@@ -3714,7 +3745,7 @@ def _native(connected, selected, nonce, token, api_token, *, check_origin=True, 
         base = selected.bootstrap.value["source_identity"]
         require(worker.runner_id == base["runner_id"] and worker.uid == base["service_uid"], "bootstrap-native-worker")
         continuation = selected.bootstrap.value.get("operating_continuation") or {}
-        queue_deadline = history_resume_until if continuation.get("schema") in {35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50} else None
+        queue_deadline = history_resume_until if continuation.get("schema") in {35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51} else None
         who, workflow = identity.verify_github_workflow_assignment(token, selected.identity, audience=ledger.AUDIENCE + nonce,
             peer_uid=worker.uid, access_token=api_token, clock=time.time, queued_parent_retry_until=queue_deadline)
         reader = identity.HTTPSReader()
@@ -3826,7 +3857,7 @@ def verify_bootstrap_native(connected, bootstrap, selector, nonce, token, api_to
         # observer also starts with private reads, then checks the full host
         # after catalogue resolution and again before returning a receipt.
         continuation = bootstrap.value.get("operating_continuation") or {}
-        private_observation = purpose == "observer" and continuation.get("schema") in {39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50}
+        private_observation = purpose == "observer" and continuation.get("schema") in {39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51}
         worker, who, controls, started = _native(connected, selected, nonce, token, api_token,
             check_host_resources=not (split_intake or private_observation), history_resume_until=challenge["expires_at"])
         require(worker == before, "bootstrap-native-drift")
@@ -4104,7 +4135,7 @@ def _current_configuration_catalogue(bootstrap, root, *, check_origin_before_rea
         descriptor, receipt, _, _ = qualified
         if descriptor["schema"] in {7, 8}:
             retired = receipt["failed_prefix"]["catalogues"]["native_run_configuration_catalogue"]
-        elif descriptor["schema"] in {20, 32, 39, 46, 48}:
+        elif descriptor["schema"] in {20, 32, 39, 46, 48, 51}:
             retired = receipt["catalogues"]["native_run_configuration_catalogue"]
         elif descriptor["schema"] == 49:
             failed, _, _ = _failed_delivery_receipt(descriptor)
@@ -4171,7 +4202,7 @@ def _find_existing_configuration(bootstrap, selector, observer_proof, *, purpose
         found = []
         who = observer_proof.identity
         continuation = bootstrap.value.get("operating_continuation") or {}
-        private_observation = purpose == "observer" and continuation.get("schema") in {39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50}
+        private_observation = purpose == "observer" and continuation.get("schema") in {39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51}
         for result, receipt in _current_configuration_catalogue(bootstrap, root,
                 check_origin_before_read=not private_observation):
             row = receipt["invocation"]
@@ -5255,3 +5286,9 @@ def _continuation_fiftieth_native(get):
     return _terminal_family(get, operating_cells.FIFTIETH_RUN,
                             operating_cells.FIFTIETH_CHECKS,
                             operating_cells.fiftieth_native_projection)
+
+
+def _continuation_fifty_first_native(get):
+    return _terminal_family(get, operating_cells.FIFTY_FIRST_RUN,
+                            operating_cells.FIFTY_FIRST_CHECKS,
+                            operating_cells.fifty_first_native_projection)
