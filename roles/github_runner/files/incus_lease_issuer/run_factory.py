@@ -3196,6 +3196,24 @@ def _twelfth_storage_identities(value, maximum):
     return identities
 
 
+def _twelfth_successor_host_grant_snapshot(store, successor, original_lease, lease_ids):
+    """Authenticate current leases and prove whether any host grant was bound."""
+    reason = "continuation-twelfth-host-fence-withdrawn"
+    snapshot = []
+    granted = False
+    for lease_id in lease_ids:
+        record = store.read(lease_id)
+        who = record["identity"]
+        require(lease_id != original_lease
+                and (who["run_id"], who["caller_sha"], who["reusable_sha"])
+                == (successor["run_id"], successor["source_sha"], successor["reusable_sha"]),
+                reason)
+        granted = granted or any(
+            "host_api_authorization" in effect for effect in record["effects"].values())
+        snapshot.append((lease_id, ledger.canonical(record)))
+    return granted, tuple(snapshot)
+
+
 def _twelfth_host_fence(config, original_ifindex, successor_bank, successor, *,
                         original_lease=operating_cells.TWELFTH_LEASE):
     """The original tuple must stay absent even while a successor owns the table."""
@@ -3218,7 +3236,9 @@ def _twelfth_host_fence(config, original_ifindex, successor_bank, successor, *,
                 lease_ids = store.lease_ids()
                 retained = (successor.retained_host_gate
                             if type(successor) is _BoundSuccessor else None)
-                if not lease_ids and retained is not None:
+                granted, successor_snapshot = _twelfth_successor_host_grant_snapshot(
+                    store, successor, original_lease, lease_ids)
+                if not granted and retained is not None:
                     record = identity.decode_json(retained.canonical_record)
                     require(ledger.canonical(record) == retained.canonical_record
                             and type(retained.lease_id) is str
@@ -3233,6 +3253,8 @@ def _twelfth_host_fence(config, original_ifindex, successor_bank, successor, *,
                         original_lease=retained.lease_id,
                         original_identity=retained.source_identity)
                     require(store.lease_ids() == lease_ids
+                            and all(ledger.canonical(store.read(lease_id)) == raw
+                                    for lease_id, raw in successor_snapshot)
                             and not store.host_api_claimants(
                                 baseline["policy_sha256"], baseline["baseline_sha256"]),
                             "continuation-twelfth-host-fence-withdrawn")

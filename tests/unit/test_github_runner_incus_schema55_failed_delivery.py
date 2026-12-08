@@ -16,7 +16,7 @@ from unittest import mock
 FILES = Path(__file__).resolve().parents[2] / "roles/github_runner/files"
 sys.path.insert(0, str(FILES))
 
-from incus_lease_issuer import (ledger, operating_cells, operating_custody,
+from incus_lease_issuer import (host_api_fence, ledger, operating_cells, operating_custody,
                                 run_factory, startup_retirement)
 from incus_lease_issuer.identity import Denied, Identity
 
@@ -357,6 +357,121 @@ class Schema55RuntimeTests(unittest.TestCase):
                 with self.assertRaisesRegex(Denied, "continuation-original-or-unknown-lease"):
                     run_factory._require_fifty_fifth_successor_bank(
                         str(bank), failed["origin"]["bank"], historical)
+
+    def test_prepared_successor_without_host_grant_keeps_retained_c55_deadline(self):
+        failed = _failed_delivery()
+        successor = _descriptor(failed)["successor"]
+        now = 1_800_000_000
+        worker = ledger.Worker(uid=2101, runner_id=78, pid=12345, start_ticks=987654,
+                               boot_id="12345678-1234-4234-8234-123456789abc")
+        policy = {
+            "custodian_ref": "synthetic-custodian-reference",
+            "storage_ref": "synthetic-private-store-reference",
+            "approval_ref": "synthetic-policy-reference-not-operating-acceptance",
+            "retention_seconds": 3600,
+            "max_lease_seconds": 1800,
+        }
+        retained_lease = operating_cells.FIFTY_FIFTH_LEASE
+        retained_identity = (
+            operating_cells.FIFTY_FIFTH_RUN,
+            operating_cells.FIFTY_FIFTH_MAIN,
+            operating_cells.FIFTY_FIFTH_REUSABLE,
+        )
+        baseline = {
+            "baseline_sha256": "a" * 64,
+            "policy_sha256": "b" * 64,
+            "nft_table_handle": 111,
+        }
+        deadline = now + 600
+        authorization = {
+            "audience": "urn:unit:c55",
+            "token_id_sha256": "c" * 64,
+            "valid_until": deadline,
+        }
+        target = "fence:" + retained_lease
+        retained_record = {
+            "state": "closed",
+            "identity": {
+                "run_id": retained_identity[0],
+                "caller_sha": retained_identity[1],
+                "reusable_sha": retained_identity[2],
+            },
+            "authorizations": [authorization],
+            "effects": {
+                "create": {
+                    "operation": "fence-create", "state": "verified",
+                    "target": target, "at": 10,
+                    "host_api": baseline, "fence": {"host_ifindex": 41},
+                },
+                "grant": {
+                    "operation": "fence-renew", "state": "verified",
+                    "target": target + ":" + authorization["token_id_sha256"], "at": 11,
+                    "host_api_authorization": {
+                        "baseline_sha256": baseline["baseline_sha256"],
+                        "host_ifindex": 41,
+                        "peer_ipv4": "10.250.23.2",
+                        "issued_boot_ns": 1_000_000_000,
+                        "authorization_sha256": ledger.digest(authorization),
+                        "allow_expires_at": deadline,
+                    },
+                },
+                "withdraw": {
+                    "operation": "fence-disable", "state": "verified",
+                    "target": target, "at": 12,
+                    "host_api_withdrawal": {
+                        "baseline_sha256": baseline["baseline_sha256"]},
+                },
+                "remove": {
+                    "operation": "fence-remove", "state": "verified",
+                    "target": target, "at": 13,
+                },
+            },
+        }
+        retained = run_factory._RetainedHostGate(
+            canonical_record=ledger.canonical(retained_record),
+            source_identity=retained_identity,
+            lease_id=retained_lease,
+            host_ifindex=41,
+        )
+        bound = run_factory._BoundSuccessor(ledger.canonical(successor), retained)
+        fence_policy = SimpleNamespace(sha256=baseline["policy_sha256"])
+        config = SimpleNamespace(
+            host_api_fence_policy_path="/unit/host-api-fence.json",
+            host_api_fence_policy_sha256=fence_policy.sha256,
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            bank = Path(directory).resolve() / "ledger"
+            bank.mkdir(mode=0o700)
+            ledger.Ledger.initialize(bank, owner_uid=os.getuid(), clock=lambda: now)
+            actual_ledger = ledger.Ledger
+            with actual_ledger(bank, owner_uid=os.getuid(), clock=lambda: now) as store:
+                policy_sha = store.archive_policy(policy)
+                challenge = store.challenge(worker)
+                current = Identity(
+                    run_id=successor["run_id"], job_id=902, check_run_id=731,
+                    runner_id=worker.runner_id, service_uid=worker.uid,
+                    caller_sha=successor["source_sha"],
+                    reusable_sha=successor["reusable_sha"], valid_until=now + 300,
+                    token_id_sha256="d" * 64, audience=challenge["audience"])
+                store.prepare(challenge["nonce"], worker, current,
+                              policy_sha256=policy_sha, cell_sha256="e" * 64,
+                              deadline=now + 120)
+            with (
+                mock.patch.object(
+                    run_factory.ledger, "Ledger",
+                    side_effect=lambda path, clock=time.time: actual_ledger(
+                        path, owner_uid=os.getuid(), clock=clock)),
+                mock.patch.object(host_api_fence, "_bound", return_value=fence_policy),
+                mock.patch.object(host_api_fence, "_host", return_value=nullcontext()),
+                mock.patch.object(host_api_fence, "_baseline", return_value=baseline),
+                mock.patch.object(
+                    host_api_fence, "_readback",
+                    return_value=(baseline["nft_table_handle"], 99, 0, deadline)) as readback,
+            ):
+                run_factory._twelfth_host_fence(
+                    config, 41, str(bank), bound, original_lease=retained_lease)
+            readback.assert_called_once_with(fence_policy)
 
     def test_valid_closed_record_archive_and_catalogue_chain_are_revalidated(self):
         failed = _failed_delivery()
