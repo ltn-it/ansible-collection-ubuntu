@@ -10,4 +10,6 @@ bugfixes:
     its already validated open archive descriptors instead of immediately
     repeating its full GitHub provenance and archive acquisition; retain the
     original deadline, all six native checks, the final identity readback, and
-    the complete provenance revalidation on the next authenticated connection.
+    the complete provenance revalidation on the next authenticated connection;
+    bind the exact terminal C53 sealed-intake-only receipt as Schema 53 so its
+    empty bank and one catalogue addition cannot be replayed as Schema 52.

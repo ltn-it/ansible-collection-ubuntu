@@ -1,0 +1,34 @@
+{
+  "bank": {
+    "challenges": 2,
+    "leases": 0,
+    "state_sha256": "a506ca28997048444d18aa083235313560ec35c0dcc4bfe51e0e5c3ea2f0c472",
+    "tokens": 0
+  },
+  "catalogue_counts": {
+    "configuration": 32,
+    "intake": 42
+  },
+  "github_reads": 4,
+  "github_writes": 0,
+  "host_reads": 0,
+  "host_writes": 0,
+  "native_graph_sha256": "442b6d8cc46bed9707b978abb34705b7e517de122e23a6a2f0e321130fe30bf1",
+  "previous_qualification_sha256": "d52c14d52bb1ceaf2a78927e88ac65164748b86b7465ebab67eaebbca136879d",
+  "qualification_sha256": "f9c54488cc5502ec0c71eaa0136f68c0d392efcb9f3950676b5ca45c56088cfb",
+  "schema": 1,
+  "sealed_intake": {
+    "catalogue_sha256": "aea5bf2111185a61eeb267088088bb97ba13d71ffe5d2cca0ee40af22f119556",
+    "intent_sha256": "0d7e63b9939567cd9bbc65548844cafad4c77937d029746a9ca0b0c6cd1f0106",
+    "name": "f996250ef02ed2d3ec35847eb50cab12f4ee29863248af5ba9e7705c8e2437ed",
+    "seal_sha256": "4e576744d6913c59745b6bbc1421b266b2afd87e4efc8e60324b183605e941b4"
+  },
+  "source_evidence_sha256": {
+    "01-stage-result.json": "ecd2d0d7529af3546a3f9adc6d59292819e2956884edcbf231b7745f5e6c74cf",
+    "c52-schema52-qualification.json": "d52c14d52bb1ceaf2a78927e88ac65164748b86b7465ebab67eaebbca136879d",
+    "c53-entry-counts.json": "ad569e86d41d2688934f3ac2134b300e380b925cc2e30fb1264985306f2dcd02",
+    "c53-ledger.json": "005a1ab554bb699af790e8ea3eb562d146b387fd474fae05f0f651b41521be2a",
+    "c53-sealed-intake-catalogue.json": "42d47a74c0cceb23c7c2782059c4b455afc6e96e74ce74f2ad1467d1a827e9e0"
+  },
+  "state": "C53_SCHEMA53_QUALIFICATION_OFFLINE_MATERIALIZED"
+}
