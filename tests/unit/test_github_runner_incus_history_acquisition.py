@@ -70,7 +70,8 @@ class HistoryAcquisitionTests(unittest.TestCase):
     def wrapped(self, stack, *, fail=None, barrier=False):
         lock = threading.Lock()
         state = {'active': 0, 'maximum': 0, 'started': [], 'finished': [], 'threads': set()}
-        gate = threading.Barrier(4) if barrier else None
+        gate_size = 4 if barrier is True else barrier if type(barrier) is int else 0
+        gate = threading.Barrier(gate_size) if gate_size else None
         originals = {n: getattr(f, n) for n in set(ATTRS)}
 
         def make(attr):
@@ -83,7 +84,7 @@ class HistoryAcquisitionTests(unittest.TestCase):
                     state['started'].append(label)
                     state['threads'].add(threading.get_ident())
                 try:
-                    if gate and NAMES.index(label) < 4:
+                    if gate and NAMES.index(label) < gate_size:
                         gate.wait(timeout=5)
                     time.sleep(0.004 * (7 - NAMES.index(label)))
                     if fail == label:
@@ -98,7 +99,7 @@ class HistoryAcquisitionTests(unittest.TestCase):
             stack.enter_context(patch.object(f, attr, make(attr)))
         return state
 
-    def test_real_four_worker_overlap_same_complete_queries_and_pagination(self):
+    def test_real_six_worker_overlap_same_complete_queries_and_pagination(self):
         expected = []
         for i, attr in enumerate(ATTRS):
 
@@ -114,10 +115,10 @@ class HistoryAcquisitionTests(unittest.TestCase):
                 actual.append(path)
             return self.get(path)
         with ExitStack() as stack:
-            state = self.wrapped(stack, barrier=True)
+            state = self.wrapped(stack, barrier=6)
             f._continuation_native_histories(get, self.descriptor, self.receipt)
-        self.assertEqual(state['maximum'], 4)
-        self.assertEqual(len(state['threads']), 4)
+        self.assertEqual(state['maximum'], 6)
+        self.assertEqual(len(state['threads']), 6)
         self.assertEqual(state['active'], 0)
         self.assertCountEqual(state['finished'], NAMES)
         self.assertEqual(collections.Counter(actual), collections.Counter((path for label, path in expected)))
@@ -556,6 +557,10 @@ class HistoryAcquisitionTests(unittest.TestCase):
         with self.subTest(schema=53):
             self.assert_fifty_first_sealed_intake_native_families(
                 through_c46, fifty_second=True, fifty_third=True)
+        with self.subTest(schema=54):
+            self.assert_fifty_first_sealed_intake_native_families(
+                through_c46, fifty_second=True, fifty_third=True,
+                fifty_fourth=True)
 
     def assert_forty_seventh_failed_delivery_native_family(self, phases):
         receipt = self.receipt
@@ -731,7 +736,8 @@ class HistoryAcquisitionTests(unittest.TestCase):
                 validator.return_value = expected
 
     def assert_fifty_first_sealed_intake_native_families(
-            self, phases, *, fifty_second=False, fifty_third=False):
+            self, phases, *, fifty_second=False, fifty_third=False,
+            fifty_fourth=False):
         receipt = self.receipt
         failed47 = {"native_forty_seventh": {"fixture": "forty_seventh"}}
         current48 = {"fixture": "forty_eighth"}
@@ -740,6 +746,7 @@ class HistoryAcquisitionTests(unittest.TestCase):
         current51 = {"fixture": "fifty_first"}
         current52 = {"fixture": "fifty_second"}
         current53 = {"fixture": "fifty_third"}
+        current54 = {"fixture": "fifty_fourth"}
         with ExitStack() as stack:
             legacy = self.wrapped(stack)
             checks = {}
@@ -772,6 +779,10 @@ class HistoryAcquisitionTests(unittest.TestCase):
                 "previous_qualification": receipt52,
                 "native_fifty_third": current53,
             }
+            receipt54 = {
+                "previous_qualification": receipt53,
+                "native_fifty_fourth": current54,
+            }
             validators = [
                 stack.enter_context(patch.object(
                     f, "_continuation_forty_seventh_native",
@@ -792,8 +803,13 @@ class HistoryAcquisitionTests(unittest.TestCase):
             if fifty_third:
                 validators.append(stack.enter_context(patch.object(
                     f, "_continuation_fifty_third_native", return_value=current53)))
-            schema = 53 if fifty_third else 52 if fifty_second else 51
-            receipt = receipt53 if fifty_third else receipt52 if fifty_second else receipt51
+            if fifty_fourth:
+                validators.append(stack.enter_context(patch.object(
+                    f, "_continuation_fifty_fourth_native", return_value=current54)))
+            schema = (54 if fifty_fourth else 53 if fifty_third
+                      else 52 if fifty_second else 51)
+            receipt = (receipt54 if fifty_fourth else receipt53 if fifty_third
+                       else receipt52 if fifty_second else receipt51)
             descriptor = {"schema": schema}
             f._continuation_native_histories(
                 self.get, descriptor, receipt)
@@ -803,7 +819,8 @@ class HistoryAcquisitionTests(unittest.TestCase):
             for validator in validators:
                 validator.assert_called_once_with(self.get)
             validators[-1].return_value = {"fixture": "different"}
-            reason = ("continuation-fifty-third-native-drift" if fifty_third
+            reason = ("continuation-fifty-fourth-native-drift" if fifty_fourth
+                      else "continuation-fifty-third-native-drift" if fifty_third
                       else "continuation-fifty-second-native-drift" if fifty_second
                       else "continuation-fifty-first-native-drift")
             with self.assertRaisesRegex(Denied, reason):
