@@ -86,6 +86,28 @@ class EpochTests(fixtures.CollectorCompositionTests):
    # are not worker identity. Existing closure validates every mapped backing.
    collector._closure.return_value=('new-qualified-mapping',)
   self.epoch(mutate)
+ def test_original_deadline_allows_one_stable_resample_at_final_boundary(self):
+  with ExitStack()as s:
+   s.enter_context(patch.object(collector.os,'geteuid',return_value=0));s.enter_context(patch.object(collector,'_controls',return_value={}))
+   s.enter_context(patch.object(service,'read_service',return_value=self.service));verify=s.enter_context(patch.object(installation,'verify_installation',return_value=self.proof))
+   s.enter_context(patch.object(kernel,'read_peer',return_value=self.peer));s.enter_context(patch.object(kernel,'read_boot_id',return_value=fixtures.lineage_fixtures.BOOT));s.enter_context(patch.object(kernel,'read_chain',return_value=self.fixture.snapshots))
+   s.enter_context(patch.object(collector.time,'monotonic',return_value=10));observe=s.enter_context(patch.object(collector,'_joined_closures',side_effect=[('begin',),('begin',),('first-final',),('stable-final',),('stable-final',)]))
+   sock=Socket();first,token=collector.begin_worker_acquisition(sock,self.policy,finish_maps_retry_until=12)
+   self.assertEqual(collector.finish_worker_acquisition(token,sock,self.policy),first)
+   self.assertEqual(observe.call_count,5);self.assertEqual(verify.call_count,2)
+ def test_final_boundary_resample_keeps_expiry_and_continuing_change_fail_closed(self):
+  for deadline,closures in ((9,[('begin',),('begin',),('first-final',),('stable-final',)]),(12,[('begin',),('begin',),('first-final',),('changed',),('still-changing',)])):
+   with self.subTest(deadline=deadline),ExitStack()as s:
+    s.enter_context(patch.object(collector.os,'geteuid',return_value=0));s.enter_context(patch.object(collector,'_controls',return_value={}))
+    s.enter_context(patch.object(service,'read_service',return_value=self.service));s.enter_context(patch.object(installation,'verify_installation',return_value=self.proof))
+    s.enter_context(patch.object(kernel,'read_peer',return_value=self.peer));s.enter_context(patch.object(kernel,'read_boot_id',return_value=fixtures.lineage_fixtures.BOOT));s.enter_context(patch.object(kernel,'read_chain',return_value=self.fixture.snapshots))
+    s.enter_context(patch.object(collector.time,'monotonic',return_value=10));observe=s.enter_context(patch.object(collector,'_joined_closures',side_effect=closures))
+    sock=Socket();_,token=collector.begin_worker_acquisition(sock,self.policy,finish_maps_retry_until=deadline)
+    with self.assertRaises(Denied):collector.finish_worker_acquisition(token,sock,self.policy)
+    self.assertLessEqual(observe.call_count,5)
+ def test_acquisition_never_resamples_both_boundaries(self):
+  with self.assertRaisesRegex(Denied,'collector-maps-retry-boundary'):
+   collector.begin_worker_acquisition(Socket(),self.policy,maps_retry_until=12,finish_maps_retry_until=12)
  def test_foreign_mapping_within_short_bracket_denied(self):
   def mutate(token,sock):
    collector._closure.side_effect=[('foreign-unqualified',)]*4+[('changed',)]*4
