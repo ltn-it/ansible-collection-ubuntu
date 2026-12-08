@@ -773,16 +773,24 @@ class RootConfigurationTests(unittest.TestCase):
              mock.patch.object(factory, "_native", side_effect=check_native), \
              mock.patch.object(intake, "_native_request", return_value=request) as request_reader, \
              mock.patch.object(intake, "_acquire_memory", side_effect=download) as writer, \
-             mock.patch.object(acquisition, "_tree", side_effect=read_tree), mock.patch.object(acquisition, "_native", return_value=native):
+             mock.patch.object(intake, "_validate_archives", wraps=intake._validate_archives) as archive_reader, \
+             mock.patch.object(acquisition, "_tree", side_effect=read_tree) as tree_reader, \
+             mock.patch.object(acquisition, "_native", return_value=native) as native_reader:
             snapshot = round_trip(None)
             self.assertEqual(snapshot["type"], "snapshot-ready")
             self.assertEqual(native_checks, [False, False, True, False, True, False])
+            self.assertEqual(archive_reader.call_count, 1)
+            self.assertEqual(tree_reader.call_count, 0)
+            self.assertEqual(native_reader.call_count, 0)
             self.assertEqual(list(self.directory.iterdir()), [])
             self.assertEqual(list(bindings.iterdir()), [])
             native_checks.clear()
             self.assertEqual(round_trip(None), snapshot)
             self.assertEqual(native_checks.count(True), 2)
             self.assertTrue(native_checks[-1])
+            self.assertEqual(archive_reader.call_count, 2)
+            self.assertEqual(tree_reader.call_count, 2)
+            self.assertEqual(native_reader.call_count, 1)
             failed = round_trip("0" * 64)
             self.assertEqual(failed["disposition"], "unknown-hold")
             self.assertEqual(list(self.directory.iterdir()), [])

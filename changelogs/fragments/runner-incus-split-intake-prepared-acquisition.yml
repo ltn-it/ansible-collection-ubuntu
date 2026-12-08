@@ -5,3 +5,9 @@ bugfixes:
     absolute deadline while acquiring its first sealed snapshot, retaining all
     post-download, pre-seal, final readback, and later lease gates; continue
     from the exact terminal C48 sealed-intake-only state without replaying it.
+  - >-
+    github_runner - Read a newly sealed digest-only snapshot offer back through
+    its already validated open archive descriptors instead of immediately
+    repeating its full GitHub provenance and archive acquisition; retain the
+    original deadline, all six native checks, the final identity readback, and
+    the complete provenance revalidation on the next authenticated connection.

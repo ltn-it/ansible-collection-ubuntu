@@ -378,6 +378,31 @@ class RootStageTests(unittest.TestCase):
     def stamps(self, directory):
         return {path.name: intake.installation._stamp(path.stat()) for path in Path(directory).iterdir()}
 
+    def created_offer_readback(self, result, **boundary):
+        stage = installation._open_directory(result.directory)
+        fds = []
+        try:
+            intent, intent_sha, _ = intake._read_at(stage, "intent.json")
+            sealed, _, _ = intake._read_at(stage, "sealed.json")
+            binding = intent["binding"]
+            request = intake.MemoryRequest(
+                acquisition.CommitRequest(**binding["source"]),
+                acquisition.CommitRequest(**binding["controller"]),
+                acquisition.ArtifactRequest(**binding["artifact"]),
+                acquisition.MAX_ARCHIVE, 20000, 512 * 1024 * 1024, 240)
+            for name in intake.ARCHIVES:
+                fds.append(os.open(name, installation.FILE_FLAGS, dir_fd=stage))
+            return intake._read_created_offer(
+                stage, binding, request, result.snapshot, intent_sha,
+                sealed["archive_stamps"], tuple(fds), intake.time.monotonic() + 30,
+                created=boundary.get("created", True),
+                offer_snapshot=boundary.get("offer_snapshot", True),
+                expected_receipt_sha256=boundary.get("expected_receipt_sha256"))
+        finally:
+            for descriptor in fds:
+                os.close(descriptor)
+            os.close(stage)
+
     def test_exclusive_stage_full_readback_and_readonly_same_run_reuse(self):
         result = self.stage()
         self.assertEqual(set(path.name for path in Path(result.directory).iterdir()), intake.INVENTORY)
@@ -390,6 +415,29 @@ class RootStageTests(unittest.TestCase):
         self.assertEqual(self.stamps(result.directory), before)
         self.assertGreater(self.native_calls, 6)
         self.assertFalse(self.fx.credential.exists())
+
+    def test_created_offer_readback_is_narrow_and_returns_the_exact_snapshot(self):
+        result = self.stage()
+        readback, receipt = self.created_offer_readback(result)
+        self.assertEqual((readback, receipt), (result.snapshot, result.receipt_sha256))
+        for boundary in ({"created": False}, {"offer_snapshot": False},
+                         {"expected_receipt_sha256": result.receipt_sha256}):
+            with self.subTest(boundary=boundary), self.assertRaisesRegex(
+                    Denied, "^intake-created-offer-boundary$"):
+                self.created_offer_readback(result, **boundary)
+
+    def test_created_offer_readback_rejects_a_byte_equal_replacement_inode(self):
+        result = self.stage()
+        target = Path(result.directory, "source.tar.gz")
+        raw = target.read_bytes()
+        saved = self.root / "created-offer-original-source"
+        target.rename(saved)
+        target.write_bytes(raw)
+        target.chmod(0o600)
+        with self.assertRaisesRegex(Denied, "^intake-sealed-inodes$"):
+            self.created_offer_readback(result)
+        self.assertEqual(target.read_bytes(), raw)
+        self.assertTrue(saved.is_file())
 
     def test_different_current_matrix_job_reuses_bytes_preserves_original_job(self):
         first = self.stage()
