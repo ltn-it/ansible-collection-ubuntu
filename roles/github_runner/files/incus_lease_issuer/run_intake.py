@@ -196,12 +196,22 @@ def _acquire_prepared_run_snapshot(proof, connected_socket, selected, token, api
         again = admission.require_intake_post_download_reader(
             proof, connected_socket, selected, token, api_token)
         require(again[0] == worker and again[1] == who, "intake-native-drift")
+        archive_fds = (artifact_fd, source_fd, controller_fd)
+        validated_stamps = {
+            name: list(installation._stamp(os.fstat(descriptor)))
+            for name, descriptor in zip(ARCHIVES, archive_fds)
+        }
         snapshot = _validate_archives(proven, artifact_fd=artifact_fd,
                                       source_fd=source_fd, controller_fd=controller_fd)
         again = admission.require_intake_seal_native(proof, connected_socket, selected, token, api_token)
         require(again[0] == worker and again[1] == who and time.monotonic() < deadline,
                 "intake-native-drift")
-        return snapshot
+        current_stamps = {
+            name: list(installation._stamp(os.fstat(descriptor)))
+            for name, descriptor in zip(ARCHIVES, archive_fds)
+        }
+        require(current_stamps == validated_stamps, "intake-preseal-archive-drift")
+        return snapshot, validated_stamps
     except Exception as error:
         identity._diagnostic_failed("snapshot-acquisition", error)
         raise Denied("intake-snapshot-held") from None
@@ -488,6 +498,69 @@ def _reuse(stage, binding, request, api_token, deadline):
             os.close(fd)
 
 
+def _read_created_offer(stage, binding, request, snapshot, intent_sha, archive_stamps,
+                        archive_fds, deadline, *, created, offer_snapshot,
+                        expected_receipt_sha256):
+    """Read back one newly created digest-only offer through its original FDs."""
+    require(created is True and offer_snapshot is True and expected_receipt_sha256 is None,
+            "intake-created-offer-boundary")
+    require(time.monotonic() < deadline, "intake-auth-budget")
+    require(_entries(stage) == INVENTORY, "intake-stage-incomplete")
+    intent, observed_intent_sha, intent_stamp = _read_at(stage, "intent.json")
+    sealed, receipt_sha, receipt_stamp = _read_at(stage, "sealed.json")
+    require(type(intent) is dict and set(intent) == {"schema", "binding", "original_job"}
+            and type(intent["schema"]) is int and intent["schema"] == 1
+            and intent["binding"] == binding and type(intent["original_job"]) is dict
+            and observed_intent_sha == intent_sha, "intake-original-intent")
+    require(type(sealed) is dict
+            and set(sealed) == {"schema", "binding", "intent_sha256", "snapshot", "archive_stamps"}
+            and type(sealed["schema"]) is int and sealed["schema"] == 1
+            and sealed["binding"] == binding and sealed["intent_sha256"] == observed_intent_sha
+            and type(sealed["snapshot"]) is dict
+            and set(sealed["snapshot"]) == set(RootRunSnapshot.__dataclass_fields__),
+            "intake-sealed-schema")
+    proven = _proven(sealed["snapshot"]["acquisition"])
+    require(proven == snapshot.acquisition, "intake-created-provenance-drift")
+    for wanted, observed in zip((request.source, request.controller), (proven.source, proven.controller)):
+        require((wanted.repository, wanted.repository_id, wanted.commit_sha)
+                == (observed.repository, observed.repository_id, observed.commit_sha),
+                "intake-sealed-source")
+    require(proven.artifact == request.artifact
+            and proven.artifact_sha256 == request.artifact.digest_sha256
+            and proven.artifact_size == request.artifact.size_in_bytes,
+            "intake-sealed-artifact")
+    require(ledger.canonical(asdict(snapshot)) == ledger.canonical(sealed["snapshot"]),
+            "intake-sealed-drift")
+    require(type(archive_stamps) is dict and set(archive_stamps) == set(ARCHIVES)
+            and archive_stamps == sealed["archive_stamps"]
+            and type(archive_fds) is tuple and len(archive_fds) == len(ARCHIVES)
+            and len(set(archive_fds)) == len(archive_fds), "intake-sealed-inodes")
+    identities = []
+    for name, descriptor in zip(ARCHIVES, archive_fds):
+        opened = os.fstat(descriptor)
+        named = os.stat(name, dir_fd=stage, follow_symlinks=False)
+        opened_stamp = list(installation._stamp(opened))
+        named_stamp = list(installation._stamp(named))
+        require(stat.S_ISREG(opened.st_mode) and stat.S_ISREG(named.st_mode)
+                and opened_stamp == archive_stamps[name] and named_stamp == archive_stamps[name]
+                and (opened.st_dev, opened.st_ino) == (named.st_dev, named.st_ino),
+                "intake-sealed-inodes")
+        identities.append((opened.st_dev, opened.st_ino))
+    require(len(set(identities)) == len(identities), "intake-archive-alias")
+    require(_read_at(stage, "intent.json")[2] == intent_stamp
+            and _read_at(stage, "sealed.json")[2] == receipt_stamp
+            and _entries(stage) == INVENTORY and time.monotonic() < deadline,
+            "intake-sealed-drift")
+    for name, descriptor in zip(ARCHIVES, archive_fds):
+        opened = os.fstat(descriptor)
+        named = os.stat(name, dir_fd=stage, follow_symlinks=False)
+        require(list(installation._stamp(opened)) == archive_stamps[name]
+                and list(installation._stamp(named)) == archive_stamps[name]
+                and (opened.st_dev, opened.st_ino) == (named.st_dev, named.st_ino),
+                "intake-sealed-final-drift")
+    return snapshot, receipt_sha
+
+
 def _sealed_state_unchanged(stage, expected_sha):
     # Native reauthentication performs IO after the full archive readback.
     # Recheck sealed file identities after that IO, before returning a locator.
@@ -561,18 +634,42 @@ def stage_run_snapshot(proof, connected_socket, selected, token, api_token, *, e
             acquire = _acquire_prepared_run_snapshot if offer_snapshot else acquire_run_snapshot
             prepared = ({"worker": worker, "who": who, "request": request, "deadline": deadline}
                         if offer_snapshot else {})
-            snapshot = acquire(proof, connected_socket, selected, token, api_token, **prepared,
+            acquired = acquire(proof, connected_socket, selected, token, api_token, **prepared,
                 **dict(zip(("artifact_fd", "source_fd", "controller_fd"), fds)))
+            if offer_snapshot:
+                require(type(acquired) is tuple and len(acquired) == 2,
+                        "intake-prepared-result")
+                snapshot, validated_stamps = acquired
+            else:
+                snapshot, validated_stamps = acquired, None
             require(snapshot.acquisition.artifact == request.artifact
                     and snapshot.acquisition.source.commit_sha == request.source.commit_sha
                     and snapshot.acquisition.controller.commit_sha == request.controller.commit_sha,
                     "intake-stage-request-drift")
             require(_entries(stage) == INVENTORY - {"sealed.json"}, "intake-stage-inventory")
-            stamps = {filename: list(installation._stamp(os.fstat(fd))) for filename, fd in zip(ARCHIVES, fds)}
+            current_stamps = {
+                filename: list(installation._stamp(os.fstat(fd)))
+                for filename, fd in zip(ARCHIVES, fds)
+            }
+            if offer_snapshot:
+                require(current_stamps == validated_stamps,
+                        "intake-preseal-archive-drift")
+                stamps = validated_stamps
+            else:
+                stamps = current_stamps
             _write_at(stage, "sealed.json", {"schema": 1, "binding": binding, "intent_sha256": intent_sha,
                 "snapshot": asdict(snapshot), "archive_stamps": stamps})
-        # Newly sealed and reused snapshots pass the same full readback.
-        snapshot, receipt_sha = _reuse(stage, binding, request, api_token, deadline)
+        # A newly created digest-only offer has already acquired and validated
+        # every archive through these still-open FDs. Read back the canonical
+        # receipts and exact FD/path identities here; every existing stage and
+        # the next authenticated socket retain the full provenance re-read.
+        if created and offer_snapshot:
+            snapshot, receipt_sha = _read_created_offer(
+                stage, binding, request, snapshot, intent_sha, stamps, tuple(fds), deadline,
+                created=created, offer_snapshot=offer_snapshot,
+                expected_receipt_sha256=expected_receipt_sha256)
+        else:
+            snapshot, receipt_sha = _reuse(stage, binding, request, api_token, deadline)
         require(expected_receipt_sha256 is None or expected_receipt_sha256 == receipt_sha,
                 "intake-stage-receipt-drift")
         # A newly sealed offer returns only a digest. Opening it on the next

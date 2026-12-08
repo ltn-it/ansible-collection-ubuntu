@@ -22,7 +22,7 @@ import test_github_runner_incus_collector as collector_fixtures
 FILES = Path(__file__).resolve().parents[2] / "roles/github_runner/files"
 sys.path.insert(0, str(FILES))
 from incus_lease_issuer import (collector, generation_acquisition as acquisition, identity, installation, kernel,
-                                ledger, run_intake as intake, service)
+                                ledger, run_factory, run_intake as intake, service)
 from incus_lease_issuer.identity import Denied
 
 
@@ -378,6 +378,31 @@ class RootStageTests(unittest.TestCase):
     def stamps(self, directory):
         return {path.name: intake.installation._stamp(path.stat()) for path in Path(directory).iterdir()}
 
+    def created_offer_readback(self, result, **boundary):
+        stage = installation._open_directory(result.directory)
+        fds = []
+        try:
+            intent, intent_sha, _ = intake._read_at(stage, "intent.json")
+            sealed, _, _ = intake._read_at(stage, "sealed.json")
+            binding = intent["binding"]
+            request = intake.MemoryRequest(
+                acquisition.CommitRequest(**binding["source"]),
+                acquisition.CommitRequest(**binding["controller"]),
+                acquisition.ArtifactRequest(**binding["artifact"]),
+                acquisition.MAX_ARCHIVE, 20000, 512 * 1024 * 1024, 240)
+            for name in intake.ARCHIVES:
+                fds.append(os.open(name, installation.FILE_FLAGS, dir_fd=stage))
+            return intake._read_created_offer(
+                stage, binding, request, result.snapshot, intent_sha,
+                sealed["archive_stamps"], tuple(fds), intake.time.monotonic() + 30,
+                created=boundary.get("created", True),
+                offer_snapshot=boundary.get("offer_snapshot", True),
+                expected_receipt_sha256=boundary.get("expected_receipt_sha256"))
+        finally:
+            for descriptor in fds:
+                os.close(descriptor)
+            os.close(stage)
+
     def test_exclusive_stage_full_readback_and_readonly_same_run_reuse(self):
         result = self.stage()
         self.assertEqual(set(path.name for path in Path(result.directory).iterdir()), intake.INVENTORY)
@@ -390,6 +415,107 @@ class RootStageTests(unittest.TestCase):
         self.assertEqual(self.stamps(result.directory), before)
         self.assertGreater(self.native_calls, 6)
         self.assertFalse(self.fx.credential.exists())
+
+    def test_created_offer_readback_is_narrow_and_returns_the_exact_snapshot(self):
+        result = self.stage()
+        readback, receipt = self.created_offer_readback(result)
+        self.assertEqual((readback, receipt), (result.snapshot, result.receipt_sha256))
+        for boundary in ({"created": False}, {"offer_snapshot": False},
+                         {"expected_receipt_sha256": result.receipt_sha256}):
+            with self.subTest(boundary=boundary), self.assertRaisesRegex(
+                    Denied, "^intake-created-offer-boundary$"):
+                self.created_offer_readback(result, **boundary)
+
+    def test_created_offer_readback_rejects_a_byte_equal_replacement_inode(self):
+        result = self.stage()
+        target = Path(result.directory, "source.tar.gz")
+        raw = target.read_bytes()
+        saved = self.root / "created-offer-original-source"
+        target.rename(saved)
+        target.write_bytes(raw)
+        target.chmod(0o600)
+        with self.assertRaisesRegex(Denied, "^intake-sealed-inodes$"):
+            self.created_offer_readback(result)
+        self.assertEqual(target.read_bytes(), raw)
+        self.assertTrue(saved.is_file())
+
+    def test_created_offer_rejects_in_place_archive_change_during_preseal_native_check(self):
+        observed = {}
+
+        class OfferProof:
+            policy = SimpleNamespace(purpose="execution")
+            snapshot_receipt_sha256 = None
+
+        def mutate_archive(*_):
+            [stage] = list(self.root.iterdir())
+            target = stage / "source.tar.gz"
+            before = target.stat()
+            with target.open("r+b", buffering=0) as stream:
+                original = stream.read(1)
+                self.assertEqual(len(original), 1)
+                stream.seek(0)
+                stream.write(bytes([original[0] ^ 0xff]))
+                os.fsync(stream.fileno())
+            after = target.stat()
+            observed.update(before=before, after=after)
+            return self.ticket()
+
+        with mock.patch.object(run_factory, "BootstrapNativeProof", OfferProof), \
+             mock.patch.object(intake.admission, "require_intake_reader", side_effect=self.ticket), \
+             mock.patch.object(intake.admission, "require_intake_native", side_effect=self.ticket), \
+             mock.patch.object(intake.admission, "require_intake_post_download_reader",
+                               side_effect=self.ticket), \
+             mock.patch.object(intake.admission, "require_intake_seal_native",
+                               side_effect=mutate_archive), \
+             mock.patch.object(acquisition.http.client, "HTTPSConnection", side_effect=self.fx.factory):
+            with self.assertRaisesRegex(Denied, "^intake-stage-held$"):
+                intake.stage_run_snapshot(
+                    OfferProof(), object(), self.selected, "fake-oidc", self.helper.token,
+                    offer_snapshot=True)
+        self.assertEqual(
+            (observed["before"].st_dev, observed["before"].st_ino, observed["before"].st_size),
+            (observed["after"].st_dev, observed["after"].st_ino, observed["after"].st_size))
+        [stage] = list(self.root.iterdir())
+        self.assertFalse((stage / "sealed.json").exists())
+
+    def test_created_offer_rejects_archive_change_after_validation_before_preseal(self):
+        observed = {}
+        validate_archives = intake._validate_archives
+
+        class OfferProof:
+            policy = SimpleNamespace(purpose="execution")
+            snapshot_receipt_sha256 = None
+
+        def validate_then_mutate(proven, **descriptors):
+            snapshot = validate_archives(proven, **descriptors)
+            descriptor = descriptors["source_fd"]
+            before = os.fstat(descriptor)
+            original = os.pread(descriptor, 1, 0)
+            self.assertEqual(len(original), 1)
+            os.pwrite(descriptor, bytes([original[0] ^ 0xff]), 0)
+            os.fsync(descriptor)
+            after = os.fstat(descriptor)
+            observed.update(before=before, after=after)
+            return snapshot
+
+        with mock.patch.object(run_factory, "BootstrapNativeProof", OfferProof), \
+             mock.patch.object(intake.admission, "require_intake_reader", side_effect=self.ticket), \
+             mock.patch.object(intake.admission, "require_intake_native", side_effect=self.ticket), \
+             mock.patch.object(intake.admission, "require_intake_post_download_reader",
+                               side_effect=self.ticket), \
+             mock.patch.object(intake.admission, "require_intake_seal_native",
+                               side_effect=self.ticket), \
+             mock.patch.object(intake, "_validate_archives", side_effect=validate_then_mutate), \
+             mock.patch.object(acquisition.http.client, "HTTPSConnection", side_effect=self.fx.factory):
+            with self.assertRaisesRegex(Denied, "^intake-stage-held$"):
+                intake.stage_run_snapshot(
+                    OfferProof(), object(), self.selected, "fake-oidc", self.helper.token,
+                    offer_snapshot=True)
+        self.assertEqual(
+            (observed["before"].st_dev, observed["before"].st_ino, observed["before"].st_size),
+            (observed["after"].st_dev, observed["after"].st_ino, observed["after"].st_size))
+        [stage] = list(self.root.iterdir())
+        self.assertFalse((stage / "sealed.json").exists())
 
     def test_different_current_matrix_job_reuses_bytes_preserves_original_job(self):
         first = self.stage()
