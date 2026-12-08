@@ -118,6 +118,8 @@ def continuation_origin():
 
 
 def validate_continuation_descriptor(value, workflow_sha256, reusable_sha):
+    if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 52:
+        return _validate_fifty_second_descriptor(value, workflow_sha256, reusable_sha)
     if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 51:
         return _validate_fifty_first_descriptor(value, workflow_sha256, reusable_sha)
     if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 50:
@@ -261,7 +263,7 @@ def validate_continuation_commit(commit_native, value, caller_sha, run_id, reusa
                     43: FORTY_THIRD_MAIN, 44: FORTY_FOURTH_MAIN, 45: FORTY_FIFTH_MAIN,
                     46: FORTY_SIXTH_DELIVERY_MAIN, 47: FORTY_SEVENTH_MAIN,
                     48: FORTY_EIGHTH_DELIVERY_MAIN, 49: FORTY_NINTH_MAIN,
-                    50: FIFTIETH_MAIN, 51: FIFTY_FIRST_MAIN}
+                    50: FIFTIETH_MAIN, 51: FIFTY_FIRST_MAIN, 52: FIFTY_SECOND_MAIN}
     require(type(parents) is list and 1 <= len(parents) <= 2
             and all(type(p) is dict and type(p.get("sha")) is str and re.fullmatch("[0-9a-f]{40}", p["sha"])
                     for p in parents) and parents[0]["sha"] == predecessors[value["schema"]]
@@ -318,6 +320,8 @@ ORIGIN_NO_INTAKE = "6019bd8ca2ee3b2784ed90a9c759a7585170a8e385f259e1f4727b308355
 
 
 def validate_continuation_qualification(value):
+    if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 52:
+        return _validate_fifty_second_qualification(value)
     if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 51:
         return _validate_fifty_first_qualification(value)
     if type(value) is dict and type(value.get("schema")) is int and value["schema"] == 50:
@@ -4701,4 +4705,99 @@ def _validate_fifty_first_qualification(value):
     require(bootstrap["sha256"] == FIFTY_FIRST_BOOTSTRAP
             and PurePosixPath(bootstrap["path"]).parent == PurePosixPath(bank["path"]).parent,
             "continuation-fifty-first-original-locators")
+    return identities
+
+
+# C52 stopped after writing one exact intake prefix but before sealing it. Its
+# empty bank, unchanged configuration catalogue and immutable prefix
+# authorize one protected successor without adopting or repairing that prefix.
+FIFTY_SECOND_MAIN = "b0b5d7e17f649cc20b2347087e6198b5d3b16354"
+FIFTY_SECOND_RUN = 47983583241
+FIFTY_SECOND_CHECKS = (147204043794, 147211363415)
+FIFTY_SECOND_GRAPH = "2944b23b58acc6946d7459fd6d57a8932f04511abc4768e402d9681b63ba6754"
+FIFTY_SECOND_REUSABLE = "4d3747b86d39469aa10dd614014ede3ea1b3d33d"
+FIFTY_SECOND_BOOTSTRAP = "2b09089a61bb53bd894ed5e9c3884a438d72f96f5649f3795e441b7567b1608e"
+FIFTY_SECOND_QUALIFICATION = "d52c14d52bb1ceaf2a78927e88ac65164748b86b7465ebab67eaebbca136879d"
+FIFTY_SECOND_REASON = "terminal-original-push-with-unsealed-intake-and-no-lease"
+FIFTY_SECOND_SUCCESSOR_REUSABLE = "4d3747b86d39469aa10dd614014ede3ea1b3d33d"
+FIFTY_SECOND_SUCCESSOR_WORKFLOW = "46d67d3f425229385aba558870062f99095b16fda79cd1e079e870eb9cbbd855"
+
+
+def fifty_second_native_projection(run, inventory, checks):
+    return _terminal_native_projection(run, inventory, checks, FIFTY_SECOND_REUSABLE,
+                                       FIFTY_SECOND_GRAPH, FIFTY_SECOND_CHECKS,
+                                       FIFTY_SECOND_MAIN)
+
+
+def _validate_fifty_second_descriptor(value, workflow_sha256, reusable_sha):
+    require(all(type(item) is str for item in (
+                FIFTY_SECOND_QUALIFICATION, FIFTY_SECOND_SUCCESSOR_REUSABLE,
+                FIFTY_SECOND_SUCCESSOR_WORKFLOW)),
+            "continuation-fifty-second-successor-unpublished")
+    cell_contract._commit(FIFTY_SECOND_MAIN)
+    cell_contract._commit(FIFTY_SECOND_SUCCESSOR_REUSABLE)
+    engine_policy._hash(FIFTY_SECOND_SUCCESSOR_WORKFLOW)
+    engine_policy._keys(value, {"schema", "reason", "qualification", "successor"})
+    ref = engine_policy._keys(value["qualification"], {"path", "sha256"})
+    engine_policy._path(ref["path"])
+    require(type(value["schema"]) is int and value["schema"] == 52
+            and value["reason"] == FIFTY_SECOND_REASON
+            and ref["sha256"] == FIFTY_SECOND_QUALIFICATION,
+            "continuation-fifty-second-qualification")
+    successor = value["successor"]
+    _validate_pinned_operating_successor(
+        successor, workflow_sha256, reusable_sha,
+        first_parent=FIFTY_SECOND_MAIN,
+        expected_workflow=FIFTY_SECOND_SUCCESSOR_WORKFLOW,
+        expected_reusable=FIFTY_SECOND_SUCCESSOR_REUSABLE,
+        reason="continuation-fifty-second-successor")
+    require(successor["source_sha"] != FIFTY_SECOND_MAIN
+            and successor["run_id"] > FIFTY_SECOND_RUN,
+            "continuation-fifty-second-replay")
+    return value
+
+
+def _validate_fifty_second_qualification(value):
+    require(type(FIFTY_SECOND_GRAPH) is str
+            and type(FIFTY_SECOND_QUALIFICATION) is str,
+            "continuation-fifty-second-history-unpublished")
+    engine_policy._keys(value, {"schema", "purpose", "native_fifty_second",
+                                "previous_qualification", "retirement"})
+    require(type(value["schema"]) is int and value["schema"] == 52
+            and value["purpose"] == FIFTY_SECOND_REASON
+            and ledger.digest(value) == FIFTY_SECOND_QUALIFICATION
+            and ledger.digest(value["native_fifty_second"]) == FIFTY_SECOND_GRAPH,
+            "continuation-fifty-second-history")
+    previous = value["previous_qualification"]
+    require(type(previous) is dict and previous.get("schema") == 51,
+            "continuation-fifty-second-previous-schema")
+    identities = _validate_fifty_first_qualification(previous)
+    retired = engine_policy._keys(
+        value["retirement"], {"original_bootstrap", "original_bank",
+                              "intake_prefix", "catalogues"})
+    bootstrap = engine_policy._keys(
+        retired["original_bootstrap"], {"path", "sha256", "device", "inode"})
+    bank = engine_policy._keys(
+        retired["original_bank"], {"path", "state_file_sha256", "device", "inode"})
+    prefix = engine_policy._keys(
+        retired["intake_prefix"], {"name", "device", "inode", "intent_sha256", "inventory_sha256"})
+    for locator in (bootstrap, bank):
+        engine_policy._path(locator["path"])
+    for locator in (bootstrap, bank, prefix):
+        for coordinate in ("device", "inode"):
+            engine_policy._integer(locator[coordinate], 1, 2**63 - 1)
+    for digest in (bank["state_file_sha256"], prefix["name"],
+                   prefix["intent_sha256"], prefix["inventory_sha256"]):
+        engine_policy._hash(digest)
+    require(bootstrap["sha256"] == FIFTY_SECOND_BOOTSTRAP
+            and PurePosixPath(bootstrap["path"]).parent == PurePosixPath(bank["path"]).parent,
+            "continuation-fifty-second-original-locators")
+    previous_catalogues = previous["catalogues"]
+    intake = previous_catalogues["native_intake_catalogue"]
+    require(prefix["name"] not in intake and retired["catalogues"] == {
+                **previous_catalogues,
+                "native_intake_catalogue": {
+                    **intake, prefix["name"]: prefix["inventory_sha256"],
+                },
+            }, "continuation-fifty-second-exact-prefix-extension")
     return identities
