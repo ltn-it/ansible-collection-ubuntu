@@ -1,0 +1,44 @@
+{
+  "bank": {
+    "challenges": 2,
+    "device": 64517,
+    "inode": 2231250,
+    "leases": 0,
+    "path": "/var/lib/lightning-it/g06-runtime-root-6848ed621bfd41cbae720bc576c6eeb4/oidc-config-successor-b32edf93259b628ebce963b83a48cdf2/ledger",
+    "state_sha256": "928aef67306a79c74f13261f70dade95467a227d8911752c075e1a20b1b46d2a",
+    "tokens": 0
+  },
+  "bootstrap": {
+    "device": 64517,
+    "inode": 2231254,
+    "path": "/var/lib/lightning-it/g06-runtime-root-6848ed621bfd41cbae720bc576c6eeb4/oidc-config-successor-b32edf93259b628ebce963b83a48cdf2/bootstrap.json",
+    "sha256": "3fc125d831944761821d308d9cbf9388e74e7db9c5e4a21625da5835cc0c2044"
+  },
+  "catalogue_counts": {
+    "configuration": 33,
+    "intake": 44
+  },
+  "check_run_ids": [
+    148185324978,
+    148198364740
+  ],
+  "github_writes": 0,
+  "host_writes": 0,
+  "native_graph_sha256": "7476c5dd4cac8b41f5e56489e5447beefd60c45637554c3066f658c25b49425d",
+  "previous_qualification_sha256": "f460b867c72e4fc3fb661fd92a1f205f54541a53ad51b98400751d2b98fd22fd",
+  "qualification_sha256": "cadec0a52a4873c8250e6ddf2a6db558941775fe141f58ee9474cf9ca7d3d11d",
+  "run": 48268208996,
+  "run_attempt": 1,
+  "schema": 1,
+  "sealed_intake": {
+    "catalogue_sha256": "825f710dd01b4e289dbec03eb18ef84112169694ff41762bc7b18334773e5506",
+    "device": 64517,
+    "inode": 2231253,
+    "intent_sha256": "278f46ab2002ff55ab5ec8b3545e57de6d2a6c35a3787cff1e1c51f45ad3bf99",
+    "name": "ce74f1727e496ad6f4e5c5403beaa5db2dc6fe98c1509be4c01c64ba977c7821",
+    "seal_sha256": "a0da518d95898c774dd83f96f3ee1b0b3a5d4bf7a1358fd97f1d311d801ab8dc"
+  },
+  "source_evidence_sha256": "bdecbd6d9b61d90d1cabd5c412fbd885fdefe7faf4ad324101f6b6046873decf",
+  "source_sha": "ac897084ac4c77f22b9683dcef1d18e65b03329a",
+  "state": "C58_SCHEMA57_QUALIFICATION_OFFLINE_MATERIALIZED"
+}

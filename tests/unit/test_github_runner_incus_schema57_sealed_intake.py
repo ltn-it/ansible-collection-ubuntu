@@ -1,0 +1,376 @@
+"""Schema-57 exact C58 sealed-intake-only successor."""
+
+import json
+import sys
+import unittest
+from copy import deepcopy
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+
+FILES = Path(__file__).resolve().parents[2] / "roles/github_runner/files"
+sys.path.insert(0, str(FILES))
+
+from incus_lease_issuer import ledger, operating_cells, run_factory, runtime_rpc
+from incus_lease_issuer.identity import Denied
+
+
+SUCCESSOR = "1" * 40
+INTAKE_NAME = "ce74f1727e496ad6f4e5c5403beaa5db2dc6fe98c1509be4c01c64ba977c7821"
+INTAKE_CATALOGUE = "825f710dd01b4e289dbec03eb18ef84112169694ff41762bc7b18334773e5506"
+INTAKE_INTENT = "278f46ab2002ff55ab5ec8b3545e57de6d2a6c35a3787cff1e1c51f45ad3bf99"
+INTAKE_SEAL = "a0da518d95898c774dd83f96f3ee1b0b3a5d4bf7a1358fd97f1d311d801ab8dc"
+BANK_STATE = "928aef67306a79c74f13261f70dade95467a227d8911752c075e1a20b1b46d2a"
+
+
+def _qualification():
+    old = {
+        "native_intake_catalogue": {"2" * 64: "3" * 64},
+        "native_run_configuration_catalogue": {"4" * 64: "5" * 64},
+    }
+    previous = {"schema": 56, "retirement": {"catalogues": old}}
+    intake = {
+        "name": INTAKE_NAME,
+        "device": 64517,
+        "inode": 2231253,
+        "seal_sha256": INTAKE_SEAL,
+        "intent_sha256": INTAKE_INTENT,
+        "catalogue_sha256": INTAKE_CATALOGUE,
+    }
+    native = {"run": {"id": operating_cells.FIFTY_SEVENTH_RUN}, "jobs": []}
+    value = {
+        "schema": 57,
+        "purpose": operating_cells.FIFTY_SEVENTH_REASON,
+        "native_fifty_seventh": native,
+        "previous_qualification": previous,
+        "previous_bootstrap": {
+            "path": "/var/lib/lightning-it/g06-runtime-root-6848ed621bfd41cbae720bc576c6eeb4/oidc-config-successor-b32edf93259b628ebce963b83a48cdf2/bootstrap.json",
+            "sha256": operating_cells.FIFTY_SEVENTH_BOOTSTRAP,
+            "device": 64517,
+            "inode": 2231254,
+        },
+        "previous_bank": {
+            "path": "/var/lib/lightning-it/g06-runtime-root-6848ed621bfd41cbae720bc576c6eeb4/oidc-config-successor-b32edf93259b628ebce963b83a48cdf2/ledger",
+            "device": 64517,
+            "inode": 2231250,
+            "state_file_sha256": BANK_STATE,
+        },
+        "sealed_intake": intake,
+        "catalogues": {
+            "native_intake_catalogue": old["native_intake_catalogue"]
+                                       | {intake["name"]: intake["catalogue_sha256"]},
+            "native_run_configuration_catalogue":
+                old["native_run_configuration_catalogue"].copy(),
+        },
+    }
+    return value, native, previous
+
+
+def _descriptor():
+    return {
+        "schema": 57,
+        "reason": operating_cells.FIFTY_SEVENTH_REASON,
+        "qualification": {
+            "path": "/private/c58-schema57-qualification.json",
+            "sha256": operating_cells.FIFTY_SEVENTH_QUALIFICATION,
+        },
+        "successor": {
+            "source_sha": SUCCESSOR,
+            "run_id": operating_cells.FIFTY_SEVENTH_RUN + 1,
+            "run_attempt": 1,
+            "first_parent": operating_cells.FIFTY_SEVENTH_MAIN,
+            "source_workflow_sha256": operating_cells.FIFTY_SEVENTH_SUCCESSOR_WORKFLOW,
+            "reusable_sha": operating_cells.FIFTY_SEVENTH_SUCCESSOR_REUSABLE,
+        },
+    }
+
+
+class Schema57QualificationTests(unittest.TestCase):
+    def _validate(self, value, native, previous):
+        identities = {"runtime_lease_count": 0}
+        with (
+            mock.patch.object(operating_cells, "FIFTY_SEVENTH_QUALIFICATION",
+                              ledger.digest(value)),
+            mock.patch.object(operating_cells, "FIFTY_SEVENTH_GRAPH",
+                              ledger.digest(native)),
+            mock.patch.object(operating_cells, "_validate_fifty_sixth_qualification",
+                              return_value=identities) as prior,
+        ):
+            result = operating_cells.validate_continuation_qualification(value)
+        prior.assert_called_once_with(previous)
+        return result
+
+    def test_exact_published_pins_and_descriptor_parent(self):
+        self.assertEqual(operating_cells.FIFTY_SEVENTH_MAIN,
+                         "ac897084ac4c77f22b9683dcef1d18e65b03329a")
+        self.assertEqual(operating_cells.FIFTY_SEVENTH_RUN, 48268208996)
+        self.assertEqual(operating_cells.FIFTY_SEVENTH_CHECKS,
+                         (148185324978, 148198364740))
+        self.assertEqual(operating_cells.FIFTY_SEVENTH_GRAPH,
+                         "7476c5dd4cac8b41f5e56489e5447beefd60c45637554c3066f658c25b49425d")
+        self.assertEqual(operating_cells.FIFTY_SEVENTH_QUALIFICATION,
+                         "cadec0a52a4873c8250e6ddf2a6db558941775fe141f58ee9474cf9ca7d3d11d")
+        self.assertEqual(operating_cells.FIFTY_SEVENTH_SUCCESSOR_REUSABLE,
+                         "4d3747b86d39469aa10dd614014ede3ea1b3d33d")
+        self.assertEqual(operating_cells.FIFTY_SEVENTH_SUCCESSOR_WORKFLOW,
+                         "77d739d6907bec9eb6b714852ff8f97945f34ef7a140542be19f42c100c8c22d")
+        descriptor = _descriptor()
+        self.assertIs(operating_cells.validate_continuation_descriptor(
+            descriptor, operating_cells.FIFTY_SEVENTH_SUCCESSOR_WORKFLOW,
+            operating_cells.FIFTY_SEVENTH_SUCCESSOR_REUSABLE), descriptor)
+        operating_cells.validate_continuation_commit(
+            {"sha": SUCCESSOR,
+             "parents": [{"sha": operating_cells.FIFTY_SEVENTH_MAIN}]},
+            descriptor, SUCCESSOR, operating_cells.FIFTY_SEVENTH_RUN + 1,
+            operating_cells.FIFTY_SEVENTH_SUCCESSOR_REUSABLE)
+
+    def test_descriptor_rejects_stale_parent_workflow_and_replay(self):
+        for field, value, reason in (
+            ("first_parent", "2" * 40, "continuation-fifty-seventh-successor"),
+            ("source_workflow_sha256", "3" * 64,
+             "continuation-fifty-seventh-successor"),
+            ("run_id", operating_cells.FIFTY_SEVENTH_RUN,
+             "continuation-fifty-seventh-replay"),
+        ):
+            changed = deepcopy(_descriptor())
+            changed["successor"][field] = value
+            with self.subTest(field=field), self.assertRaisesRegex(Denied, reason):
+                operating_cells.validate_continuation_descriptor(
+                    changed, changed["successor"]["source_workflow_sha256"],
+                    changed["successor"]["reusable_sha"])
+
+    def test_schema56_descriptor_cannot_replay_schema57_evidence(self):
+        changed = deepcopy(_descriptor())
+        changed["schema"] = 56
+        with self.assertRaisesRegex(Denied,
+                                   "continuation-fifty-sixth-qualification"):
+            operating_cells.validate_continuation_descriptor(
+                changed, changed["successor"]["source_workflow_sha256"],
+                changed["successor"]["reusable_sha"])
+
+    def test_qualification_extends_only_the_intake_catalogue(self):
+        value, native, previous = _qualification()
+        self.assertEqual(self._validate(value, native, previous),
+                         {"runtime_lease_count": 0})
+        for mutation in ("missing", "extra-intake", "extra-config",
+                         "wrong-intake-digest"):
+            changed = deepcopy(value)
+            if mutation == "missing":
+                changed["catalogues"]["native_intake_catalogue"].pop(INTAKE_NAME)
+            elif mutation == "extra-intake":
+                changed["catalogues"]["native_intake_catalogue"]["9" * 64] = "a" * 64
+            elif mutation == "extra-config":
+                changed["catalogues"]["native_run_configuration_catalogue"]["b" * 64] = "c" * 64
+            else:
+                changed["catalogues"]["native_intake_catalogue"][INTAKE_NAME] = "d" * 64
+            with self.subTest(mutation=mutation), self.assertRaisesRegex(
+                    Denied, "continuation-fifty-seventh-catalogue-extension"):
+                self._validate(changed, native, previous)
+
+    def test_qualification_rejects_previous_schema_and_locator_drift(self):
+        value, native, previous = _qualification()
+        changed = deepcopy(value)
+        changed["previous_qualification"]["schema"] = 55
+        with self.assertRaisesRegex(Denied,
+                                   "continuation-fifty-seventh-previous-schema"):
+            self._validate(changed, native, changed["previous_qualification"])
+        changed = deepcopy(value)
+        changed["previous_bank"]["path"] = "/private/other/ledger"
+        with self.assertRaisesRegex(Denied,
+                                   "continuation-fifty-seventh-original-locators"):
+            self._validate(changed, native, previous)
+
+    def test_native_family_and_prelease_use_exact_c58_tuple(self):
+        projected = object()
+        with mock.patch.object(operating_cells, "_terminal_native_projection",
+                               return_value=projected) as projection:
+            self.assertIs(operating_cells.fifty_seventh_native_projection({}, {}, []),
+                          projected)
+        projection.assert_called_once_with(
+            {}, {}, [], operating_cells.FIFTY_SEVENTH_REUSABLE,
+            operating_cells.FIFTY_SEVENTH_GRAPH,
+            operating_cells.FIFTY_SEVENTH_CHECKS,
+            operating_cells.FIFTY_SEVENTH_MAIN)
+
+        with mock.patch.object(
+                run_factory, "_revalidate_sealed_intake_only_prelease") as validator:
+            run_factory._revalidate_fifty_seventh_prelease(
+                {"qualification": "c58"}, "/active-bank")
+        validator.assert_called_once_with(
+            {"qualification": "c58"}, "/active-bank", 56,
+            operating_cells.FIFTY_SEVENTH_RUN,
+            operating_cells.FIFTY_SEVENTH_MAIN,
+            operating_cells.FIFTY_SEVENTH_REUSABLE,
+            operating_cells.FIFTY_SEVENTH_CHECKS[0],
+            "continuation-fifty-seventh")
+
+    def test_current_catalogue_uses_schema57_direct_catalogues(self):
+        retired = {"d" * 64: "e" * 64}
+        qualified = (
+            {"schema": 57},
+            {"catalogues": {"native_run_configuration_catalogue": retired}},
+            {},
+            None,
+        )
+        current = object()
+        with (
+            mock.patch.object(run_factory, "_continuation_receipt",
+                              return_value=qualified),
+            mock.patch.object(run_factory, "_continuation_origin_absent"),
+            mock.patch.object(run_factory.run_intake, "_directory_identity",
+                              return_value=(41, 42)),
+            mock.patch.object(run_factory.run_intake, "_entries",
+                              return_value=set(retired)),
+            mock.patch.object(run_factory.installation, "_open_directory",
+                              return_value=current),
+            mock.patch.object(run_factory, "_read_complete") as read_complete,
+            mock.patch.object(run_factory.os, "close"),
+        ):
+            self.assertEqual(list(run_factory._current_configuration_catalogue(
+                SimpleNamespace(value={}), object())), [])
+        read_complete.assert_not_called()
+
+    def test_origin_chain_checks_schema57_then_preserves_current_successor(self):
+        catalogues = {
+            "native_intake_catalogue": {},
+            "native_run_configuration_catalogue": {},
+        }
+        receipt48 = {"schema": 48, "catalogues": catalogues}
+        receipt50 = {"schema": 50, "retirement": {"catalogues": catalogues},
+                     "previous_qualification": receipt48}
+        receipt51 = {"schema": 51, "catalogues": catalogues,
+                     "previous_qualification": receipt50}
+        receipt52 = {"schema": 52, "retirement": {"catalogues": catalogues},
+                     "previous_qualification": receipt51}
+        receipt53 = {"schema": 53, "catalogues": catalogues,
+                     "previous_qualification": receipt52}
+        receipt54 = {"schema": 54, "retirement": {"catalogues": catalogues},
+                     "previous_qualification": receipt53}
+        receipt56 = {"schema": 56, "retirement": {"catalogues": catalogues},
+                     "previous_qualification": receipt54}
+        receipt57 = {"schema": 57, "catalogues": catalogues,
+                     "previous_qualification": receipt56}
+        successor = _descriptor()["successor"]
+        current = run_factory._BoundSuccessor(ledger.canonical(successor), object())
+
+        class EndOfRelevantChain(Exception):
+            pass
+
+        with (
+            mock.patch.object(run_factory, "_revalidate_fifty_seventh_prelease") as c57,
+            mock.patch.object(run_factory, "_revalidate_fifty_sixth_prelease",
+                              return_value=current) as c56,
+            mock.patch.object(run_factory, "_revalidate_fifty_fourth_prelease"),
+            mock.patch.object(run_factory, "_revalidate_fifty_third_prelease"),
+            mock.patch.object(run_factory, "_revalidate_fifty_second_prelease"),
+            mock.patch.object(run_factory, "_revalidate_fifty_first_prelease"),
+            mock.patch.object(run_factory, "_revalidate_fiftieth_prelease",
+                              return_value=current) as c50,
+            mock.patch.object(run_factory, "_revalidate_forty_eighth_prelease",
+                              side_effect=EndOfRelevantChain) as c48,
+            self.assertRaises(EndOfRelevantChain),
+        ):
+            run_factory._continuation_origin_observations(
+                SimpleNamespace(value={"ledger_path": "/new/c59/ledger"}),
+                ({"schema": 57, "successor": successor}, receipt57, {}, None))
+        c57.assert_called_once_with(receipt57, "/new/c59/ledger")
+        c56.assert_called_once_with(receipt56, "/new/c59/ledger", successor)
+        c50.assert_called_once_with(
+            receipt50, "/new/c59/ledger", successor, current_successor=current)
+        c48.assert_called_once_with(
+            receipt48, "/new/c59/ledger", successor, current_successor=current)
+
+    def test_native_reader_uses_exact_c58_family(self):
+        get = object()
+        expected = object()
+        with mock.patch.object(run_factory, "_terminal_family",
+                               return_value=expected) as family:
+            self.assertIs(run_factory._continuation_fifty_seventh_native(get),
+                          expected)
+        family.assert_called_once_with(
+            get, operating_cells.FIFTY_SEVENTH_RUN,
+            operating_cells.FIFTY_SEVENTH_CHECKS,
+            operating_cells.fifty_seventh_native_projection)
+
+    def test_schema57_observer_uses_current_lightweight_reader(self):
+        who = SimpleNamespace(
+            run_id=500, caller_sha="1" * 40, reusable_sha="3" * 40,
+            job_id=502, check_run_id=503)
+        origin = {
+            "run_id": 500, "source_sha": "1" * 40,
+            "reusable_sha": "3" * 40, "job_id": 500, "check_run_id": 501,
+        }
+        bootstrap = SimpleNamespace(value={
+            "runtime": {"authentication_timeout_seconds": 90},
+            "operating_continuation": {"schema": 57},
+        })
+        proof = SimpleNamespace(policy=object())
+        configuration = SimpleNamespace(
+            runtime_config_path="/private/configuration",
+            runtime_config_sha256="f" * 64)
+        observer = mock.Mock(return_value=(None, who, 60))
+        native = mock.Mock()
+
+        class PastObserverRouting(Exception):
+            pass
+
+        with (
+            mock.patch.object(run_factory, "challenge_bootstrap",
+                              return_value={"nonce": "4" * 64,
+                                            "audience": "synthetic"}),
+            mock.patch.object(runtime_rpc, "_authentication",
+                              return_value={"nonce": "4" * 64, "token": "token",
+                                            "api_token": "api-token"}),
+            mock.patch.object(run_factory, "verify_bootstrap_native",
+                              return_value=proof),
+            mock.patch.object(run_factory, "find_existing_configuration",
+                              return_value=configuration),
+            mock.patch.object(run_factory, "require_bootstrap_observer_reader",
+                              observer),
+            mock.patch.object(run_factory, "require_bootstrap_native", native),
+            mock.patch.object(run_factory, "read_configuration_origin",
+                              return_value=origin),
+            mock.patch.object(runtime_rpc, "_write"),
+            mock.patch.object(runtime_rpc, "RuntimeRPC",
+                              side_effect=PastObserverRouting),
+            self.assertRaises(PastObserverRouting),
+        ):
+            runtime_rpc.BootstrapRuntimeRPC(
+                "/private/bootstrap", "5" * 64)._observe(
+                    object(), bootstrap, "heavy/keycloak-heavy/ubuntu-24.04",
+                    "observe-profile")
+        observer.assert_called_once()
+        native.assert_not_called()
+
+    def test_exact_read_only_evidence_binds_sealed_intake_and_empty_bank(self):
+        evidence = json.loads((Path(__file__).parent / "fixtures"
+            / "g06-c58-schema57-qualification-evidence.json").read_bytes())
+        self.assertEqual(evidence["state"],
+                         "C58_SCHEMA57_QUALIFICATION_OFFLINE_MATERIALIZED")
+        self.assertEqual((evidence["github_writes"], evidence["host_writes"]),
+                         (0, 0))
+        self.assertEqual((evidence["bank"]["leases"], evidence["bank"]["tokens"]),
+                         (0, 0))
+        self.assertEqual(evidence["bank"]["challenges"], 2)
+        self.assertEqual(evidence["catalogue_counts"],
+                         {"configuration": 33, "intake": 44})
+        self.assertEqual(evidence["sealed_intake"], {
+            "catalogue_sha256": INTAKE_CATALOGUE,
+            "device": 64517,
+            "inode": 2231253,
+            "intent_sha256": INTAKE_INTENT,
+            "name": INTAKE_NAME,
+            "seal_sha256": INTAKE_SEAL,
+        })
+        self.assertEqual(evidence["bank"]["state_sha256"], BANK_STATE)
+        self.assertEqual(evidence["native_graph_sha256"],
+                         operating_cells.FIFTY_SEVENTH_GRAPH)
+        self.assertEqual(evidence["qualification_sha256"],
+                         operating_cells.FIFTY_SEVENTH_QUALIFICATION)
+        self.assertEqual(evidence["previous_qualification_sha256"],
+                         operating_cells.FIFTY_SIXTH_QUALIFICATION)
+
+
+if __name__ == "__main__":
+    unittest.main()
