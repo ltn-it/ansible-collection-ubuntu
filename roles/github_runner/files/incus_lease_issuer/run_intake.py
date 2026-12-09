@@ -675,11 +675,19 @@ def stage_run_snapshot(proof, connected_socket, selected, token, api_token, *, e
         # A newly sealed offer returns only a digest. Opening it on the next
         # authenticated socket still requires a full host read before any
         # derived configuration can be created.
-        revalidate = admission.require_intake_reader if created and offer_snapshot else admission.require_intake_native
-        again = revalidate(proof, connected_socket, selected, token, api_token)
-        require(again[0] == worker and again[1] == who and time.monotonic() < deadline,
-                "intake-stage-native-drift")
+        if created and offer_snapshot:
+            # The offer has no operating authority and the next authenticated
+            # socket performs the full host read again. Its still-open archive
+            # FDs were checked after the full seal gate above, so do not spend
+            # the original OIDC deadline on another remote job/collector read.
+            require(time.monotonic() < deadline, "intake-stage-native-drift")
+        else:
+            again = admission.require_intake_native(
+                proof, connected_socket, selected, token, api_token)
+            require(again[0] == worker and again[1] == who
+                    and time.monotonic() < deadline, "intake-stage-native-drift")
         _sealed_state_unchanged(stage, receipt_sha)
+        require(time.monotonic() < deadline, "intake-stage-native-drift")
         check = installation._open_directory(ROOT)
         try:
             require(_directory_identity(check) == root_identity
