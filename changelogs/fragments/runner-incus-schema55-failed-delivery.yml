@@ -1,0 +1,10 @@
+---
+bugfixes:
+  - >-
+    github_runner - preserve the exact closed C55 failed delivery as a
+    fail-closed Schema 55 continuation and require a distinct empty successor
+    bank before revalidating its immutable lease, archive, and catalogues.
+  - >-
+    github_runner - allow only the bounded fence-renewal prewrite readback to
+    observe an expired old timed element while retaining exact ownership,
+    policy, tuple, deadline, and postwrite verification.

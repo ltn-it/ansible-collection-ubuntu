@@ -402,12 +402,18 @@ class HostPolicyTests(unittest.TestCase):
              mock.patch.object(namespace, "_fresh", return_value=record), mock.patch.object(namespace, "_signed") as signed, \
              mock.patch.object(namespace, "_owned", return_value=({}, 85000, 4, 1800000090)), \
              mock.patch.object(host.time, "time", return_value=1800000000), \
-             mock.patch.object(host, "_readback", side_effect=[(17, 20, 0, 0), (17, 20, 83000, 1800000090)]), \
+             mock.patch.object(host, "_readback", side_effect=[(17, 20, 0, 0),
+                                                               (17, 20, 83000, 1800000090)]) as readback, \
              mock.patch.object(host, "_nft", side_effect=send) as nft:
             receipt = host.grant(str(self.path), self.sha, prepared, store, object(), object(), effect)
             self.assertRegex(receipt, r"^[0-9a-f]{64}$")
             self.assertEqual(nft.call_count, 1)
             self.assertEqual(signed.call_count, 3)
+            self.assertEqual(readback.call_args_list[0], mock.call(
+                selected, tuple_value=(41, "10.250.23.2"), maximum_ms=5400000, allow_expiring=True))
+            self.assertEqual(readback.call_args_list[1], mock.call(
+                selected, tuple_value=(41, "10.250.23.2"), maximum_ms=84000,
+                expected_deadline=1800000090))
             with self.assertRaisesRegex(Denied, "host-api-grant-replay"):
                 host.grant(str(self.path), self.sha, prepared, store, object(), object(), effect)
         store.begin.assert_not_called()
