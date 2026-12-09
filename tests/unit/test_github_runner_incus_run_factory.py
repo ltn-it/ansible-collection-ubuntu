@@ -726,15 +726,20 @@ class RootConfigurationTests(unittest.TestCase):
             self.assertFalse(factory_returned, "RPC repeated the factory's final host check")
             checks_host = kwargs.get("check_host_resources", True)
             native_checks.append(checks_host)
-            if len(phases) == 1 and len(native_checks) == 8:
-                raise Denied("bootstrap-native-expired")
             if checks_host and len(phases) == 1 and native_checks.count(True) == 3:
                 raise Denied("bootstrap-native-expired")
             if checks_host and not host_available:
                 raise Denied("forbidden former host resource")
             if checks_host and lose_host_after_sealing and any(self.directory.glob("*/sealed-inventory.json")):
                 raise Denied("former host resource appeared before configuration handoff")
-            return read_native(*args, **kwargs)
+            result = read_native(*args, **kwargs)
+            # Reproduce the observed failure if a sixth current-job read is
+            # reintroduced and exhausts the original proof after completing.
+            if len(phases) == 1 and len(native_checks) == 6:
+                tickets = [item for item in factory._PROOFS if item.connected() is args[0]]
+                self.assertEqual(len(tickets), 1)
+                object.__setattr__(tickets[0], "expires_monotonic", factory.time.monotonic() - 1)
+            return result
 
         def round_trip(snapshot):
             received, errors = [], []
@@ -778,7 +783,7 @@ class RootConfigurationTests(unittest.TestCase):
              mock.patch.object(acquisition, "_native", return_value=native) as native_reader:
             snapshot = round_trip(None)
             self.assertEqual(snapshot["type"], "snapshot-ready")
-            self.assertEqual(native_checks, [False, False, True, False, True, False])
+            self.assertEqual(native_checks, [False, False, True, False, True])
             self.assertEqual(archive_reader.call_count, 1)
             self.assertEqual(tree_reader.call_count, 0)
             self.assertEqual(native_reader.call_count, 0)
