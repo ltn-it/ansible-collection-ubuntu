@@ -443,7 +443,11 @@ def grant(path, expected, prepared, store, worker, config, effect_id):
                 "host-api-paired-namespace-not-live")
         peer = str(ipaddress.IPv4Interface(private.peer).ip)
         pair = (creator["host_ifindex"], peer)
-        handle, gate, _, _ = _readback(policy, tuple_value=pair, maximum_ms=5400000)
+        # The paired old grant may be in nft's conservative final
+        # ``expires: 0`` projection.  It authorizes nothing new; the exact tuple,
+        # table, gate and full ruleset remain mandatory before the new send.
+        handle, gate, _, _ = _readback(
+            policy, tuple_value=pair, maximum_ms=5400000, allow_expiring=True)
         require(handle == baseline["nft_table_handle"], "host-api-baseline-handle-drift")
         latest = namespace._fresh(prepared, store, worker, config)
         require(latest["authorizations"][-1] == record["authorizations"][-1], "host-api-authorization-drift")

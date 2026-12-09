@@ -308,7 +308,7 @@ def _rules(policy, prepared, deadline=0):
     return {"nftables": [{"add": obj} for obj in objects]}
 
 
-def _rules_readback(policy, prepared, *, maximum_ms=0, expected_deadline=None):
+def _rules_readback(policy, prepared, *, maximum_ms=0, expected_deadline=None, allow_expiring=False):
     """Strict namespace-wide semantic inventory; unknown schemas fail closed.
 
     nft1.0.9 JSON timers are integer seconds, floored on output. Check the
@@ -316,6 +316,7 @@ def _rules_readback(policy, prepared, *, maximum_ms=0, expected_deadline=None):
     lower-bound ms liveness value. No alternate unit/schema is guessed; the
     independently checked absolute per-packet deadline remains mandatory.
     """
+    require(type(allow_expiring) is bool, "fence-expiring-read-mode")
     data = identity.decode_json(_nft(policy, prepared, "-j", "-T", "list", "ruleset"))
     require(type(data) is dict and set(data) == {"nftables"} and type(data["nftables"]) is list,
             "fence-nft-schema")
@@ -342,7 +343,8 @@ def _rules_readback(policy, prepared, *, maximum_ms=0, expected_deadline=None):
                 require(type(element) is dict and set(element) == {"val", "timeout", "expires"}
                         and element["val"] == {"concat": [policy.backend, policy.port]}
                         and type(element["timeout"]) is int and type(element["expires"]) is int
-                        and 0 < element["expires"] <= element["timeout"] <= 5400
+                        and 0 < element["timeout"] <= 5400
+                        and (0 if allow_expiring else 1) <= element["expires"] <= element["timeout"]
                         and type(maximum_ms) is int and (element["expires"] + 1) * 1000 <= maximum_ms,
                         "fence-timer-bound")
                 expires = element["expires"] * 1000
@@ -498,7 +500,7 @@ def _links(policy, prepared):
     return left["ifindex"], right["ifindex"]
 
 
-def _owned(policy, prepared, store, *, maximum_ms=0):
+def _owned(policy, prepared, store, *, maximum_ms=0, allow_expiring=False):
     record = store.read(prepared.lease_id)
     effects = [e for e in record["effects"].values() if e["operation"] == "fence-create" and e["state"] == "verified"]
     require(len(effects) == 1 and "fence" in effects[0], "fence-not-owned")
@@ -507,7 +509,8 @@ def _owned(policy, prepared, store, *, maximum_ms=0):
     with _namespace(prepared) as (_, info):
         require((info.st_dev, info.st_ino) == (metadata["netns_device"], metadata["netns_inode"]), "fence-namespace-replaced")
         left, right = _links(policy, prepared)
-        handle, expires, gate, deadline = _rules_readback(policy, prepared, maximum_ms=maximum_ms)
+        handle, expires, gate, deadline = _rules_readback(
+            policy, prepared, maximum_ms=maximum_ms, allow_expiring=allow_expiring)
         require((left, right, handle) == (metadata["host_ifindex"], metadata["peer_ifindex"], metadata["nft_table_handle"]),
                 "fence-kernel-ownership-drift")
     require(deadline <= prepared.expires_at, "fence-gate-after-hard-deadline")
@@ -638,14 +641,19 @@ def renew(root_policy_path, expected_sha256, prepared, store, worker, root_confi
     record = _fresh(prepared, store, worker, root_configuration)
     _signed(prepared, store, worker, root_configuration)
     deadline, _ = _remaining(record)
-    _owned(policy, prepared, store, maximum_ms=5400000)
+    # nft1.0.9 floors the last fractional second to ``expires: 0`` while
+    # retaining the exact old element briefly.  This is a deny-side lower
+    # bound, not fresh authority.  Full ownership and rules are still read;
+    # only the old pre-write timer may be at that conservative zero floor.
+    _owned(policy, prepared, store, maximum_ms=5400000, allow_expiring=True)
     target = "fence:" + prepared.lease_id + ":" + record["authorizations"][-1]["token_id_sha256"]
 
     def action(effect):
         latest = _fresh(prepared, store, worker, root_configuration)
         require(latest["authorizations"][-1] == record["authorizations"][-1], "fence-authorization-drift")
         _signed(prepared, store, worker, root_configuration)
-        _, _, gate, _ = _owned(policy, prepared, store, maximum_ms=5400000)
+        _, _, gate, _ = _owned(
+            policy, prepared, store, maximum_ms=5400000, allow_expiring=True)
         _, remaining = _remaining(latest)
         # Relative kernel timeout begins at netlink application, not at this
         # calculation. Reserve the five-second command bound plus one second;
