@@ -1803,7 +1803,7 @@ def _revalidate_fifty_fifth_failed_delivery(failed, previous, successor_bank, su
                 and terminal["source_sha"] == operating_cells.FIFTY_FIFTH_MAIN
                 and terminal["controller_sha"] == operating_cells.FIFTY_FIFTH_REUSABLE
                 and terminal["conclusion"] == "failure"
-                and ledger.digest(terminal_projection) == expected["native_terminal_sha256"]
+                and ledger.digest(terminal) == expected["native_terminal_sha256"]
                 and terminal["native_sha256"] == expected["native_sha256"],
                 "continuation-fifty-fifth-original-terminal")
         require(len(record["effects"]) == expected["effect_count"]
