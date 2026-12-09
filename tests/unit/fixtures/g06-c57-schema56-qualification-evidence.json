@@ -1,0 +1,55 @@
+{
+  "bank": {
+    "challenges": 1,
+    "device": 64517,
+    "generation": 6,
+    "inode": 2231223,
+    "leases": 0,
+    "path": "/var/lib/lightning-it/g06-runtime-root-6848ed621bfd41cbae720bc576c6eeb4/oidc-config-successor-bd9c865ab60a6d0461d8fa1a6e45fb9e/ledger",
+    "state_sha256": "0883ef48b6266aba348d45e12d3e0226cc150f781b823b8821a255548f6df97c",
+    "tokens": 0
+  },
+  "bootstrap": {
+    "device": 64517,
+    "gid": 0,
+    "inode": 2231234,
+    "mode": 384,
+    "nlink": 1,
+    "path": "/var/lib/lightning-it/g06-runtime-root-6848ed621bfd41cbae720bc576c6eeb4/oidc-config-successor-bd9c865ab60a6d0461d8fa1a6e45fb9e/bootstrap.json",
+    "sha256": "02094d95f61f8d82e8555b24c1cc17ac35994a2dcea22368967585d450ff74d9",
+    "size": 14912,
+    "uid": 0
+  },
+  "catalogue_counts": {
+    "configuration": 33,
+    "intake": 43
+  },
+  "catalogues_sha256": "09fb2cd3b086ed98a08548c28a5796976a3aa10710b9bbb9c32f5ba1e22d53d7",
+  "check_run_ids": [
+    147982785735,
+    148065788284
+  ],
+  "current_run_entries": {
+    "configuration": 0,
+    "intake": 0
+  },
+  "github_writes": 0,
+  "host_effects": 0,
+  "host_writes": 0,
+  "native_graph_bytes": 10815,
+  "native_graph_sha256": "1cd8bea80416e23e11466f0ac0877b453c2167b83c60b6cbf828c0feddd6c679",
+  "previous_failed_delivery_sha256": "29c42f22c080a6fb28ddb8cddeb34e4a176db2170e31210df993069a311dea6c",
+  "previous_qualification_sha256": "dbe756f8a37998e528212298c80e2efdb406d1916b42fae4bf9c1b34cd87ea98",
+  "qualification_bytes": 971032,
+  "qualification_sha256": "f460b867c72e4fc3fb661fd92a1f205f54541a53ad51b98400751d2b98fd22fd",
+  "run": 48208815275,
+  "run_attempt": 1,
+  "schema": 1,
+  "source_evidence_sha256": {
+    "c57-ledger-48208815275.json": "4befddd037ecc55d0a03c464218bfe8df957ccab3792dcf6fec13228f64398d3",
+    "c57-runtime-diagnostic-48208815275.json": "4eb55422317c6cfc9ea5c2ca5fca8985dd99a9d59a94d0592d698d381a7e35be",
+    "c57-schema56-native-fifty-sixth-graph.json": "211690f3ca097f7bac08de094c5873a28aac2a9f76c54cec5f6362c4ecb44cc6",
+    "stage-existing.packet.json": "e7c3ff839c28d6c1a9725672601da5fdae8304c41fd637a33e66bf81d907db78"
+  },
+  "state": "C57_SCHEMA56_QUALIFICATION_OFFLINE_MATERIALIZED"
+}

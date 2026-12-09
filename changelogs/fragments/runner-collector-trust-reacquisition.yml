@@ -4,3 +4,6 @@ bugfixes:
     github_runner - reacquire one complete worker observation when the verified
     runner installation, service, or native controls cross a single trust
     boundary during collection, while continuing to reject persistent drift.
+  - >-
+    github_runner - authenticate the exact terminal C57 no-effect delivery as
+    one Schema-56 successor without replaying the closed C55 effects.
