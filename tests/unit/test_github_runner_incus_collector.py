@@ -16,7 +16,7 @@ import test_github_runner_incus_worker as lineage_fixtures
 
 FILES = Path(__file__).resolve().parents[2] / "roles/github_runner/files"
 sys.path.insert(0, str(FILES))
-from incus_lease_issuer import collector, installation, kernel, service  # noqa: E402
+from incus_lease_issuer import collector, identity, installation, kernel, service  # noqa: E402
 from incus_lease_issuer.identity import Denied  # noqa: E402
 
 
@@ -113,12 +113,15 @@ class CollectorCompositionTests(unittest.TestCase):
         defaults = {
             "service": [self.service, self.service], "proof": [self.proof, self.proof],
             "peer": [self.peer, self.peer], "boot": [lineage_fixtures.BOOT, lineage_fixtures.BOOT],
-            "chains": [self.fixture.snapshots, dict(self.fixture.snapshots)],
+            "chains": [self.fixture.snapshots, dict(self.fixture.snapshots)], "controls": None,
         }
         defaults.update(changes)
         with ExitStack() as stack:
             stack.enter_context(patch.object(collector.os, "geteuid", return_value=0))
-            controls = stack.enter_context(patch.object(collector, "_controls", return_value={}))
+            controls = stack.enter_context(patch.object(
+                collector, "_controls", return_value={}
+                if defaults["controls"] is None else None,
+                side_effect=defaults["controls"]))
             stack.enter_context(patch.object(service, "read_service", side_effect=defaults["service"]))
             stack.enter_context(patch.object(installation, "verify_installation", side_effect=defaults["proof"]))
             stack.enter_context(patch.object(kernel, "read_peer", side_effect=defaults["peer"]))
@@ -152,12 +155,137 @@ class CollectorCompositionTests(unittest.TestCase):
 
     def test_peer_boot_service_or_manifest_change_denies(self):
         cases = ({"peer": [self.peer, replace(self.peer, pid=107)]},
-                 {"boot": [lineage_fixtures.BOOT, "22345678-1234-4234-8234-123456789abc"]},
-                 {"service": [self.service, replace(self.service, main_pid=201)]},
-                 {"proof": [self.proof, replace(self.proof, manifest_sha256="2" * 64)]})
+                 {"boot": [lineage_fixtures.BOOT, "22345678-1234-4234-8234-123456789abc"]})
         for changes in cases:
             with self.subTest(changed=next(iter(changes))), self.assertRaises(Denied):
                 self.compose(**changes)
+
+    def test_one_trust_boundary_change_reacquires_every_input_and_accepts_only_stable_successor(self):
+        changed_proof = replace(self.proof, manifest_sha256="2" * 64)
+        result, controls, chain, closure = self.compose(
+            proof=[self.proof, changed_proof, changed_proof, changed_proof],
+            service=[self.service, self.service, self.service],
+            peer=[self.peer] * 4,
+            boot=[lineage_fixtures.BOOT] * 4,
+            chains=[self.fixture.snapshots, dict(self.fixture.snapshots)] * 2,
+        )
+        self.assertEqual((result.pid, result.start_ticks), (104, 10400))
+        self.assertEqual(controls.call_count, 3)
+        self.assertEqual(chain.call_count, 4)
+        self.assertEqual(closure.call_count, 16)
+        self.assertTrue(all(call.args[2] is self.proof for call in closure.call_args_list[:8]))
+        self.assertTrue(all(call.args[2] is changed_proof for call in closure.call_args_list[8:]))
+
+        changed_service = replace(self.service, properties_sha256="3" * 64)
+        result, controls, chain, closure = self.compose(
+            proof=[self.proof] * 4,
+            service=[self.service, changed_service, changed_service, changed_service],
+            peer=[self.peer] * 4,
+            boot=[lineage_fixtures.BOOT] * 4,
+            chains=[self.fixture.snapshots, dict(self.fixture.snapshots)] * 2,
+        )
+        self.assertEqual((result.pid, result.start_ticks), (104, 10400))
+        self.assertEqual(controls.call_count, 3)
+        self.assertEqual(chain.call_count, 4)
+        self.assertEqual(closure.call_count, 16)
+
+        first_controls = {"/control": installation.TrustedFile(
+            "/control", 1, 51, "4" * 64, 1)}
+        final_controls = {"/control": installation.TrustedFile(
+            "/control", 1, 52, "5" * 64, 1)}
+        result, controls, chain, closure = self.compose(
+            proof=[self.proof] * 4,
+            service=[self.service] * 4,
+            controls=[first_controls, final_controls, final_controls, final_controls],
+            peer=[self.peer] * 4,
+            boot=[lineage_fixtures.BOOT] * 4,
+            chains=[self.fixture.snapshots, dict(self.fixture.snapshots)] * 2,
+        )
+        self.assertEqual((result.pid, result.start_ticks), (104, 10400))
+        self.assertEqual(controls.call_count, 4)
+        self.assertEqual(chain.call_count, 4)
+        self.assertEqual(closure.call_count, 16)
+        self.assertTrue(all(call.args[4].files["/control"] == first_controls["/control"]
+                            for call in closure.call_args_list[:8]))
+        self.assertTrue(all(call.args[4].files["/control"] == final_controls["/control"]
+                            for call in closure.call_args_list[8:]))
+
+    def test_persistent_trust_change_and_other_drift_never_get_a_third_acquisition(self):
+        second = replace(self.proof, manifest_sha256="2" * 64)
+        third = replace(self.proof, manifest_sha256="3" * 64)
+        with self.assertRaisesRegex(Denied, "collector-acquisition-denied"):
+            self.compose(
+                proof=[self.proof, second, second, third],
+                service=[self.service, self.service],
+                peer=[self.peer] * 4,
+                boot=[lineage_fixtures.BOOT] * 4,
+                chains=[self.fixture.snapshots, dict(self.fixture.snapshots)] * 2,
+            )
+
+        service_second = replace(self.service, properties_sha256="4" * 64)
+        service_third = replace(self.service, properties_sha256="5" * 64)
+        with self.assertRaisesRegex(Denied, "collector-acquisition-denied"):
+            self.compose(
+                proof=[self.proof] * 4,
+                service=[self.service, service_second, service_second, service_third],
+                peer=[self.peer] * 4,
+                boot=[lineage_fixtures.BOOT] * 4,
+                chains=[self.fixture.snapshots, dict(self.fixture.snapshots)] * 2,
+            )
+
+        control_a = installation.TrustedFile("/control", 1, 61, "6" * 64, 1)
+        control_b = installation.TrustedFile("/control", 1, 62, "7" * 64, 1)
+        control_c = installation.TrustedFile("/control", 1, 63, "8" * 64, 1)
+        with self.assertRaisesRegex(Denied, "collector-acquisition-denied"):
+            self.compose(
+                proof=[self.proof] * 4,
+                service=[self.service] * 4,
+                controls=[{"/control": control_a}, {"/control": control_b},
+                          {"/control": control_b}, {"/control": control_c}],
+                peer=[self.peer] * 4,
+                boot=[lineage_fixtures.BOOT] * 4,
+                chains=[self.fixture.snapshots, dict(self.fixture.snapshots)] * 2,
+            )
+
+        changed = dict(self.fixture.snapshots)
+        changed[104] = replace(changed[104], stat=replace(changed[104].stat, start_ticks=999))
+        with self.assertRaisesRegex(Denied, "collector-acquisition-denied"):
+            self.compose(chains=[self.fixture.snapshots, changed])
+
+    def test_trust_reacquisition_diagnostics_complete_or_retain_the_final_exact_reason(self):
+        changed_proof = replace(self.proof, manifest_sha256="2" * 64)
+        diagnostic = identity._DIAGNOSTIC.set(identity._Diagnostic(0, 0, os.getpid()))
+        try:
+            self.compose(
+                proof=[self.proof, changed_proof, changed_proof, changed_proof],
+                service=[self.service] * 4,
+                peer=[self.peer] * 4,
+                boot=[lineage_fixtures.BOOT] * 4,
+                chains=[self.fixture.snapshots, dict(self.fixture.snapshots)] * 2,
+            )
+            recovered = identity._DIAGNOSTIC.get()
+        finally:
+            identity._DIAGNOSTIC.reset(diagnostic)
+        self.assertEqual((recovered.stage, recovered.reason), (None, "unclassified"))
+        self.assertEqual(recovered.counts, (("collector", 1, 1),))
+
+        final_proof = replace(self.proof, manifest_sha256="3" * 64)
+        diagnostic = identity._DIAGNOSTIC.set(identity._Diagnostic(0, 0, os.getpid()))
+        try:
+            with self.assertRaisesRegex(Denied, "collector-acquisition-denied"):
+                self.compose(
+                    proof=[self.proof, changed_proof, changed_proof, final_proof],
+                    service=[self.service] * 4,
+                    peer=[self.peer] * 4,
+                    boot=[lineage_fixtures.BOOT] * 4,
+                    chains=[self.fixture.snapshots, dict(self.fixture.snapshots)] * 2,
+                )
+            persistent = identity._DIAGNOSTIC.get()
+        finally:
+            identity._DIAGNOSTIC.reset(diagnostic)
+        self.assertEqual((persistent.stage, persistent.reason),
+                         ("collector", "collector-trust-changed"))
+        self.assertEqual(persistent.counts, (("collector", 1, 0),))
 
     def test_replaced_worker_and_uid_mismatch_deny(self):
         changed = dict(self.fixture.snapshots)

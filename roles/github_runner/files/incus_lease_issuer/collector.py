@@ -567,51 +567,64 @@ def _joined_closures(order, snapshots, proof, policy, hosts, layout):
     return dict(values)
 
 
+def _collect_worker_once(connected_unix_socket, policy):
+    """Acquire one complete, internally stable worker observation."""
+    controls = _controls(policy)
+    peer = kernel.read_peer(connected_unix_socket)
+    install_policy = policy.service.installation
+    require(peer.uid == install_policy.service_uid, "collector-peer-uid")
+    initial_service = service.read_service(policy.service)
+    proof = installation.verify_installation(install_policy)
+    require(initial_service.service_uid == install_policy.service_uid
+            and proof.runner_root == install_policy.root, "collector-service-identity")
+    layout = _tree_layout(proof)
+    boot = kernel.read_boot_id()
+    first = kernel.read_chain(peer.pid, initial_service.main_pid)
+    lineage = worker.LineagePolicy(initial_service.main_pid, install_policy.service_uid,
+                                   install_policy.runner_id, initial_service.cgroup,
+                                   proof.main, proof.node, proof.listener, proof.worker)
+    binding = worker.verify_lineage(lineage, peer_pid=peer.pid, peer_uid=peer.uid, boot_id=boot,
+                                    snapshots=first, confirmed_snapshots=first, confirmed_boot_id=boot)
+    order, current = [], binding.pid
+    while current != initial_service.main_pid:
+        order.append(current)
+        current = first[current].stat.ppid
+    order.append(current)
+    require(len(order) == 4, "collector-service-layout")
+    hosts = dict(controls)
+    # Only this call's completed fresh stock verification seeds its existing
+    # host cache. Namespace checks and the second full stock hash remain fresh.
+    require(set(proof.trusted_files) == set(proof.files)
+            and set(proof.file_stamps) == set(proof.files), "collector-stock-file-evidence")
+    hosts.update(proof.trusted_files)
+    closures = _joined_closures(order, first, proof, policy, hosts, layout)
+    second = kernel.read_chain(peer.pid, initial_service.main_pid)
+    require(set(second) == set(first), "collector-lineage-changed")
+    confirmed = _joined_closures(order, second, proof, policy, hosts, layout)
+    require(confirmed == closures, "collector-maps-changed")
+    final_proof = installation.verify_installation(install_policy)
+    require(final_proof == proof and service.read_service(policy.service) == initial_service
+            and _controls(policy) == controls, "collector-trust-changed")
+    final_peer, final_boot = kernel.read_peer(connected_unix_socket), kernel.read_boot_id()
+    require(final_peer == peer, "collector-peer-changed")
+    return worker.verify_lineage(lineage, peer_pid=peer.pid, peer_uid=peer.uid, boot_id=boot,
+                                 snapshots=first, confirmed_snapshots=second, confirmed_boot_id=final_boot)
+
+
 @identity._diagnostic_step("collector")
 def collect_worker(connected_unix_socket, policy):
     """Root IO only; no caller PID/snapshot, bypass flag, daemon or grant API."""
     require(os.geteuid() == 0, "root-collector-required")
     try:
-        controls = _controls(policy)
-        peer = kernel.read_peer(connected_unix_socket)
-        install_policy = policy.service.installation
-        require(peer.uid == install_policy.service_uid, "collector-peer-uid")
-        initial_service = service.read_service(policy.service)
-        proof = installation.verify_installation(install_policy)
-        require(initial_service.service_uid == install_policy.service_uid
-                and proof.runner_root == install_policy.root, "collector-service-identity")
-        layout = _tree_layout(proof)
-        boot = kernel.read_boot_id()
-        first = kernel.read_chain(peer.pid, initial_service.main_pid)
-        lineage = worker.LineagePolicy(initial_service.main_pid, install_policy.service_uid,
-                                       install_policy.runner_id, initial_service.cgroup,
-                                       proof.main, proof.node, proof.listener, proof.worker)
-        binding = worker.verify_lineage(lineage, peer_pid=peer.pid, peer_uid=peer.uid, boot_id=boot,
-                                        snapshots=first, confirmed_snapshots=first, confirmed_boot_id=boot)
-        order, current = [], binding.pid
-        while current != initial_service.main_pid:
-            order.append(current)
-            current = first[current].stat.ppid
-        order.append(current)
-        require(len(order) == 4, "collector-service-layout")
-        hosts = dict(controls)
-        # Only this call's completed fresh stock verification seeds its existing
-        # host cache. Namespace checks and the second full stock hash remain fresh.
-        require(set(proof.trusted_files) == set(proof.files)
-                and set(proof.file_stamps) == set(proof.files), "collector-stock-file-evidence")
-        hosts.update(proof.trusted_files)
-        closures = _joined_closures(order, first, proof, policy, hosts, layout)
-        second = kernel.read_chain(peer.pid, initial_service.main_pid)
-        require(set(second) == set(first), "collector-lineage-changed")
-        confirmed = _joined_closures(order, second, proof, policy, hosts, layout)
-        require(confirmed == closures, "collector-maps-changed")
-        final_proof = installation.verify_installation(install_policy)
-        require(final_proof == proof and service.read_service(policy.service) == initial_service
-                and _controls(policy) == controls, "collector-trust-changed")
-        final_peer, final_boot = kernel.read_peer(connected_unix_socket), kernel.read_boot_id()
-        require(final_peer == peer, "collector-peer-changed")
-        return worker.verify_lineage(lineage, peer_pid=peer.pid, peer_uid=peer.uid, boot_id=boot,
-                                     snapshots=first, confirmed_snapshots=second, confirmed_boot_id=final_boot)
+        try:
+            return _collect_worker_once(connected_unix_socket, policy)
+        except Denied as error:
+            # A trust boundary may cross one complete, independently valid
+            # runner or service generation. Reacquire every input from scratch;
+            # never reuse the first proof, process view, peer, or controls.
+            if type(error) is not Denied or error.args != ("collector-trust-changed",):
+                raise
+        return _collect_worker_once(connected_unix_socket, policy)
     except (OSError, ValueError, KeyError, TypeError) as error:
         identity._diagnostic_failed("collector", error)
         raise Denied("collector-acquisition-denied") from None
