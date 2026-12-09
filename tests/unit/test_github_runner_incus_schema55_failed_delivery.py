@@ -591,11 +591,12 @@ class Schema55RuntimeTests(unittest.TestCase):
         }
         projection = {key: terminal[key] for key in (
             "run_id", "job_id", "check_run_id", "conclusion", "native_sha256", "observed_at")}
+        self.assertNotEqual(ledger.digest(terminal), ledger.digest(projection))
         expected = failed["origin"]["lease"]
         expected.update({
             "closed_record_sha256": ledger.digest(record),
             "cell_sha256": record["cell_sha256"],
-            "native_terminal_sha256": ledger.digest(projection),
+            "native_terminal_sha256": ledger.digest(terminal),
             "native_sha256": terminal["native_sha256"],
             "effect_count": len(record["effects"]),
             "cleanup_pair_count": 1,
