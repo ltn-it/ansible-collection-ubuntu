@@ -1,0 +1,3 @@
+---
+bugfixes:
+  - Preserve both C60 seals and its empty terminal bank during the protected Heavy follow-up.
