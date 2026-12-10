@@ -448,6 +448,19 @@ class HTTPSReaderBoundaryTests(unittest.TestCase):
                         reader.read(RUN_URL, bearer=FAKE_ACCESS_TOKEN)
                 self.assertEqual(opener.open.call_count, 1)
 
+    def test_assignment_http_permission_throttling_and_delayed_errors_fail_closed(self):
+        cases = ((401, {}), (403, {}), (404, {}), (429, {}), (503, {"Retry-After": "2"}))
+        for status, headers in cases:
+            with self.subTest(status=status):
+                opener = mock.Mock()
+                opener.open.side_effect = urllib.error.HTTPError(RUN_URL, status, "private-sentinel", headers, None)
+                claim = mock.Mock(return_value=True)
+                with mock.patch.object(identity.urllib.request, "build_opener", return_value=opener):
+                    with self.assertRaisesRegex(identity.Denied, f"^native-assignment-http-{status}$"):
+                        identity.HTTPSReader(claim_assignment_http_retry=claim).read(RUN_URL, bearer=FAKE_ACCESS_TOKEN)
+                opener.open.assert_called_once()
+                claim.assert_not_called()
+
     def test_status_and_body_limits_deny_without_retry(self):
         for status, body in ((503, b"private-error-body"), (200, b"x" * 8388609)):
             with self.subTest(status=status):
@@ -563,6 +576,50 @@ class JoinedNativeIdentityTests(unittest.TestCase):
         self.assertEqual(reader.active, 0)
         self.assertEqual(len(reader.finished), 5)
         self.assertFalse(reader.replies)
+
+    def test_assignment_retries_the_identical_get_only_within_the_original_window(self):
+        workflow_url = PREFIX + "/contents/.github/workflows/collection-ci.yml?ref=" + fixtures.CALLER_SHA
+        for window, failures, expected_run_reads in ((60, 1, 3), (10, 1, 1), (60, 2, 2)):
+            with self.subTest(window=window, failures=failures):
+                routes = ScriptedReader(self.subject.replies())
+                workflow = {"type": "file"}
+                expected_failures = failures
+                run_requests = []
+
+                def open_request(request, *, timeout):
+                    nonlocal failures
+                    self.assertEqual(timeout, 10)
+                    url = request.full_url
+                    if url == RUN_URL:
+                        run_requests.append(request)
+                        if failures:
+                            failures -= 1
+                            raise urllib.error.HTTPError(url, 502, "private-sentinel", {}, None)
+                    header = request.get_header("Authorization")
+                    bearer = header.removeprefix("Bearer ") if header else None
+                    data = fixtures.json_bytes(workflow) if url == workflow_url else routes.read(url, bearer=bearer)
+                    stream = mock.MagicMock()
+                    stream.__enter__.return_value.status = 200
+                    stream.__enter__.return_value.read.return_value = data
+                    return stream
+
+                with mock.patch.object(identity.urllib.request, "build_opener",
+                                       return_value=mock.Mock(open=open_request)):
+                    args = {"audience": fixtures.AUDIENCE, "peer_uid": 2101,
+                            "access_token": FAKE_ACCESS_TOKEN, "clock": lambda: fixtures.NOW,
+                            "queued_parent_retry_until": fixtures.NOW + window}
+                    if window == 60 and expected_failures == 1:
+                        result, contents = identity.verify_github_workflow_assignment(
+                            self.subject.fixture.token(), self.subject.fixture.policy, **args)
+                        self.assertEqual((result.job_id, contents), (902, workflow))
+                        self.assertFalse(routes.replies)
+                    else:
+                        with self.assertRaisesRegex(identity.Denied, "^native-assignment-http-502$"):
+                            identity.verify_github_workflow_assignment(
+                                self.subject.fixture.token(), self.subject.fixture.policy, **args)
+                self.assertEqual(len(run_requests), expected_run_reads)
+                if window == 60:
+                    self.assertIs(run_requests[0], run_requests[1])
 
     def test_workflow_read_starts_only_after_initial_assignment_is_valid(self):
         subject = self.subject

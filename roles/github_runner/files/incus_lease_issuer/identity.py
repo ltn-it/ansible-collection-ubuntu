@@ -45,6 +45,13 @@ class Denied(ValueError):
     """Safe reason code only; never include token, key or HTTP response data."""
 
 
+_ASSIGNMENT_HTTP_REASONS = {
+    status: f"native-assignment-http-{status}"
+    for status in (401, 403, 404, 429, 500, 502, 503, 504)
+}
+_ASSIGNMENT_RETRYABLE_HTTP = frozenset({500, 502, 503, 504})
+
+
 _DIAGNOSTIC_STAGES = frozenset({
     "bootstrap", "bootstrap-policy", "bootstrap-selector", "bootstrap-authentication",
     "bootstrap-initial-native", "bootstrap-configuration", "bootstrap-final-native",
@@ -160,6 +167,7 @@ def _diagnostic_failed(stage, error):
         args = error.args
         if (len(args) == 1 and type(args[0]) is str
                 and (args[0] in _DIAGNOSTIC_REASONS
+                     or (stage == "native-assignment" and args[0] in _ASSIGNMENT_HTTP_REASONS.values())
                      or (stage in _CONTINUATION_ORIGIN_PHASES
                          and args[0] in _CONTINUATION_ORIGIN_REASONS))):
             reason = args[0]
@@ -573,9 +581,11 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 class HTTPSReader:
     """Fixed-origin GETs with verified TLS, bounded bodies, and no redirects."""
 
-    def __init__(self, *, claim_transport_retry=None, classify_transient=False):
+    def __init__(self, *, claim_transport_retry=None, classify_transient=False,
+                 claim_assignment_http_retry=None):
         self._claim_transport_retry = claim_transport_retry
         self._classify_transient = classify_transient
+        self._claim_assignment_http_retry = claim_assignment_http_retry
 
     @staticmethod
     def _transient_transport(error):
@@ -609,6 +619,14 @@ class HTTPSReader:
                     require(len(raw) <= 8388608, "https-body-limit")
                     return raw
             except (OSError, http.client.IncompleteRead) as error:
+                if (isinstance(error, urllib.error.HTTPError)
+                        and self._claim_assignment_http_retry is not None):
+                    error.close()
+                    if (attempt == 0 and error.code in _ASSIGNMENT_RETRYABLE_HTTP
+                            and (error.headers is None or "Retry-After" not in error.headers)
+                            and self._claim_assignment_http_retry()):
+                        continue
+                    raise Denied(_ASSIGNMENT_HTTP_REASONS.get(error.code, "https-status")) from None
                 if (attempt == 0 and self._claim_transport_retry is not None
                         and self._transient_transport(error) and self._claim_transport_retry()):
                     continue
@@ -692,9 +710,22 @@ def verify_github_workflow_assignment(token, policy, *, audience, peer_uid, acce
 
 def _read_assignment(token, policy, audience, peer_uid, access_token, reader, clock, *, workflow,
                      queued_parent_retry_until=None):
-    reader = reader or HTTPSReader()
+    if reader is None and workflow and type(queued_parent_retry_until) is int:
+        # A single identical GET may recover a provider-side 5xx within the
+        # existing proof window. Concurrent assignment reads share this slot.
+        retry_until = queued_parent_retry_until
+        retry_available = threading.BoundedSemaphore()
+
+        def claim_http_retry():
+            return clock() + 10 < retry_until and retry_available.acquire(blocking=False)
+
+        reader = HTTPSReader(claim_assignment_http_retry=claim_http_retry)
+    else:
+        reader = reader or HTTPSReader()
     jwks = reader.read(JWKS_URL)
     claims = verify_claims(token, jwks, policy, audience, int(clock()))
+    if workflow and type(queued_parent_retry_until) is int:
+        retry_until = min(queued_parent_retry_until, claims["exp"] - 31)
     require(type(peer_uid) is int and peer_uid == policy.service_uid, "peer-uid")
     prefix = API + "/repos/" + policy.repository
     run_id = integer(claims["run_id"])

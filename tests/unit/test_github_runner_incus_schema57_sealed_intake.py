@@ -159,6 +159,74 @@ class Schema57QualificationTests(unittest.TestCase):
             with self.assertRaisesRegex(Denied, "continuation-c60-terminal-evidence"):
                 operating_cells.validate_c60_prelease_delivery(changed)
 
+    def test_before_intake_recovery_requires_all_prior_proofs_and_the_actual_parent(self):
+        descriptor = _descriptor() | {
+            "reason": operating_cells.C60_PRE_INTAKE_REASON,
+            "failed_delivery": {"path": "/private/c60-prelease.json", "sha256": operating_cells.C60_PRELEASE_PROOF},
+            "pre_intake": {"path": "/private/c60-pre-intake.json", "sha256": operating_cells.C60_PRE_INTAKE_PROOF},
+        }
+        workflow = operating_cells.C60_PRE_INTAKE_WORKFLOW
+        parent = operating_cells.C60_PRE_INTAKE_MAIN
+        reusable = operating_cells.FIFTY_SEVENTH_SUCCESSOR_REUSABLE
+        run = operating_cells.C60_PRE_INTAKE_RUN + 1
+        descriptor["successor"].update(first_parent=parent, source_workflow_sha256=workflow, run_id=run)
+        operating_cells.validate_continuation_descriptor(descriptor, workflow, reusable)
+        operating_cells.validate_continuation_commit(
+            {"sha": SUCCESSOR, "parents": [{"sha": parent}]}, descriptor, SUCCESSOR, run, reusable,
+        )
+        for field in ("pre_intake", "failed_delivery"):
+            with self.subTest(field=field), self.assertRaises(Denied):
+                operating_cells.validate_continuation_descriptor(
+                    {key: value for key, value in descriptor.items() if key != field}, workflow, reusable,
+                )
+        for drift in ({"run_id": run - 1}, {"run_attempt": 2}, {"first_parent": operating_cells.C60_PRELEASE_MAIN}):
+            with self.subTest(drift=drift), self.assertRaises(Denied):
+                operating_cells.validate_continuation_descriptor(
+                    descriptor | {"successor": descriptor["successor"] | drift}, workflow, reusable,
+                )
+
+    def test_before_intake_origin_rechecks_the_empty_bank_without_claiming_an_intake(self):
+        fixture = Path(__file__).with_name("fixtures") / "g06-c60-before-intake-terminal.json"
+        raw = fixture.read_bytes()
+        actual = json.loads(raw)
+        self.assertEqual(raw, ledger.canonical(actual))
+        operating_cells.validate_c60_before_intake(actual)
+        proof = SimpleNamespace(sha256=operating_cells.C60_PRE_INTAKE_PROOF)
+        descriptor = _descriptor() | {
+            "failed_delivery": {"path": "/private/c60-prelease.json", "sha256": operating_cells.C60_PRELEASE_PROOF},
+            "pre_intake": {"path": "/private/c60-pre-intake.json", "sha256": operating_cells.C60_PRE_INTAKE_PROOF},
+        }
+        with mock.patch.object(run_factory.installation, "_file", return_value=(proof, raw, (1, 2))):
+            self.assertEqual(run_factory._c60_before_intake_receipt(descriptor), (actual, (1, 2)))
+        with self.assertRaisesRegex(Denied, "before-intake-evidence"):
+            operating_cells.validate_c60_before_intake(actual | {"previous_bank": actual["previous_bank"] | {"inode": 1}})
+
+        class EarlierHistory(Exception):
+            pass
+
+        qualification = {"previous_qualification": {"schema": 56}}
+        sealed = {"retirement": {"entries": {"intake": {"name": "existing-sealed-intake"}}}}
+        bank = "/new/ledger"
+        with (
+            mock.patch.object(run_factory, "_revalidate_fifty_seventh_prelease"),
+            mock.patch.object(run_factory, "_failed_delivery_receipt", return_value=(sealed, None, None)),
+            mock.patch.object(run_factory, "_revalidate_sealed_prelease") as previous_seal,
+            mock.patch.object(run_factory, "_c60_before_intake_receipt", return_value=(actual, ())),
+            mock.patch.object(run_factory, "_revalidate_prelease_origin") as before_intake,
+            mock.patch.object(run_factory, "_fifty_seventh_retired_catalogues", return_value={}),
+            mock.patch.object(run_factory, "_revalidate_fifty_sixth_prelease", side_effect=EarlierHistory),
+            self.assertRaises(EarlierHistory),
+        ):
+            run_factory._continuation_origin_observations(
+                SimpleNamespace(value={"ledger_path": bank}), (descriptor, qualification, {}, None),
+            )
+        previous_seal.assert_called_once()
+        before_intake.assert_called_once_with(
+            {"previous_bootstrap": actual["previous_bootstrap"], "previous_bank": actual["previous_bank"],
+             "previous_qualification": qualification}, bank, 57, operating_cells.C60_PRE_INTAKE_RUN,
+            operating_cells.C60_PRE_INTAKE_MAIN, "continuation-c60-before-intake",
+        )
+
     def _validate(self, value, native, previous):
         identities = {"runtime_lease_count": 0}
         with (
