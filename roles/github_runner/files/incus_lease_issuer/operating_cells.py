@@ -277,8 +277,9 @@ def validate_continuation_commit(commit_native, value, caller_sha, run_id, reusa
                     53: FIFTY_THIRD_MAIN, 54: FIFTY_FOURTH_MAIN,
                     55: FIFTY_FIFTH_MAIN, 56: FIFTY_SIXTH_DELIVERY_MAIN,
                     57: FIFTY_SEVENTH_DELIVERY_MAIN}
-    expected_parent = (C60_PRELEASE_MAIN if value["schema"] == 57 and "failed_delivery" in value
-                       else predecessors[value["schema"]])
+    expected_parent = predecessors[value["schema"]]
+    if value["schema"] == 57 and "failed_delivery" in value:
+        expected_parent = C60_PRE_INTAKE_MAIN if "pre_intake" in value else C60_PRELEASE_MAIN
     require(type(parents) is list and 1 <= len(parents) <= 2
             and all(type(p) is dict and type(p.get("sha")) is str and re.fullmatch("[0-9a-f]{40}", p["sha"])
                     for p in parents) and parents[0]["sha"] == expected_parent
@@ -5302,6 +5303,13 @@ C60_PRELEASE_GRAPH = "c948ef66909a9d5e2898852dffb9eadb8f5a76823e2c86e689933ef98a
 C60_PRELEASE_PROOF = "cb47c282567db2409100f90f87b2fc27188d0dc5cfc6c9f28e727a61799df4a0"
 C60_PRELEASE_WORKFLOW = "0ac1d76340b14fbcc46c4e020de56c063bd35336b7d94fe5dbf68698e76b77c0"
 C60_PRELEASE_REASON = "terminal-original-push-after-sealed-configuration-without-lease"
+C60_PRE_INTAKE_MAIN = "c5ea803f2ff3ffba4f077fc22730afb5ada1f125"
+C60_PRE_INTAKE_RUN = 48578862883
+C60_PRE_INTAKE_CHECKS = (149274537379, 149288358593)
+C60_PRE_INTAKE_GRAPH = "c2c7ab89c90a1c468563458e80f3edd7b1c6e46ee987aaf116c841192c55a0d8"
+C60_PRE_INTAKE_PROOF = "b3f2b55c9ba133e50b64b0ed9810eb69cd5864d0fa6464de6f718a01adabbd01"
+C60_PRE_INTAKE_WORKFLOW = "e19a00a4beb4d76dd08e1c5aa3cbd8ada4e3b1d50fff97cf00c1e83e5410c288"
+C60_PRE_INTAKE_REASON = "terminal-original-push-before-native-intake"
 
 
 def fifty_seventh_native_projection(run, inventory, checks):
@@ -5320,26 +5328,40 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
     engine_policy._hash(FIFTY_SEVENTH_SUCCESSOR_WORKFLOW)
     fields = {"schema", "reason", "qualification", "successor"}
     followup = "failed_delivery" in value
+    before_intake = followup and "pre_intake" in value
     if followup:
         fields.add("failed_delivery")
+    if before_intake:
+        fields.add("pre_intake")
     engine_policy._keys(value, fields)
     ref = engine_policy._keys(value["qualification"], {"path", "sha256"})
     engine_policy._path(ref["path"])
+    reason = C60_PRELEASE_REASON if followup else FIFTY_SEVENTH_REASON
+    if before_intake:
+        reason = C60_PRE_INTAKE_REASON
     require(type(value["schema"]) is int and value["schema"] == 57
-            and value["reason"] == (C60_PRELEASE_REASON if followup else FIFTY_SEVENTH_REASON)
+            and value["reason"] == reason
             and ref["sha256"] == FIFTY_SEVENTH_QUALIFICATION,
             "continuation-fifty-seventh-qualification")
     if followup:
         failed = engine_policy._keys(value["failed_delivery"], {"path", "sha256"})
         engine_policy._path(failed["path"])
         require(failed["sha256"] == C60_PRELEASE_PROOF, "continuation-c60-terminal-proof")
+    if before_intake:
+        failed = engine_policy._keys(value["pre_intake"], {"path", "sha256"})
+        engine_policy._path(failed["path"])
+        require(failed["sha256"] == C60_PRE_INTAKE_PROOF, "continuation-c60-before-intake-proof")
     successor = value["successor"]
     first_parent = C60_PRELEASE_MAIN if followup else FIFTY_SEVENTH_DELIVERY_MAIN
     previous_run = C60_PRELEASE_RUN if followup else FIFTY_SEVENTH_RUN
+    expected_workflow = C60_PRELEASE_WORKFLOW if followup else FIFTY_SEVENTH_SUCCESSOR_WORKFLOW
+    if before_intake:
+        first_parent, previous_run, expected_workflow = (
+            C60_PRE_INTAKE_MAIN, C60_PRE_INTAKE_RUN, C60_PRE_INTAKE_WORKFLOW)
     _validate_pinned_operating_successor(
         successor, workflow_sha256, reusable_sha,
         first_parent=first_parent,
-        expected_workflow=C60_PRELEASE_WORKFLOW if followup else FIFTY_SEVENTH_SUCCESSOR_WORKFLOW,
+        expected_workflow=expected_workflow,
         expected_reusable=FIFTY_SEVENTH_SUCCESSOR_REUSABLE,
         reason="continuation-fifty-seventh-successor")
     require(successor["source_sha"] != first_parent and successor["run_id"] > previous_run,
@@ -5363,6 +5385,25 @@ def c60_prelease_native_projection(run, inventory, checks):
     return _terminal_native_projection(
         run, inventory, checks, FIFTY_SEVENTH_SUCCESSOR_REUSABLE,
         C60_PRELEASE_GRAPH, C60_PRELEASE_CHECKS, C60_PRELEASE_MAIN,
+    )
+
+
+def validate_c60_before_intake(value):
+    engine_policy._keys(value, {"schema", "state", "native", "previous_qualification_sha256",
+                                "previous_failed_delivery_sha256", "previous_bootstrap", "previous_bank"})
+    require(type(value["schema"]) is int and value["schema"] == 1 and value["state"] == C60_PRE_INTAKE_REASON
+            and value["previous_qualification_sha256"] == FIFTY_SEVENTH_QUALIFICATION
+            and value["previous_failed_delivery_sha256"] == C60_PRELEASE_PROOF
+            and ledger.digest(value) == C60_PRE_INTAKE_PROOF
+            and ledger.digest(value["native"]) == C60_PRE_INTAKE_GRAPH,
+            "continuation-c60-before-intake-evidence")
+    return value
+
+
+def c60_before_intake_native_projection(run, inventory, checks):
+    return _terminal_native_projection(
+        run, inventory, checks, FIFTY_SEVENTH_SUCCESSOR_REUSABLE,
+        C60_PRE_INTAKE_GRAPH, C60_PRE_INTAKE_CHECKS, C60_PRE_INTAKE_MAIN,
     )
 
 

@@ -265,6 +265,10 @@ def _controls(bootstrap):
             failed, _, failed_stamp = _failed_delivery_receipt(qualified[0])
             controls["operating_continuation"].update(
                 failed_delivery_sha256=ledger.digest(failed), failed_delivery_file_stamp=list(failed_stamp))
+        if "pre_intake" in qualified[0]:
+            pre_intake, pre_intake_stamp = _c60_before_intake_receipt(qualified[0])
+            controls["operating_continuation"].update(
+                pre_intake_sha256=ledger.digest(pre_intake), pre_intake_file_stamp=list(pre_intake_stamp))
     return ledger.digest(controls)
 
 
@@ -317,6 +321,8 @@ def _continuation_receipt(value):
                 "continuation-fifty-seventh-receipt-kind")
         if _c60_prelease_followup(descriptor):
             _failed_delivery_receipt(descriptor)
+        if "pre_intake" in descriptor:
+            _c60_before_intake_receipt(descriptor)
     elif descriptor["schema"] == 56 or receipt.get("schema") == 56:
         require(descriptor["schema"] == receipt.get("schema") == 56,
                 "continuation-fifty-sixth-receipt-kind")
@@ -433,6 +439,15 @@ def _continuation_receipt(value):
 
 def _c60_prelease_followup(descriptor):
     return descriptor["schema"] == 57 and "failed_delivery" in descriptor
+
+
+def _c60_before_intake_receipt(descriptor):
+    reference = descriptor["pre_intake"]
+    proof, raw, stamp = installation._file(reference["path"], MAX_POLICY, private=True, keep=True)
+    require(proof.sha256 == reference["sha256"], "continuation-c60-before-intake-drift")
+    value = identity.decode_json(raw)
+    require(raw == ledger.canonical(value), "continuation-c60-before-intake-canonical")
+    return operating_cells.validate_c60_before_intake(value), stamp
 
 
 def _failed_delivery_receipt(descriptor):
@@ -1123,6 +1138,14 @@ def _continuation_origin_observations(bootstrap, qualified):
                 bootstrap.value["ledger_path"], operating_cells.C60_PRELEASE_RUN,
                 operating_cells.C60_PRELEASE_MAIN, operating_cells.FIFTY_SEVENTH_SUCCESSOR_REUSABLE,
                 operating_cells.C60_PRELEASE_CHECKS[0], 57,
+            )
+        if "pre_intake" in descriptor:
+            failed, _ = _c60_before_intake_receipt(descriptor)
+            _revalidate_prelease_origin(
+                {"previous_bootstrap": failed["previous_bootstrap"], "previous_bank": failed["previous_bank"],
+                 "previous_qualification": receipt},
+                bootstrap.value["ledger_path"], 57, operating_cells.C60_PRE_INTAKE_RUN,
+                operating_cells.C60_PRE_INTAKE_MAIN, "continuation-c60-before-intake",
             )
         fifty_seventh_catalogues = _fifty_seventh_retired_catalogues(descriptor, receipt)
         receipt = receipt["previous_qualification"]
@@ -4243,6 +4266,10 @@ def _continuation_native_histories(get, descriptor, receipt, *, allow_resume=Non
             failed, _, _ = _failed_delivery_receipt(descriptor)
             families.append((_continuation_c60_prelease_native, {}, failed["native"],
                              "continuation-c60-terminal-native-drift"))
+        if "pre_intake" in descriptor:
+            failed, _ = _c60_before_intake_receipt(descriptor)
+            families.append((_continuation_c60_before_intake_native, {}, failed["native"],
+                             "continuation-c60-before-intake-native-drift"))
     retry_lock = threading.Lock()
     retry_workers = {}
     retry_total = 0
@@ -5908,3 +5935,8 @@ def _continuation_fifty_seventh_native(get):
 def _continuation_c60_prelease_native(get):
     return _terminal_family(get, operating_cells.C60_PRELEASE_RUN, operating_cells.C60_PRELEASE_CHECKS,
                             operating_cells.c60_prelease_native_projection)
+
+
+def _continuation_c60_before_intake_native(get):
+    return _terminal_family(get, operating_cells.C60_PRE_INTAKE_RUN, operating_cells.C60_PRE_INTAKE_CHECKS,
+                            operating_cells.c60_before_intake_native_projection)
