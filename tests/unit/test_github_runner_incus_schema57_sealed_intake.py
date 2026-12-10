@@ -234,6 +234,51 @@ class Schema57QualificationTests(unittest.TestCase):
                 SimpleNamespace(value={}), object())), [])
         read_complete.assert_not_called()
 
+    def test_c60_rechecks_only_the_bound_c59_history(self):
+        descriptor = _descriptor()
+        descriptor["successor"].update(
+            run_id=48480656809,
+            source_sha="863e6f7f830ee86cf1379a9cc7407443b6f89076",
+            reusable_sha="4d3747b86d39469aa10dd614014ede3ea1b3d33d",
+        )
+        receipt, _, _ = _qualification()
+        original = deepcopy(receipt["catalogues"])
+        retired = run_factory._fifty_seventh_retired_catalogues(descriptor, receipt)
+        for kind, name, digest in (
+            ("native_intake_catalogue",
+             "04fbfed45efcd7608c1655acc1e3c5afa432be30ad2945046c14eb7b5a190429",
+             "37af950f3787c11db13ffa2b0aeab82b1d62b1c3a946125a1dd0269decdb18e2"),
+            ("native_run_configuration_catalogue",
+             "bbf8b5a00c4da95e83de9f621a1326329e5767f3330ccacc5ed34e44e37bc437",
+             "f7bedad7173ae9aac407277f16ea76b3624ac7eb618ceeb80598ff9cd2967969"),
+        ):
+            with self.subTest(kind=kind):
+                self.assertEqual(retired[kind], original[kind] | {name: digest})
+                with (
+                    mock.patch.object(run_factory.installation, "_open_directory", return_value=7),
+                    mock.patch.object(run_factory.run_intake, "_directory_identity", return_value=(41, 42)),
+                    mock.patch.object(run_factory.run_intake, "_entries", return_value=set(retired[kind])),
+                    mock.patch.object(run_factory.os, "close"),
+                    mock.patch.object(run_factory, "_fifth_retired_entry",
+                                      side_effect=lambda path: retired[kind][path.name]) as read,
+                ):
+                    def observe_catalogue():
+                        return run_factory._continuation_catalogue(
+                            "/root-catalogue", {"directory_device": 41, "directory_inode": 42},
+                            descriptor, "", {}, intake=kind == "native_intake_catalogue",
+                            retired=retired[kind],
+                        )
+
+                    observe_catalogue()
+                    self.assertIn(mock.call(Path("/root-catalogue") / name), read.call_args_list)
+                    read.side_effect = lambda path: "0" * 64 if path.name == name else retired[kind][path.name]
+                    with self.assertRaisesRegex(Denied, "continuation-fifth-retired-entry-drift"):
+                        observe_catalogue()
+
+        self.assertEqual(receipt["catalogues"], original)
+        descriptor["successor"]["run_id"] += 1
+        self.assertEqual(run_factory._fifty_seventh_retired_catalogues(descriptor, receipt), original)
+
     def test_origin_chain_checks_schema57_then_preserves_current_successor(self):
         catalogues = {
             "native_intake_catalogue": {},
