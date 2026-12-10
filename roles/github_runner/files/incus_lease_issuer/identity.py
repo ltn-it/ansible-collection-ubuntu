@@ -710,30 +710,44 @@ def verify_github_workflow_assignment(token, policy, *, audience, peer_uid, acce
 
 def _read_assignment(token, policy, audience, peer_uid, access_token, reader, clock, *, workflow,
                      queued_parent_retry_until=None):
+    http_retry_until = queued_parent_retry_until if workflow and type(queued_parent_retry_until) is int else None
+    http_retried = False
+
+    def require_http_retry_fresh():
+        if http_retried:
+            require(http_retry_until is not None and clock() < http_retry_until, "stale-observation")
+
     if reader is None and workflow:
         # A single identical GET may recover a provider-side 5xx within the
         # existing proof window. With no deadline, classify the status only.
-        retry_until = queued_parent_retry_until if type(queued_parent_retry_until) is int else None
         retry_available = threading.BoundedSemaphore()
 
         def claim_http_retry():
-            return (retry_until is not None and clock() + 10 < retry_until
-                    and retry_available.acquire(blocking=False))
+            nonlocal http_retried
+            if (http_retry_until is None or clock() + 10 >= http_retry_until
+                    or not retry_available.acquire(blocking=False)):
+                return False
+            http_retried = True
+            return True
 
         reader = HTTPSReader(claim_assignment_http_retry=claim_http_retry)
     else:
         reader = reader or HTTPSReader()
     jwks = reader.read(JWKS_URL)
+    require_http_retry_fresh()
     claims = verify_claims(token, jwks, policy, audience, int(clock()))
-    if workflow and type(queued_parent_retry_until) is int:
-        retry_until = min(queued_parent_retry_until, claims["exp"] - 31)
+    if http_retry_until is not None:
+        http_retry_until = min(http_retry_until, claims["exp"] - 31)
+        require_http_retry_fresh()
     require(type(peer_uid) is int and peer_uid == policy.service_uid, "peer-uid")
     prefix = API + "/repos/" + policy.repository
     run_id = integer(claims["run_id"])
     run_url = prefix + "/actions/runs/" + str(run_id)
 
     def get(url):
-        return decode_json(reader.read(url, bearer=access_token))
+        raw = reader.read(url, bearer=access_token)
+        require_http_retry_fresh()
+        return decode_json(raw)
 
     def joined_reads(urls):
         # Read-only independent endpoints, with all results joined before the
@@ -828,4 +842,5 @@ def _read_assignment(token, policy, audience, peer_uid, access_token, reader, cl
         contents = pending.result()
         if remaining_retries < 2:
             require(clock() < retry_deadline, "stale-observation")
+        require_http_retry_fresh()
         return current, contents

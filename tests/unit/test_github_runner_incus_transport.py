@@ -624,6 +624,55 @@ class JoinedNativeIdentityTests(unittest.TestCase):
                 if window == 60:
                     self.assertIs(run_requests[0], run_requests[1])
 
+    def test_assignment_http_retry_must_finish_before_authorization_expires(self):
+        workflow_url = PREFIX + "/contents/.github/workflows/collection-ci.yml?ref=" + fixtures.CALLER_SHA
+        cases = ((9, 10, 11, 300, True), (11, 11, 11, 300, False),
+                 (9, 14, 11, 300, False), (9, 14, 60, 42, False))
+        for jwks_time, branch_time, window, token_lifetime, allowed in cases:
+            with self.subTest(jwks_time=jwks_time, branch_time=branch_time, window=window,
+                              token_lifetime=token_lifetime):
+                routes = ScriptedReader(self.subject.replies())
+                now = fixtures.NOW
+                jwks_requests = []
+
+                def open_request(request, *, timeout):
+                    nonlocal now
+                    self.assertEqual(timeout, 10)
+                    url = request.full_url
+                    if url == identity.JWKS_URL:
+                        jwks_requests.append(request)
+                        if len(jwks_requests) == 1:
+                            raise urllib.error.HTTPError(url, 502, "private-sentinel", {}, None)
+                        now = fixtures.NOW + jwks_time
+                    if url == BRANCH_URL:
+                        now = fixtures.NOW + branch_time
+                    header = request.get_header("Authorization")
+                    bearer = header.removeprefix("Bearer ") if header else None
+                    data = b'{"type":"file"}' if url == workflow_url else routes.read(url, bearer=bearer)
+                    stream = mock.MagicMock()
+                    stream.__enter__.return_value.status = 200
+                    stream.__enter__.return_value.read.return_value = data
+                    return stream
+
+                fixture = self.subject.fixture
+                token = fixture.token({**fixture.claims, "exp": fixtures.NOW + token_lifetime})
+                with mock.patch.object(identity.urllib.request, "build_opener",
+                                       return_value=mock.Mock(open=open_request)):
+                    def verify():
+                        return identity.verify_github_workflow_assignment(
+                            token, fixture.policy, audience=fixtures.AUDIENCE, peer_uid=2101,
+                            access_token=FAKE_ACCESS_TOKEN, clock=lambda: now,
+                            queued_parent_retry_until=fixtures.NOW + window)
+
+                    if allowed:
+                        assignment, contents = verify()
+                        self.assertEqual((assignment.job_id, contents), (902, {"type": "file"}))
+                    else:
+                        with self.assertRaisesRegex(identity.Denied, "^stale-observation$"):
+                            verify()
+                self.assertEqual(len(jwks_requests), 2)
+                self.assertIs(jwks_requests[0], jwks_requests[1])
+
     def test_workflow_read_starts_only_after_initial_assignment_is_valid(self):
         subject = self.subject
         jobs = [{"total_count": 0, "jobs": []}]
