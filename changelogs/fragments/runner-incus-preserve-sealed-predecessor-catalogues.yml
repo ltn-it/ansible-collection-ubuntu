@@ -1,0 +1,3 @@
+---
+bugfixes:
+  - Preserve the verified predecessor intake and configuration history when resuming the protected Incus validation job.

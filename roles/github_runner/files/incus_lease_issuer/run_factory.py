@@ -490,6 +490,36 @@ def _fifty_fifth_retired_catalogues(failed, receipt):
     return rows
 
 
+def _fifty_seventh_retired_catalogues(descriptor, receipt):
+    """Preserve the two sealed C59 catalogue entries for the exact C60 successor."""
+    catalogues = receipt["catalogues"]
+    successor = descriptor.get("successor", {})
+    if (successor.get("run_id"), successor.get("source_sha"), successor.get("reusable_sha")) != (
+        48480656809,
+        "863e6f7f830ee86cf1379a9cc7407443b6f89076",
+        "4d3747b86d39469aa10dd614014ede3ea1b3d33d",
+    ):
+        return catalogues
+
+    # These are complete inventory digests from the held C59 origin. The
+    # continuation catalogue reader rechecks each entry against these bytes.
+    c59 = {
+        "native_intake_catalogue": (
+            "04fbfed45efcd7608c1655acc1e3c5afa432be30ad2945046c14eb7b5a190429",
+            "37af950f3787c11db13ffa2b0aeab82b1d62b1c3a946125a1dd0269decdb18e2",
+        ),
+        "native_run_configuration_catalogue": (
+            "bbf8b5a00c4da95e83de9f621a1326329e5767f3330ccacc5ed34e44e37bc437",
+            "f7bedad7173ae9aac407277f16ea76b3624ac7eb618ceeb80598ff9cd2967969",
+        ),
+    }
+    extended = {}
+    for kind, (name, digest) in c59.items():
+        require(name not in catalogues[kind], "continuation-fifty-seventh-c59-entry-replay")
+        extended[kind] = catalogues[kind] | {name: digest}
+    return extended
+
+
 def _continuation_fifth_native(get):
     run = get("/actions/runs/" + str(operating_cells.FIFTH_RUN))
     path = "/actions/runs/" + str(operating_cells.FIFTH_RUN) + "/attempts/1/jobs?per_page=100&page=1"
@@ -1069,7 +1099,7 @@ def _continuation_origin_observations(bootstrap, qualified):
     if schema == 57:
         _revalidate_fifty_seventh_prelease(
             receipt, bootstrap.value["ledger_path"])
-        fifty_seventh_catalogues = receipt["catalogues"]
+        fifty_seventh_catalogues = _fifty_seventh_retired_catalogues(descriptor, receipt)
         receipt = receipt["previous_qualification"]
         schema = 56
     if schema == 56:
@@ -4648,7 +4678,10 @@ def _current_configuration_catalogue(bootstrap, root, *, check_origin_before_rea
             failed, _, _ = _failed_delivery_receipt(descriptor)
             retired = _fifty_fifth_retired_catalogues(
                 failed, receipt)["native_run_configuration_catalogue"]
-        elif descriptor["schema"] in {20, 32, 39, 46, 48, 51, 53, 57}:
+        elif descriptor["schema"] == 57:
+            retired = _fifty_seventh_retired_catalogues(
+                descriptor, receipt)["native_run_configuration_catalogue"]
+        elif descriptor["schema"] in {20, 32, 39, 46, 48, 51, 53}:
             retired = receipt["catalogues"]["native_run_configuration_catalogue"]
         elif descriptor["schema"] == 49:
             failed, _, _ = _failed_delivery_receipt(descriptor)
