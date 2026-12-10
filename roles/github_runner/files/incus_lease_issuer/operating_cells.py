@@ -277,9 +277,11 @@ def validate_continuation_commit(commit_native, value, caller_sha, run_id, reusa
                     53: FIFTY_THIRD_MAIN, 54: FIFTY_FOURTH_MAIN,
                     55: FIFTY_FIFTH_MAIN, 56: FIFTY_SIXTH_DELIVERY_MAIN,
                     57: FIFTY_SEVENTH_DELIVERY_MAIN}
+    expected_parent = (C60_PRELEASE_MAIN if value["schema"] == 57 and "failed_delivery" in value
+                       else predecessors[value["schema"]])
     require(type(parents) is list and 1 <= len(parents) <= 2
             and all(type(p) is dict and type(p.get("sha")) is str and re.fullmatch("[0-9a-f]{40}", p["sha"])
-                    for p in parents) and parents[0]["sha"] == predecessors[value["schema"]]
+                    for p in parents) and parents[0]["sha"] == expected_parent
             and len({p["sha"] for p in parents}) == len(parents)
             and caller_sha not in {p["sha"] for p in parents}, "continuation-first-parent")
 
@@ -5293,6 +5295,13 @@ FIFTY_SEVENTH_REASON = "terminal-original-push-after-sealed-intake-without-lease
 FIFTY_SEVENTH_DELIVERY_MAIN = "957c18fe82f37da28f5426613fc418c52045ad6d"
 FIFTY_SEVENTH_SUCCESSOR_REUSABLE = "4d3747b86d39469aa10dd614014ede3ea1b3d33d"
 FIFTY_SEVENTH_SUCCESSOR_WORKFLOW = "1c189aebc672e0dd6f5a38766aeb0ff0065d68482712f2c8301668deaf8eb568"
+C60_PRELEASE_MAIN = "863e6f7f830ee86cf1379a9cc7407443b6f89076"
+C60_PRELEASE_RUN = 48480656809
+C60_PRELEASE_CHECKS = (148930839046, 149099783016)
+C60_PRELEASE_GRAPH = "c948ef66909a9d5e2898852dffb9eadb8f5a76823e2c86e689933ef98a9b1ffd"
+C60_PRELEASE_PROOF = "cb47c282567db2409100f90f87b2fc27188d0dc5cfc6c9f28e727a61799df4a0"
+C60_PRELEASE_WORKFLOW = "0ac1d76340b14fbcc46c4e020de56c063bd35336b7d94fe5dbf68698e76b77c0"
+C60_PRELEASE_REASON = "terminal-original-push-after-sealed-configuration-without-lease"
 
 
 def fifty_seventh_native_projection(run, inventory, checks):
@@ -5309,24 +5318,52 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
     cell_contract._commit(FIFTY_SEVENTH_DELIVERY_MAIN)
     cell_contract._commit(FIFTY_SEVENTH_SUCCESSOR_REUSABLE)
     engine_policy._hash(FIFTY_SEVENTH_SUCCESSOR_WORKFLOW)
-    engine_policy._keys(value, {"schema", "reason", "qualification", "successor"})
+    fields = {"schema", "reason", "qualification", "successor"}
+    followup = "failed_delivery" in value
+    if followup:
+        fields.add("failed_delivery")
+    engine_policy._keys(value, fields)
     ref = engine_policy._keys(value["qualification"], {"path", "sha256"})
     engine_policy._path(ref["path"])
     require(type(value["schema"]) is int and value["schema"] == 57
-            and value["reason"] == FIFTY_SEVENTH_REASON
+            and value["reason"] == (C60_PRELEASE_REASON if followup else FIFTY_SEVENTH_REASON)
             and ref["sha256"] == FIFTY_SEVENTH_QUALIFICATION,
             "continuation-fifty-seventh-qualification")
+    if followup:
+        failed = engine_policy._keys(value["failed_delivery"], {"path", "sha256"})
+        engine_policy._path(failed["path"])
+        require(failed["sha256"] == C60_PRELEASE_PROOF, "continuation-c60-terminal-proof")
     successor = value["successor"]
+    first_parent = C60_PRELEASE_MAIN if followup else FIFTY_SEVENTH_DELIVERY_MAIN
+    previous_run = C60_PRELEASE_RUN if followup else FIFTY_SEVENTH_RUN
     _validate_pinned_operating_successor(
         successor, workflow_sha256, reusable_sha,
-        first_parent=FIFTY_SEVENTH_DELIVERY_MAIN,
-        expected_workflow=FIFTY_SEVENTH_SUCCESSOR_WORKFLOW,
+        first_parent=first_parent,
+        expected_workflow=C60_PRELEASE_WORKFLOW if followup else FIFTY_SEVENTH_SUCCESSOR_WORKFLOW,
         expected_reusable=FIFTY_SEVENTH_SUCCESSOR_REUSABLE,
         reason="continuation-fifty-seventh-successor")
-    require(successor["source_sha"] != FIFTY_SEVENTH_DELIVERY_MAIN
-            and successor["run_id"] > FIFTY_SEVENTH_RUN,
+    require(successor["source_sha"] != first_parent and successor["run_id"] > previous_run,
             "continuation-fifty-seventh-replay")
     return value
+
+
+def validate_c60_prelease_delivery(value):
+    """Keep the original terminal GitHub graph and both Root seals immutable."""
+    engine_policy._keys(value, {"schema", "state", "previous_qualification_sha256", "native", "retirement"})
+    require(type(value["schema"]) is int and value["schema"] == 1
+            and value["state"] == C60_PRELEASE_REASON
+            and value["previous_qualification_sha256"] == FIFTY_SEVENTH_QUALIFICATION
+            and ledger.digest(value) == C60_PRELEASE_PROOF
+            and ledger.digest(value["native"]) == C60_PRELEASE_GRAPH,
+            "continuation-c60-terminal-evidence")
+    return value
+
+
+def c60_prelease_native_projection(run, inventory, checks):
+    return _terminal_native_projection(
+        run, inventory, checks, FIFTY_SEVENTH_SUCCESSOR_REUSABLE,
+        C60_PRELEASE_GRAPH, C60_PRELEASE_CHECKS, C60_PRELEASE_MAIN,
+    )
 
 
 def _validate_fifty_seventh_qualification(value):
