@@ -712,7 +712,9 @@ class RootConfigurationTests(unittest.TestCase):
         factory_returned = False
         native_checks = []
         host_available = True
-        lose_host_after_sealing = False
+        expire_monotonic_after_sealing = False
+        expire_identity_after_sealing = False
+        identity_clocks = []
         create_configuration = factory.create_run_configuration
         read_native = factory._native
 
@@ -730,18 +732,25 @@ class RootConfigurationTests(unittest.TestCase):
                 raise Denied("bootstrap-native-expired")
             if checks_host and not host_available:
                 raise Denied("forbidden former host resource")
-            if checks_host and lose_host_after_sealing and any(self.directory.glob("*/sealed-inventory.json")):
-                raise Denied("former host resource appeared before configuration handoff")
             result = read_native(*args, **kwargs)
-            # Reproduce the observed failure if a sixth current-job read is
-            # reintroduced and exhausts the original proof after completing.
-            if len(phases) == 1 and len(native_checks) == 6:
+            # A reader reauthentication still fails closed when the original
+            # proof loses the unchanged 31-second reserve after its native IO.
+            sealed_configuration = any(self.directory.glob("*/sealed-inventory.json"))
+            new_configuration_reader = not checks_host and len(native_checks) == 7 and sealed_configuration
+            replay_configuration_reader = not checks_host and len(native_checks) == 6 and sealed_configuration
+            if expire_monotonic_after_sealing and new_configuration_reader:
                 tickets = [item for item in factory._PROOFS if item.connected() is args[0]]
                 self.assertEqual(len(tickets), 1)
                 object.__setattr__(tickets[0], "expires_monotonic", factory.time.monotonic() - 1)
+            if expire_identity_after_sealing and replay_configuration_reader:
+                clock = mock.patch.object(factory.time, "time", return_value=result[1].valid_until - 31)
+                clock.start()
+                identity_clocks.append(clock)
             return result
 
         def round_trip(snapshot):
+            nonlocal factory_returned
+            factory_returned = False
             received, errors = [], []
             server, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
             with server, client:
@@ -806,33 +815,85 @@ class RootConfigurationTests(unittest.TestCase):
             self.assertEqual(list(bindings.iterdir()), [])
             host_available = True
             native_checks.clear()
-            lose_host_after_sealing = True
-            denied = round_trip(snapshot["snapshot"])
-            self.assertEqual(denied["disposition"], "unknown-hold")
-            self.assertNotIn("configuration", denied)
-            self.assertEqual(native_checks.count(True), 2)
+            expire_monotonic_after_sealing = True
+            expired = round_trip(snapshot["snapshot"])
+            self.assertEqual(native_checks, [False, False, False, False, True, False, False])
+            self.assertEqual(expired["disposition"], "unknown-hold")
+            self.assertNotIn("configuration", expired)
             self.assertEqual(list(bindings.iterdir()), [])
             sealed, = self.directory.iterdir()
             original, _ = factory._read_complete(sealed)
             original_stamps = factory._inventory(sealed)
-            lose_host_after_sealing = False
+            expire_monotonic_after_sealing = False
+            native_checks.clear()
+            expire_identity_after_sealing = True
+            try:
+                identity_expired = round_trip(snapshot["snapshot"])
+            finally:
+                for clock in identity_clocks:
+                    clock.stop()
+            self.assertEqual(len(identity_clocks), 1)
+            identity_clocks.clear()
+            self.assertEqual(identity_expired["disposition"], "unknown-hold")
+            self.assertNotIn("configuration", identity_expired)
+            self.assertEqual(native_checks, [False, False, False, False, True, False])
+            self.assertEqual(factory._inventory(sealed), original_stamps)
+            expire_identity_after_sealing = False
             native_checks.clear()
             ready = round_trip(snapshot["snapshot"])
             self.assertEqual(ready["type"], "intake-ready")
-            self.assertEqual(native_checks.count(True), 2)
-            self.assertFalse(native_checks[0])
-            self.assertTrue(native_checks[-1])
-            result = factory.resolve_configuration(self.bootstrap, self.selector, ready["configuration"])
+            self.assertEqual(native_checks, [False, False, False, False, True, False])
+            qualified = ({"schema": 57}, {"catalogues": {
+                "native_run_configuration_catalogue": {}}}, None, None)
+            from incus_lease_issuer import capacity, cell_contract, engine_executor, preparation
+            server, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+            with server, client, \
+                 mock.patch.object(factory, "_continuation_receipt", return_value=qualified), \
+                 mock.patch.object(factory, "_continuation_origin_absent",
+                                   side_effect=Denied("former host resource appeared")) as origin, \
+                 mock.patch.object(rpc, "RuntimeRPC") as runtime, \
+                 mock.patch.object(capacity, "require_capacity") as capacity_check, \
+                 mock.patch.object(ledger.Ledger, "runtime_prepare", autospec=True) as runtime_prepare, \
+                 mock.patch.object(preparation, "_prepare_locked") as prepare, \
+                 mock.patch.object(cell_contract, "prepare_cell") as prepare_cell, \
+                 mock.patch.object(engine_executor, "_start_locked") as start:
+                rpc._write(client, {"schema": 2, "cell": self.selector, "operation": "run",
+                                    "configuration": ready["configuration"]})
+                denied = dispatcher.handle(server)
+                self.assertEqual(rpc._read(client, rpc.MAX_REPLY, 8), denied)
+                self.assertEqual(denied["disposition"], "denied-before-intent")
+                origin.assert_called_once()
+                for entrypoint in (runtime, capacity_check, runtime_prepare, prepare, prepare_cell, start):
+                    entrypoint.assert_not_called()
+            with ledger.Ledger(self.helper.store_path, clock=factory.time.time) as store:
+                self.assertEqual(store.lease_ids(), ())
+            result = factory.resolve_configuration(
+                self.bootstrap, self.selector, ready["configuration"], initial_run=True)
             self.assertEqual(result.manifest_sha256, ready["configuration"])
             self.assertEqual(result, original)
             self.assertEqual(factory._inventory(sealed), original_stamps)
             self.assertEqual(len(list(bindings.iterdir())), 1)
             self.assertEqual(writer.call_count, 1)
-            self.assertEqual(request_reader.call_count, 6)
-        self.assertEqual(len(phases), 6)
+            self.assertEqual(request_reader.call_count, 7)
+        self.assertEqual(len(phases), 7)
         self.assertEqual(len(set(phases)), 3)
         with ledger.Ledger(self.helper.store_path, clock=factory.time.time) as store:
             self.assertEqual(store.lease_ids(), ())
+
+    def test_unsplit_configuration_keeps_full_post_seal_and_replay_revalidation(self):
+        native = factory.require_bootstrap_native
+        reader = factory.require_bootstrap_intake_reader
+        with mock.patch.object(factory, "require_bootstrap_native", wraps=native) as full, \
+             mock.patch.object(factory, "require_bootstrap_intake_reader", wraps=reader) as read:
+            first = self.create()
+            self.assertEqual((full.call_count, read.call_count), (2, 1))
+            inventory = factory._inventory(Path(first.directory))
+            full.reset_mock()
+            read.reset_mock()
+            again = self.create()
+            self.assertEqual(again, first)
+            self.assertEqual((full.call_count, read.call_count), (1, 1))
+            self.assertEqual(factory._inventory(Path(first.directory)), inventory)
 
     def test_same_job_reuses_original_deadline_and_inodes_never_extends(self):
         first = self.create()

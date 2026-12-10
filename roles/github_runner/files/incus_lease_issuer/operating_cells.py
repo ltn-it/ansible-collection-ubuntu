@@ -276,7 +276,7 @@ def validate_continuation_commit(commit_native, value, caller_sha, run_id, reusa
                     50: FIFTIETH_MAIN, 51: FIFTY_FIRST_MAIN, 52: FIFTY_SECOND_MAIN,
                     53: FIFTY_THIRD_MAIN, 54: FIFTY_FOURTH_MAIN,
                     55: FIFTY_FIFTH_MAIN, 56: FIFTY_SIXTH_DELIVERY_MAIN,
-                    57: FIFTY_SEVENTH_MAIN}
+                    57: FIFTY_SEVENTH_DELIVERY_MAIN}
     require(type(parents) is list and 1 <= len(parents) <= 2
             and all(type(p) is dict and type(p.get("sha")) is str and re.fullmatch("[0-9a-f]{40}", p["sha"])
                     for p in parents) and parents[0]["sha"] == predecessors[value["schema"]]
@@ -5288,8 +5288,11 @@ FIFTY_SEVENTH_REUSABLE = "4d3747b86d39469aa10dd614014ede3ea1b3d33d"
 FIFTY_SEVENTH_BOOTSTRAP = "3fc125d831944761821d308d9cbf9388e74e7db9c5e4a21625da5835cc0c2044"
 FIFTY_SEVENTH_QUALIFICATION = "cadec0a52a4873c8250e6ddf2a6db558941775fe141f58ee9474cf9ca7d3d11d"
 FIFTY_SEVENTH_REASON = "terminal-original-push-after-sealed-intake-without-lease"
+# Keep the historical C58 source above intact while the corrected C60 delivery
+# starts only from the exact terminal C59 main revision.
+FIFTY_SEVENTH_DELIVERY_MAIN = "957c18fe82f37da28f5426613fc418c52045ad6d"
 FIFTY_SEVENTH_SUCCESSOR_REUSABLE = "4d3747b86d39469aa10dd614014ede3ea1b3d33d"
-FIFTY_SEVENTH_SUCCESSOR_WORKFLOW = "77d739d6907bec9eb6b714852ff8f97945f34ef7a140542be19f42c100c8c22d"
+FIFTY_SEVENTH_SUCCESSOR_WORKFLOW = "1c189aebc672e0dd6f5a38766aeb0ff0065d68482712f2c8301668deaf8eb568"
 
 
 def fifty_seventh_native_projection(run, inventory, checks):
@@ -5300,10 +5303,10 @@ def fifty_seventh_native_projection(run, inventory, checks):
 
 def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
     require(all(type(item) is str for item in (
-                FIFTY_SEVENTH_QUALIFICATION, FIFTY_SEVENTH_SUCCESSOR_REUSABLE,
-                FIFTY_SEVENTH_SUCCESSOR_WORKFLOW)),
+                FIFTY_SEVENTH_QUALIFICATION, FIFTY_SEVENTH_DELIVERY_MAIN,
+                FIFTY_SEVENTH_SUCCESSOR_REUSABLE, FIFTY_SEVENTH_SUCCESSOR_WORKFLOW)),
             "continuation-fifty-seventh-successor-unpublished")
-    cell_contract._commit(FIFTY_SEVENTH_MAIN)
+    cell_contract._commit(FIFTY_SEVENTH_DELIVERY_MAIN)
     cell_contract._commit(FIFTY_SEVENTH_SUCCESSOR_REUSABLE)
     engine_policy._hash(FIFTY_SEVENTH_SUCCESSOR_WORKFLOW)
     engine_policy._keys(value, {"schema", "reason", "qualification", "successor"})
@@ -5316,11 +5319,11 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
     successor = value["successor"]
     _validate_pinned_operating_successor(
         successor, workflow_sha256, reusable_sha,
-        first_parent=FIFTY_SEVENTH_MAIN,
+        first_parent=FIFTY_SEVENTH_DELIVERY_MAIN,
         expected_workflow=FIFTY_SEVENTH_SUCCESSOR_WORKFLOW,
         expected_reusable=FIFTY_SEVENTH_SUCCESSOR_REUSABLE,
         reason="continuation-fifty-seventh-successor")
-    require(successor["source_sha"] != FIFTY_SEVENTH_MAIN
+    require(successor["source_sha"] != FIFTY_SEVENTH_DELIVERY_MAIN
             and successor["run_id"] > FIFTY_SEVENTH_RUN,
             "continuation-fifty-seventh-replay")
     return value

@@ -4582,6 +4582,8 @@ def create_run_configuration(proof, connected, bootstrap, selector, token, api_t
                 and observed.snapshot.acquisition.controller.commit_sha == who.reusable_sha, "run-config-source")
         invocation = _invocation(bootstrap, selector, who)
         name = ledger.digest({key: invocation[key] for key in ("repository", "run_id", "check_run_id", "selector")})
+        revalidate = (require_bootstrap_intake_reader if proof.snapshot_receipt_sha256 is not None
+                      else require_bootstrap_native)
         root = installation._open_directory(ROOT)
         run_intake._directory_identity(root)
         directory = Path(ROOT) / name
@@ -4591,7 +4593,7 @@ def create_run_configuration(proof, connected, bootstrap, selector, token, api_t
             result, receipt = _read_complete(directory)
             require(receipt["invocation"] == invocation and receipt["snapshot_receipt_sha256"] == observed.receipt_sha256,
                     "run-config-replay-drift")
-            require_bootstrap_native(proof, connected, selected, token, api_token)
+            revalidate(proof, connected, selected, token, api_token)
             require(_read_complete(directory)[0] == result, "run-config-final-drift")
             return result
         created = int(time.time())
@@ -4603,10 +4605,9 @@ def create_run_configuration(proof, connected, bootstrap, selector, token, api_t
         sealing._json(directory / "intent.json", intent)
         refs = _build(directory, selected, who, observed, created, deadline)
         # Split intake has a full host check immediately before creation.
-        # Reauthenticate while sealing private files, then perform a full
-        # host check before handing off the configuration to the dispatcher.
-        revalidate = (require_bootstrap_intake_reader if proof.snapshot_receipt_sha256 is not None
-                      else require_bootstrap_native)
+        # Reauthenticate while sealing and again before handoff. Unsplit
+        # intake keeps the full host check; a split locator gets its fresh
+        # origin check before any lease or VM authority is admitted.
         current_worker, current_who, _ = revalidate(proof, connected, selected, token, api_token)
         require((current_worker, current_who) == (worker, who), "run-config-native-drift")
         receipt = {"schema": 1, "scope": "private-job-configuration-only", "invocation": invocation,
@@ -4618,7 +4619,7 @@ def create_run_configuration(proof, connected, bootstrap, selector, token, api_t
         sealing._json(directory / "sealed-inventory.json", receipt)
         result, again = _read_complete(directory)
         require(again == receipt, "run-config-readback")
-        require_bootstrap_native(proof, connected, selected, token, api_token)
+        revalidate(proof, connected, selected, token, api_token)
         require(_read_complete(directory)[0] == result, "run-config-final-drift")
         return result
     except Exception as error:
