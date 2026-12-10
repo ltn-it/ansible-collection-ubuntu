@@ -1,4 +1,4 @@
-"""Schema-57 exact C58 sealed-intake-only successor."""
+"""Schema-57 exact C58 history and C59 delivery-bound successor."""
 
 import json
 import sys
@@ -79,7 +79,7 @@ def _descriptor():
             "source_sha": SUCCESSOR,
             "run_id": operating_cells.FIFTY_SEVENTH_RUN + 1,
             "run_attempt": 1,
-            "first_parent": operating_cells.FIFTY_SEVENTH_MAIN,
+            "first_parent": operating_cells.FIFTY_SEVENTH_DELIVERY_MAIN,
             "source_workflow_sha256": operating_cells.FIFTY_SEVENTH_SUCCESSOR_WORKFLOW,
             "reusable_sha": operating_cells.FIFTY_SEVENTH_SUCCESSOR_REUSABLE,
         },
@@ -111,23 +111,26 @@ class Schema57QualificationTests(unittest.TestCase):
                          "7476c5dd4cac8b41f5e56489e5447beefd60c45637554c3066f658c25b49425d")
         self.assertEqual(operating_cells.FIFTY_SEVENTH_QUALIFICATION,
                          "cadec0a52a4873c8250e6ddf2a6db558941775fe141f58ee9474cf9ca7d3d11d")
+        self.assertEqual(operating_cells.FIFTY_SEVENTH_DELIVERY_MAIN,
+                         "957c18fe82f37da28f5426613fc418c52045ad6d")
         self.assertEqual(operating_cells.FIFTY_SEVENTH_SUCCESSOR_REUSABLE,
                          "4d3747b86d39469aa10dd614014ede3ea1b3d33d")
         self.assertEqual(operating_cells.FIFTY_SEVENTH_SUCCESSOR_WORKFLOW,
-                         "77d739d6907bec9eb6b714852ff8f97945f34ef7a140542be19f42c100c8c22d")
+                         "1c189aebc672e0dd6f5a38766aeb0ff0065d68482712f2c8301668deaf8eb568")
         descriptor = _descriptor()
         self.assertIs(operating_cells.validate_continuation_descriptor(
             descriptor, operating_cells.FIFTY_SEVENTH_SUCCESSOR_WORKFLOW,
             operating_cells.FIFTY_SEVENTH_SUCCESSOR_REUSABLE), descriptor)
         operating_cells.validate_continuation_commit(
             {"sha": SUCCESSOR,
-             "parents": [{"sha": operating_cells.FIFTY_SEVENTH_MAIN}]},
+             "parents": [{"sha": operating_cells.FIFTY_SEVENTH_DELIVERY_MAIN}]},
             descriptor, SUCCESSOR, operating_cells.FIFTY_SEVENTH_RUN + 1,
             operating_cells.FIFTY_SEVENTH_SUCCESSOR_REUSABLE)
 
     def test_descriptor_rejects_stale_parent_workflow_and_replay(self):
         for field, value, reason in (
-            ("first_parent", "2" * 40, "continuation-fifty-seventh-successor"),
+            ("first_parent", operating_cells.FIFTY_SEVENTH_MAIN,
+             "continuation-fifty-seventh-successor"),
             ("source_workflow_sha256", "3" * 64,
              "continuation-fifty-seventh-successor"),
             ("run_id", operating_cells.FIFTY_SEVENTH_RUN,

@@ -966,8 +966,10 @@ class BootstrapRuntimeRPC:
                 return result
             if operation == "run":
                 staging = True
-                # The factory verifies current native authority and host
-                # closure after sealing, then verifies the sealed readback.
+                # The factory verifies current native authority after sealing.
+                # Split intake already performed its full host check before
+                # creation; its fresh locator handoff checks origin again
+                # before any lease or VM authority is admitted.
                 configuration = run_factory.create_run_configuration(proof, connected, bootstrap, selector,
                     request["token"], request["api_token"])
                 now = int(time.time())
