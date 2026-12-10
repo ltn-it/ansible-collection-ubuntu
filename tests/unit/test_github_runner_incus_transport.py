@@ -579,8 +579,10 @@ class JoinedNativeIdentityTests(unittest.TestCase):
 
     def test_assignment_retries_the_identical_get_only_within_the_original_window(self):
         workflow_url = PREFIX + "/contents/.github/workflows/collection-ci.yml?ref=" + fixtures.CALLER_SHA
-        for window, failures, expected_run_reads in ((60, 1, 3), (10, 1, 1), (60, 2, 2)):
-            with self.subTest(window=window, failures=failures):
+        cases = ((60, 502, 1, 3), (10, 502, 1, 1), (60, 502, 2, 2),
+                 (None, 403, 1, 1), (None, 502, 1, 1))
+        for window, status, failures, expected_run_reads in cases:
+            with self.subTest(window=window, status=status, failures=failures):
                 routes = ScriptedReader(self.subject.replies())
                 workflow = {"type": "file"}
                 expected_failures = failures
@@ -594,7 +596,7 @@ class JoinedNativeIdentityTests(unittest.TestCase):
                         run_requests.append(request)
                         if failures:
                             failures -= 1
-                            raise urllib.error.HTTPError(url, 502, "private-sentinel", {}, None)
+                            raise urllib.error.HTTPError(url, status, "private-sentinel", {}, None)
                     header = request.get_header("Authorization")
                     bearer = header.removeprefix("Bearer ") if header else None
                     data = fixtures.json_bytes(workflow) if url == workflow_url else routes.read(url, bearer=bearer)
@@ -606,15 +608,16 @@ class JoinedNativeIdentityTests(unittest.TestCase):
                 with mock.patch.object(identity.urllib.request, "build_opener",
                                        return_value=mock.Mock(open=open_request)):
                     args = {"audience": fixtures.AUDIENCE, "peer_uid": 2101,
-                            "access_token": FAKE_ACCESS_TOKEN, "clock": lambda: fixtures.NOW,
-                            "queued_parent_retry_until": fixtures.NOW + window}
+                            "access_token": FAKE_ACCESS_TOKEN, "clock": lambda: fixtures.NOW}
+                    if window is not None:
+                        args["queued_parent_retry_until"] = fixtures.NOW + window
                     if window == 60 and expected_failures == 1:
                         result, contents = identity.verify_github_workflow_assignment(
                             self.subject.fixture.token(), self.subject.fixture.policy, **args)
                         self.assertEqual((result.job_id, contents), (902, workflow))
                         self.assertFalse(routes.replies)
                     else:
-                        with self.assertRaisesRegex(identity.Denied, "^native-assignment-http-502$"):
+                        with self.assertRaisesRegex(identity.Denied, f"^native-assignment-http-{status}$"):
                             identity.verify_github_workflow_assignment(
                                 self.subject.fixture.token(), self.subject.fixture.policy, **args)
                 self.assertEqual(len(run_requests), expected_run_reads)

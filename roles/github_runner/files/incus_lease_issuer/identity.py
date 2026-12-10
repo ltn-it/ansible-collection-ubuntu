@@ -710,14 +710,15 @@ def verify_github_workflow_assignment(token, policy, *, audience, peer_uid, acce
 
 def _read_assignment(token, policy, audience, peer_uid, access_token, reader, clock, *, workflow,
                      queued_parent_retry_until=None):
-    if reader is None and workflow and type(queued_parent_retry_until) is int:
+    if reader is None and workflow:
         # A single identical GET may recover a provider-side 5xx within the
-        # existing proof window. Concurrent assignment reads share this slot.
-        retry_until = queued_parent_retry_until
+        # existing proof window. With no deadline, classify the status only.
+        retry_until = queued_parent_retry_until if type(queued_parent_retry_until) is int else None
         retry_available = threading.BoundedSemaphore()
 
         def claim_http_retry():
-            return clock() + 10 < retry_until and retry_available.acquire(blocking=False)
+            return (retry_until is not None and clock() + 10 < retry_until
+                    and retry_available.acquire(blocking=False))
 
         reader = HTTPSReader(claim_assignment_http_retry=claim_http_retry)
     else:
