@@ -87,6 +87,78 @@ def _descriptor():
 
 
 class Schema57QualificationTests(unittest.TestCase):
+    def test_followup_binds_current_parent_and_rejects_reuse(self):
+        descriptor = _descriptor()
+        followup = operating_cells.C60_PRELEASE_WORKFLOW
+        previous = operating_cells.C60_PRELEASE_MAIN
+        reusable = operating_cells.FIFTY_SEVENTH_SUCCESSOR_REUSABLE
+        descriptor.update(
+            reason=operating_cells.C60_PRELEASE_REASON,
+            failed_delivery={"path": "/private/c60-prelease.json",
+                             "sha256": operating_cells.C60_PRELEASE_PROOF},
+        )
+        descriptor["successor"].update(
+            first_parent=previous, source_workflow_sha256=followup,
+            run_id=operating_cells.C60_PRELEASE_RUN + 1,
+        )
+        commit = {"sha": SUCCESSOR, "parents": [{"sha": previous}]}
+        run = descriptor["successor"]["run_id"]
+        operating_cells.validate_continuation_descriptor(descriptor, followup, reusable)
+        operating_cells.validate_continuation_commit(commit, descriptor, SUCCESSOR, run, reusable)
+        with self.assertRaisesRegex(Denied, "continuation-first-parent"):
+            operating_cells.validate_continuation_commit(
+                {"sha": SUCCESSOR, "parents": [{"sha": operating_cells.FIFTY_SEVENTH_DELIVERY_MAIN}]},
+                descriptor, SUCCESSOR, run, reusable,
+            )
+        for change in (
+            {"run_id": operating_cells.C60_PRELEASE_RUN},
+            {"run_attempt": 2},
+            {"first_parent": operating_cells.FIFTY_SEVENTH_DELIVERY_MAIN},
+            {"source_workflow_sha256": operating_cells.FIFTY_SEVENTH_SUCCESSOR_WORKFLOW},
+        ):
+            with self.subTest(change=change), self.assertRaises(Denied):
+                operating_cells.validate_continuation_descriptor(
+                    descriptor | {"successor": descriptor["successor"] | change}, followup, reusable,
+                )
+        with self.assertRaises(Denied):
+            operating_cells.validate_continuation_descriptor(
+                {key: value for key, value in descriptor.items() if key != "failed_delivery"},
+                followup, reusable,
+            )
+
+    def test_followup_verifies_original_terminal_record_and_both_catalogues(self):
+        fixtures = Path(__file__).with_name("fixtures")
+        raw = (fixtures / "g06-c60-terminal-prelease-evidence.json").read_bytes()
+        failed = json.loads(raw)
+        self.assertEqual(raw, ledger.canonical(failed))
+        operating_cells.validate_c60_prelease_delivery(failed)
+        historical = deepcopy(failed["retirement"]["catalogues"])
+        for kind, name in (
+            ("native_intake_catalogue", "04fbfed45efcd7608c1655acc1e3c5afa432be30ad2945046c14eb7b5a190429"),
+            ("native_run_configuration_catalogue", "bbf8b5a00c4da95e83de9f621a1326329e5767f3330ccacc5ed34e44e37bc437"),
+            ("native_intake_catalogue", failed["retirement"]["entries"]["intake"]["name"]),
+            ("native_run_configuration_catalogue", failed["retirement"]["entries"]["configuration"]["name"]),
+        ):
+            historical[kind].pop(name)
+        descriptor = _descriptor() | {
+            "failed_delivery": {"path": "/private/c60-prelease.json",
+                                "sha256": operating_cells.C60_PRELEASE_PROOF},
+        }
+        with mock.patch.object(run_factory.installation, "_file", return_value=(
+            SimpleNamespace(sha256=operating_cells.C60_PRELEASE_PROOF), raw, (),
+        )):
+            self.assertEqual(run_factory._fifty_seventh_retired_catalogues(descriptor, {"catalogues": historical}),
+                             failed["retirement"]["catalogues"])
+        for tamper in (
+            lambda value: value["native"]["run"].update(conclusion="success"),
+            lambda value: value["retirement"]["original_bank"].update(state_file_sha256="0" * 64),
+            lambda value: value["retirement"]["entries"].pop("configuration"),
+        ):
+            changed = deepcopy(failed)
+            tamper(changed)
+            with self.assertRaisesRegex(Denied, "continuation-c60-terminal-evidence"):
+                operating_cells.validate_c60_prelease_delivery(changed)
+
     def _validate(self, value, native, previous):
         identities = {"runtime_lease_count": 0}
         with (

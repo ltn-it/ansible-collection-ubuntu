@@ -261,7 +261,7 @@ def _controls(bootstrap):
     if qualified is not None:
         controls["operating_continuation"] = {"qualification_sha256": qualified[0]["qualification"]["sha256"],
                                              "file_stamp": list(qualified[3])}
-        if qualified[0]["schema"] in {47, 55}:
+        if qualified[0]["schema"] in {47, 55} or _c60_prelease_followup(qualified[0]):
             failed, _, failed_stamp = _failed_delivery_receipt(qualified[0])
             controls["operating_continuation"].update(
                 failed_delivery_sha256=ledger.digest(failed), failed_delivery_file_stamp=list(failed_stamp))
@@ -315,6 +315,8 @@ def _continuation_receipt(value):
     if descriptor["schema"] == 57 or receipt.get("schema") == 57:
         require(descriptor["schema"] == receipt.get("schema") == 57,
                 "continuation-fifty-seventh-receipt-kind")
+        if _c60_prelease_followup(descriptor):
+            _failed_delivery_receipt(descriptor)
     elif descriptor["schema"] == 56 or receipt.get("schema") == 56:
         require(descriptor["schema"] == receipt.get("schema") == 56,
                 "continuation-fifty-sixth-receipt-kind")
@@ -429,12 +431,18 @@ def _continuation_receipt(value):
     return descriptor, receipt, counts, stamp
 
 
+def _c60_prelease_followup(descriptor):
+    return descriptor["schema"] == 57 and "failed_delivery" in descriptor
+
+
 def _failed_delivery_receipt(descriptor):
     schema = descriptor["schema"]
-    require(schema in {47, 49, 55}, "continuation-failed-delivery-descriptor")
+    require(schema in {47, 49, 55} or _c60_prelease_followup(descriptor),
+            "continuation-failed-delivery-descriptor")
     reasons = {47: "continuation-forty-seventh",
                49: "continuation-forty-ninth",
-               55: "continuation-fifty-fifth"}
+               55: "continuation-fifty-fifth",
+               57: "continuation-c60-terminal"}
     reason = reasons[schema]
     ref = descriptor["failed_delivery"]
     proof, raw, stamp = installation._file(ref["path"], MAX_POLICY, private=True, keep=True)
@@ -443,7 +451,8 @@ def _failed_delivery_receipt(descriptor):
     require(raw == ledger.canonical(value), reason + "-delivery-canonical")
     validators = {47: operating_cells.validate_forty_seventh_failed_delivery,
                   49: operating_cells.validate_forty_ninth_failed_delivery,
-                  55: operating_cells.validate_fifty_fifth_failed_delivery}
+                  55: operating_cells.validate_fifty_fifth_failed_delivery,
+                  57: operating_cells.validate_c60_prelease_delivery}
     validators[schema](value)
     return value, proof, stamp
 
@@ -494,10 +503,10 @@ def _fifty_seventh_retired_catalogues(descriptor, receipt):
     """Preserve the two sealed C59 catalogue entries for the exact C60 successor."""
     catalogues = receipt["catalogues"]
     successor = descriptor.get("successor", {})
-    if (successor.get("run_id"), successor.get("source_sha"), successor.get("reusable_sha")) != (
-        48480656809,
-        "863e6f7f830ee86cf1379a9cc7407443b6f89076",
-        "4d3747b86d39469aa10dd614014ede3ea1b3d33d",
+    followup = _c60_prelease_followup(descriptor)
+    if not followup and (successor.get("run_id"), successor.get("source_sha"), successor.get("reusable_sha")) != (
+        operating_cells.C60_PRELEASE_RUN, operating_cells.C60_PRELEASE_MAIN,
+        operating_cells.FIFTY_SEVENTH_SUCCESSOR_REUSABLE,
     ):
         return catalogues
 
@@ -517,6 +526,14 @@ def _fifty_seventh_retired_catalogues(descriptor, receipt):
     for kind, (name, digest) in c59.items():
         require(name not in catalogues[kind], "continuation-fifty-seventh-c59-entry-replay")
         extended[kind] = catalogues[kind] | {name: digest}
+    if followup:
+        failed, _, _ = _failed_delivery_receipt(descriptor)
+        retirement = failed["retirement"]
+        for kind, entry in (("native_intake_catalogue", retirement["entries"]["intake"]),
+                            ("native_run_configuration_catalogue", retirement["entries"]["configuration"])):
+            require(entry["name"] not in extended[kind], "continuation-c60-terminal-entry-replay")
+            extended[kind][entry["name"]] = entry["inventory_sha256"]
+        require(extended == retirement["catalogues"], "continuation-c60-terminal-catalogues")
     return extended
 
 
@@ -1099,6 +1116,14 @@ def _continuation_origin_observations(bootstrap, qualified):
     if schema == 57:
         _revalidate_fifty_seventh_prelease(
             receipt, bootstrap.value["ledger_path"])
+        if _c60_prelease_followup(descriptor):
+            failed, _, _ = _failed_delivery_receipt(descriptor)
+            _revalidate_sealed_prelease(
+                {"retirement": failed["retirement"], "previous_qualification": receipt},
+                bootstrap.value["ledger_path"], operating_cells.C60_PRELEASE_RUN,
+                operating_cells.C60_PRELEASE_MAIN, operating_cells.FIFTY_SEVENTH_SUCCESSOR_REUSABLE,
+                operating_cells.C60_PRELEASE_CHECKS[0], 57,
+            )
         fifty_seventh_catalogues = _fifty_seventh_retired_catalogues(descriptor, receipt)
         receipt = receipt["previous_qualification"]
         schema = 56
@@ -4214,6 +4239,10 @@ def _continuation_native_histories(get, descriptor, receipt, *, allow_resume=Non
     if fifty_seventh is not None:
         families.append((_continuation_fifty_seventh_native, {}, fifty_seventh["native_fifty_seventh"],
                          "continuation-fifty-seventh-native-drift"))
+        if _c60_prelease_followup(descriptor):
+            failed, _, _ = _failed_delivery_receipt(descriptor)
+            families.append((_continuation_c60_prelease_native, {}, failed["native"],
+                             "continuation-c60-terminal-native-drift"))
     retry_lock = threading.Lock()
     retry_workers = {}
     retry_total = 0
@@ -5874,3 +5903,8 @@ def _continuation_fifty_seventh_native(get):
     return _terminal_family(get, operating_cells.FIFTY_SEVENTH_RUN,
                             operating_cells.FIFTY_SEVENTH_CHECKS,
                             operating_cells.fifty_seventh_native_projection)
+
+
+def _continuation_c60_prelease_native(get):
+    return _terminal_family(get, operating_cells.C60_PRELEASE_RUN, operating_cells.C60_PRELEASE_CHECKS,
+                            operating_cells.c60_prelease_native_projection)
