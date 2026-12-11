@@ -1,0 +1,3 @@
+---
+bugfixes:
+  - Reuse sealed qualification validation within one runner heartbeat. Keep fresh file and host checks.

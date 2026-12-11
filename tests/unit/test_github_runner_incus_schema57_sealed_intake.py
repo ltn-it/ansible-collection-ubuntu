@@ -227,6 +227,76 @@ class Schema57QualificationTests(unittest.TestCase):
             operating_cells.C60_PRE_INTAKE_MAIN, "continuation-c60-before-intake",
         )
 
+    def test_closed_vm_followup_preserves_original_seals_and_passes_latest_fence(self):
+        fixtures = Path(__file__).with_name("fixtures")
+        raw = (fixtures / "g06-c60-closed-vm-terminal.json").read_bytes()
+        closed = json.loads(raw)
+        earlier = json.loads((fixtures / "g06-c60-terminal-prelease-evidence.json").read_bytes())
+        before_intake = json.loads((fixtures / "g06-c60-before-intake-terminal.json").read_bytes())
+        self.assertEqual(raw, ledger.canonical(operating_cells.validate_c60_closed_vm(closed)))
+        descriptor = _descriptor() | {
+            "reason": operating_cells.C60_CLOSED_REASON,
+            "failed_delivery": {"path": "/private/c60-prelease.json", "sha256": operating_cells.C60_PRELEASE_PROOF},
+            "pre_intake": {"path": "/private/c60-pre-intake.json", "sha256": operating_cells.C60_PRE_INTAKE_PROOF},
+            "closed_vm": {"path": "/private/c60-closed.json", "sha256": operating_cells.C60_CLOSED_PROOF},
+        }
+        workflow = operating_cells.C60_CLOSED_WORKFLOW
+        parent = operating_cells.C60_CLOSED_MAIN
+        reusable = operating_cells.FIFTY_SEVENTH_SUCCESSOR_REUSABLE
+        run = operating_cells.C60_CLOSED_RUN + 1
+        successor = descriptor["successor"]
+        successor.update(first_parent=parent, source_workflow_sha256=workflow, run_id=run)
+        operating_cells.validate_continuation_descriptor(descriptor, workflow, reusable)
+        operating_cells.validate_continuation_commit(
+            {"sha": SUCCESSOR, "parents": [{"sha": parent}]}, descriptor, SUCCESSOR, run, reusable,
+        )
+        with self.assertRaisesRegex(Denied, "continuation-first-parent"):
+            operating_cells.validate_continuation_commit(
+                {"sha": SUCCESSOR, "parents": [{"sha": operating_cells.C60_PRE_INTAKE_MAIN}]},
+                descriptor, SUCCESSOR, run, reusable,
+            )
+        for field in ("closed_vm", "pre_intake", "failed_delivery"):
+            with self.subTest(field=field), self.assertRaises(Denied):
+                operating_cells.validate_continuation_descriptor(
+                    {key: value for key, value in descriptor.items() if key != field}, workflow, reusable,
+                )
+        with self.assertRaisesRegex(Denied, "continuation-c60-closed-vm-evidence"):
+            operating_cells.validate_c60_closed_vm(closed | {"host_ifindex": closed["host_ifindex"] + 1})
+
+        historical = deepcopy(earlier["retirement"]["catalogues"])
+        for kind, role, name in (
+            ("native_intake_catalogue", "intake", "04fbfed45efcd7608c1655acc1e3c5afa432be30ad2945046c14eb7b5a190429"),
+            ("native_run_configuration_catalogue", "configuration", "bbf8b5a00c4da95e83de9f621a1326329e5767f3330ccacc5ed34e44e37bc437"),
+        ):
+            historical[kind].pop(name)
+            historical[kind].pop(earlier["retirement"]["entries"][role]["name"])
+        previous = {"schema": 56}
+        qualification = {"catalogues": historical, "previous_qualification": previous}
+        bank = "/new/ledger"
+        bound = run_factory._BoundSuccessor(ledger.canonical(successor), mock.sentinel.live_fence)
+
+        class EarlierHistory(Exception):
+            pass
+
+        with (
+            mock.patch.object(run_factory, "_revalidate_fifty_seventh_prelease"),
+            mock.patch.object(run_factory, "_failed_delivery_receipt", return_value=(earlier, None, None)),
+            mock.patch.object(run_factory, "_revalidate_sealed_prelease"),
+            mock.patch.object(run_factory, "_c60_before_intake_receipt", return_value=(before_intake, ())),
+            mock.patch.object(run_factory, "_revalidate_prelease_origin"),
+            mock.patch.object(run_factory, "_c60_closed_vm_receipt", return_value=(closed, ())),
+            mock.patch.object(run_factory, "_revalidate_closed_vm", return_value=bound) as retire,
+            mock.patch.object(run_factory, "_revalidate_fifty_sixth_prelease", side_effect=EarlierHistory) as older,
+        ):
+            self.assertEqual(run_factory._fifty_seventh_retired_catalogues(descriptor, qualification), closed["catalogues"])
+            with self.assertRaises(EarlierHistory):
+                run_factory._continuation_origin_observations(
+                    SimpleNamespace(value={"ledger_path": bank}), (descriptor, qualification, {}, None),
+                )
+        retire.assert_called_once_with(closed["retirement"], qualification, bank, successor,
+                                      native_cleanup=True, latest_closed=closed)
+        older.assert_called_once_with(previous, bank, successor, current_successor=bound)
+
     def _validate(self, value, native, previous):
         identities = {"runtime_lease_count": 0}
         with (
