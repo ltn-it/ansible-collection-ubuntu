@@ -60,6 +60,7 @@ INITIAL_AUTH_CAPABILITY = "initial-auth-idle-v1"
 DERIVED_HEARTBEAT_LEAD_SECONDS = 90
 EARLY_RENEWAL_LEAD_SECONDS = 150
 EARLY_RENEWAL_PRE_CHALLENGE_SECONDS = 120
+RUN_TERMINAL_AFTER_DENIED_HEARTBEAT_SECONDS = 240
 sys.dont_write_bytecode = True
 
 
@@ -839,7 +840,19 @@ def run_cell(selector, *, recover=False):
                     operation(selector, "cancel", lease)
                     cancel_sent = True
                 if not cancel_sent and time.time() >= next_heartbeat:
-                    refreshed = operation(selector, "heartbeat", lease)
+                    if select.select([connection[0]], [], [], 0)[0]:
+                        reply = _receive(connection[0])
+                        break
+                    try:
+                        refreshed = operation(selector, "heartbeat", lease)
+                    except _BeforeIntent:
+                        # The original run may be publishing its result while
+                        # the separate renewal is rejected before any effect.
+                        remaining = min(RUN_TERMINAL_AFTER_DENIED_HEARTBEAT_SECONDS,
+                                        deadline + 1800 - time.time())
+                        require(remaining > 0)
+                        reply = _authenticated_reply(connection[0], idle_seconds=remaining)
+                        break
                     require(refreshed["expires_at"] == deadline and refreshed["authorization_expires_at"] > time.time())
                     authorization = refreshed["authorization_expires_at"]
                     next_heartbeat = _heartbeat_at(selector, authorization)

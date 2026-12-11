@@ -122,6 +122,48 @@ class RootBootstrapTests(unittest.TestCase):
     def setUpClass(cls):
         crypto.CurrentJobIdentityTests.setUpClass()
 
+    def test_heartbeat_reuses_only_pure_validation_of_verified_qualification_bytes(self):
+        cases = factory.operating_cells
+        receipt = {"schema": 22}
+        raw = ledger.canonical(receipt)
+        path = self.root / "heartbeat-qualification.json"
+        path.write_bytes(raw)
+        path.chmod(0o600)
+        successor = {
+            "source_sha": "a" * 40, "run_id": cases.TWENTY_SECOND_RUN + 1, "run_attempt": 1,
+            "first_parent": cases.TWENTY_SECOND_MAIN,
+            "source_workflow_sha256": cases.TWENTY_SECOND_SUCCESSOR_WORKFLOW,
+            "reusable_sha": cases.TWENTY_SECOND_SUCCESSOR_REUSABLE,
+        }
+        bootstrap = {
+            "source_workflow_sha256": successor["source_workflow_sha256"],
+            "source_identity": {"reusable_sha": successor["reusable_sha"]},
+            "operating_continuation": {
+                "schema": 22, "reason": cases.TWENTY_SECOND_REASON,
+                "qualification": {"path": str(path), "sha256": ledger.digest(receipt)},
+                "successor": successor,
+            },
+        }
+        with mock.patch.object(cases, "_validate_continuation_qualification", return_value={"observations": []}) as validate:
+            marker = cases._HEARTBEAT_QUALIFICATIONS.set({})
+            try:
+                first = factory._continuation_receipt(bootstrap)
+                validate.assert_called_once_with(receipt)
+                first[1]["schema"] = 23
+                first[2]["observations"].append("foreign")
+                _, readback, counts, _ = factory._continuation_receipt(bootstrap)
+                self.assertEqual(readback, receipt)
+                self.assertEqual(counts, {"observations": []})
+                self.assertEqual(validate.call_count, 1)
+                path.write_bytes(raw + b"\n")
+                with self.assertRaisesRegex(Denied, "continuation-qualification-drift"):
+                    factory._continuation_receipt(bootstrap)
+            finally:
+                cases._HEARTBEAT_QUALIFICATIONS.reset(marker)
+            path.write_bytes(raw)
+            factory._continuation_receipt(bootstrap)
+            self.assertEqual(validate.call_count, 2)
+
     def setUp(self):
         base = Path("/run/proof")
         if not base.is_dir() or base.stat().st_uid != 0 or stat.S_IMODE(base.stat().st_mode) != 0o700:
