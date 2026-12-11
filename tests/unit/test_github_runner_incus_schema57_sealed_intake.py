@@ -3,6 +3,7 @@
 import json
 import sys
 import unittest
+from contextlib import ExitStack, nullcontext
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,7 +13,8 @@ from unittest import mock
 FILES = Path(__file__).resolve().parents[2] / "roles/github_runner/files"
 sys.path.insert(0, str(FILES))
 
-from incus_lease_issuer import ledger, operating_cells, run_factory, runtime_rpc
+from incus_lease_issuer import (cleanup_storage, engine_executor, host_api_fence, incus_admin, incus_mutation,
+                               ledger, network_fence, operating_cells, run_factory, runtime_rpc, startup_retirement)
 from incus_lease_issuer.identity import Denied
 
 
@@ -296,6 +298,127 @@ class Schema57QualificationTests(unittest.TestCase):
         retire.assert_called_once_with(closed["retirement"], qualification, bank, successor,
                                       native_cleanup=True, latest_closed=closed)
         older.assert_called_once_with(previous, bank, successor, current_successor=bound)
+
+    def test_closed_vm_revalidator_accepts_only_the_bound_bank_terminal_archive_and_gate(self):
+        fixtures = Path(__file__).with_name("fixtures")
+        closed = json.loads((fixtures / "g06-c60-closed-vm-terminal.json").read_bytes())
+        operating_cells.validate_c60_closed_vm(closed)
+        retirement = closed["retirement"]
+        bank = retirement["original_bank"]
+        ref = retirement["original_bootstrap"]
+        lease = closed["lease_id"]
+        archive = Path(closed["private_archive"]["path"])
+        source = operating_cells.C60_CLOSED_MAIN
+        run = operating_cells.C60_CLOSED_RUN
+        job = operating_cells.C60_CLOSED_CHECKS[0]
+        reusable = operating_cells.FIFTY_SEVENTH_SUCCESSOR_REUSABLE
+        ifindex = closed["host_ifindex"]
+        previous = {"schema": 57}
+        descriptor = previous | {"successor": {"source_sha": source, "run_id": run, "reusable_sha": reusable}}
+        old = SimpleNamespace(sha256=ref["sha256"], file_stamp=(ref["device"], ref["inode"]),
+                              value={"ledger_path": bank["path"]})
+        terminal = {"run_id": run, "job_id": job, "check_run_id": job, "source_sha": source,
+                    "controller_sha": reusable, "run_attempt": 1, "conclusion": "failure"}
+        authorization = {"token_id_sha256": "a" * 64}
+        baseline = {"baseline_sha256": "b" * 64, "policy_sha256": "c" * 64, "nft_table_handle": 111}
+        deadline = 100
+        target = "fence:" + lease
+        effects = {operation: {"operation": operation, "target": target, "state": "verified", "at": time}
+                   for time, operation in enumerate(("fence-create", "fence-renew", "fence-disable", "fence-remove"))}
+        effects["fence-create"].update(host_api=baseline, fence={"host_ifindex": ifindex})
+        effects["fence-renew"].update(target=target + ":" + authorization["token_id_sha256"], host_api_authorization={
+            "baseline_sha256": baseline["baseline_sha256"], "host_ifindex": ifindex, "issued_boot_ns": 1,
+            "allow_expires_at": deadline, "authorization_sha256": ledger.digest(authorization),
+        })
+        effects["fence-disable"]["host_api_withdrawal"] = {"baseline_sha256": baseline["baseline_sha256"]}
+        record = {"state": "closed", "native_terminal": terminal, "owned_instance": {"uuid": "fixture-vm"},
+                  "custody": {"instance_uuid": "fixture-vm"}, "policy_sha256": "d" * 64, "effects": effects,
+                  "authorizations": [authorization], "identity": {"run_id": run, "caller_sha": source,
+                                                                    "reusable_sha": reusable}}
+        closed["native_terminal_sha256"] = ledger.digest(terminal)
+        new_bank = "/new/ledger"
+        old_store = mock.Mock(path=Path(bank["path"]))
+        old_store.lease_ids.return_value = (lease,)
+        old_store.read_policy.return_value = {"retention_seconds": 0, ledger.G06_NO_WAIT_MARKER: True}
+        new_store = mock.Mock()
+        new_store.lease_ids.return_value = new_store.host_api_claimants.return_value = ()
+        config = mock.Mock()
+        owner = SimpleNamespace(incus={"project": "project", "network": "bridge", "pool": "pool", "instance": "vm"},
+                                creator_targets={"certificate-create": "certificate:old"},
+                                engine_descriptor_bytes=ledger.canonical({"engine": {
+                                    "storage_root": "/old/storage", "runroot": "/old/run"},
+                                    "output_path": "/old/output", "context_path": "/old/context"}))
+        admin = mock.Mock()
+        admin.pool_volumes.return_value = []
+        cleanup = mock.Mock()
+        cleanup.readback.return_value = {"state": "absent_observed"}
+        cleanup.certificates_absent.return_value = True
+
+        for fault, error in (
+            (None, None), ("bank", "continuation-twenty-second-bank"),
+            ("terminal", "continuation-twenty-third-native-cleanup"),
+            ("archive", "continuation-closed-vm-archive-binding"),
+            ("gate", "continuation-twelfth-host-fence-withdrawn"),
+        ):
+            with self.subTest(fault=fault):
+                observed = deepcopy(record)
+                if fault == "terminal":
+                    observed["native_terminal"]["controller_sha"] = "0" * 40
+                # Bind the modeled record even in the terminal case, so the inner terminal guard is reached.
+                observed_retirement = retirement | {"closed_record_sha256": ledger.digest(observed)}
+                observed_closed = closed | {"retirement": observed_retirement}
+                old_store.read.return_value = observed
+                file_proof = SimpleNamespace(sha256="0" * 64 if fault == "bank" else bank["state_file_sha256"])
+                stamp = (bank["state_file_device"], bank["state_file_inode"])
+                manifest = {"lease_id": lease if fault != "archive" else "0" * 32, "kind": "custody-failure"}
+
+                def read_file(path, _limit, **_kwargs):
+                    if path == str(old_store.path / "state.json"):
+                        return file_proof, b"", stamp
+                    self.assertEqual(path, str(archive / "manifest.json"))
+                    return mock.sentinel.archive_file, ledger.canonical(manifest), (1, 2)
+
+                expected_exception = nullcontext() if error is None else self.assertRaisesRegex(Denied, error)
+                verify_archive = mock.Mock()
+                patched = (
+                    mock.patch.object(operating_cells, "C60_CLOSED_PROOF", ledger.digest(observed_closed)),
+                    mock.patch.object(operating_cells, "C60_CLOSED_TERMINAL", ledger.digest(terminal)),
+                    mock.patch.object(run_factory, "load_bootstrap", return_value=old),
+                    mock.patch.object(run_factory, "_continuation_receipt", return_value=(descriptor, previous)),
+                    mock.patch.object(run_factory, "_retired_original_entries", return_value=(None, config, {
+                        "invocation": {"selector": "heavy/keycloak-heavy/ubuntu-24.04"}})),
+                    mock.patch.object(run_factory.policy_registry, "load_registry"),
+                    mock.patch.object(run_factory.preparation, "_config", return_value=(config, None, None)),
+                    mock.patch.object(run_factory.installation, "_file", side_effect=read_file),
+                    mock.patch.object(ledger, "_observe_historical_bank", return_value=nullcontext()),
+                    mock.patch.object(ledger.Ledger, "_cleanup_complete"),
+                    mock.patch.object(ledger.Ledger, "_owned_instance_deleted"),
+                    mock.patch.object(ledger, "Ledger", side_effect=lambda path, **kwargs:
+                                      nullcontext(old_store if path == bank["path"] else new_store)),
+                    mock.patch.object(run_factory.cell_contract, "owned_cell_for_cleanup", return_value=owner),
+                    mock.patch.object(startup_retirement, "_post_engine_archive_path", return_value=archive),
+                    mock.patch.object(startup_retirement, "_post_engine_evidence_quota", return_value=nullcontext()),
+                    mock.patch.object(startup_retirement, "_verify_post_engine_archive", verify_archive),
+                    mock.patch.object(incus_admin, "RootIncusAdmin", return_value=admin),
+                    mock.patch.object(incus_mutation, "RootIncusCleanup", return_value=cleanup),
+                    mock.patch.object(network_fence, "_bound_policy"),
+                    mock.patch.object(network_fence, "_removed_observed", return_value={"host_ifindex": ifindex}),
+                    mock.patch.object(host_api_fence, "_bound", return_value=SimpleNamespace(sha256=baseline["policy_sha256"])),
+                    mock.patch.object(host_api_fence, "_baseline", return_value=baseline),
+                    mock.patch.object(host_api_fence, "_host", return_value=nullcontext()),
+                    mock.patch.object(host_api_fence, "_readback", return_value=(111, 3, 0, deadline + (fault == "gate"))),
+                    mock.patch.object(cleanup_storage, "_absent"),
+                    mock.patch.object(engine_executor, "_slice_inactive"),
+                )
+                with ExitStack() as stack:
+                    for patch in patched:
+                        stack.enter_context(patch)
+                    stack.enter_context(expected_exception)
+                    successor = run_factory._revalidate_closed_vm(
+                        observed_retirement, previous, new_bank, _descriptor()["successor"],
+                        native_cleanup=True, latest_closed=observed_closed)
+                    self.assertEqual(successor.retained_host_gate.canonical_record, ledger.canonical(record))
+                    verify_archive.assert_called_once_with(archive, manifest, operating_cells.C60_CLOSED_ARCHIVE)
 
     def _validate(self, value, native, previous):
         identities = {"runtime_lease_count": 0}
