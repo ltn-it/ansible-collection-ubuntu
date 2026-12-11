@@ -464,7 +464,7 @@ class RootRuntimeClientTests(unittest.TestCase):
         self.assertFalse(self.errors)
 
     def test_verified_intake_receipt_selects_early_renewal_for_the_same_cell(self):
-        for lead in (150, 175):
+        for lead in (150, 200):
             with self.subTest(lead=lead):
                 self.mode = "intake"
                 self.renewal_lead = lead

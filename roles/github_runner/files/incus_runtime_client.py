@@ -60,7 +60,8 @@ INITIAL_AUTH_CAPABILITY = "initial-auth-idle-v1"
 # Keep the derived runtime's preparation reserve in sync with this lead.
 DERIVED_HEARTBEAT_LEAD_SECONDS = 90
 EARLY_RENEWAL_LEAD_SECONDS = 150
-CONTINUOUS_FENCE_RENEWAL_LEAD_SECONDS = 175
+CONTINUOUS_FENCE_RENEWAL_LEAD_SECONDS = 200
+CONTINUOUS_FENCE_PRE_CHALLENGE_SECONDS = 150
 EARLY_RENEWAL_PRE_CHALLENGE_SECONDS = 120
 RUN_TERMINAL_AFTER_DENIED_HEARTBEAT_SECONDS = 240
 sys.dont_write_bytecode = True
@@ -308,7 +309,9 @@ def _authenticate(selector, operation, lease_id=None, *, artifact=None, snapshot
             if operation == "record-upload":
                 idle_seconds = RECORD_UPLOAD_PRE_CHALLENGE_SECONDS
             elif operation == "heartbeat" and selector in _RENEWAL_LEADS:
-                idle_seconds = EARLY_RENEWAL_PRE_CHALLENGE_SECONDS
+                idle_seconds = (CONTINUOUS_FENCE_PRE_CHALLENGE_SECONDS
+                                if _RENEWAL_LEADS[selector] == CONTINUOUS_FENCE_RENEWAL_LEAD_SECONDS
+                                else EARLY_RENEWAL_PRE_CHALLENGE_SECONDS)
             challenge = _authenticated_reply(connected, idle_seconds=idle_seconds)
         _failure(challenge, operation)
         intake = challenge.get("phase") == "intake"
