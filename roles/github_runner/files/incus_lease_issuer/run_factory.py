@@ -165,8 +165,9 @@ def load_bootstrap(path, expected_sha256, *, heartbeat=False):
     runtime_rpc._validate_early_renewal(runtime)
     continuation = value.get("operating_continuation")
     if type(continuation) is dict and continuation.get("schema") in {25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57}:
-        require(runtime.get("renewal_lead_seconds") == runtime_rpc.EARLY_RENEWAL_LEAD_SECONDS,
-                "bootstrap-twenty-fifth-renewal-policy")
+        expected = (runtime_rpc.CONTINUOUS_FENCE_RENEWAL_LEAD_SECONDS if "closed_renewal" in continuation
+                    else runtime_rpc.EARLY_RENEWAL_LEAD_SECONDS)
+        require(runtime.get("renewal_lead_seconds") == expected, "bootstrap-twenty-fifth-renewal-policy")
     require(type(runtime["capture"]) is dict, "bootstrap-runtime-capture")
     runtime_rpc._capacity_policy(value["capacity"])
     cells = value["cells"]
@@ -269,10 +270,11 @@ def _controls(bootstrap):
             pre_intake, pre_intake_stamp = _c60_before_intake_receipt(qualified[0])
             controls["operating_continuation"].update(
                 pre_intake_sha256=ledger.digest(pre_intake), pre_intake_file_stamp=list(pre_intake_stamp))
-        if "closed_vm" in qualified[0]:
-            closed, closed_stamp = _c60_closed_vm_receipt(qualified[0])
-            controls["operating_continuation"].update(
-                closed_vm_sha256=ledger.digest(closed), closed_vm_file_stamp=list(closed_stamp))
+        for field in ("closed_vm", "closed_renewal"):
+            if field in qualified[0]:
+                closed, closed_stamp = _c60_closed_vm_receipt(qualified[0], field)
+                controls["operating_continuation"].update({f"{field}_sha256": ledger.digest(closed),
+                                                          f"{field}_file_stamp": list(closed_stamp)})
     return ledger.digest(controls)
 
 
@@ -327,8 +329,9 @@ def _continuation_receipt(value):
             _failed_delivery_receipt(descriptor)
         if "pre_intake" in descriptor:
             _c60_before_intake_receipt(descriptor)
-        if "closed_vm" in descriptor:
-            _c60_closed_vm_receipt(descriptor)
+        for field in ("closed_vm", "closed_renewal"):
+            if field in descriptor:
+                _c60_closed_vm_receipt(descriptor, field)
     elif descriptor["schema"] == 56 or receipt.get("schema") == 56:
         require(descriptor["schema"] == receipt.get("schema") == 56,
                 "continuation-fifty-sixth-receipt-kind")
@@ -456,13 +459,13 @@ def _c60_before_intake_receipt(descriptor):
     return operating_cells.validate_c60_before_intake(value), stamp
 
 
-def _c60_closed_vm_receipt(descriptor):
-    reference = descriptor["closed_vm"]
+def _c60_closed_vm_receipt(descriptor, field="closed_vm"):
+    reference = descriptor[field]
     proof, raw, stamp = installation._file(reference["path"], MAX_POLICY, private=True, keep=True)
     require(proof.sha256 == reference["sha256"], "continuation-c60-closed-vm-drift")
     value = identity.decode_json(raw)
     require(raw == ledger.canonical(value), "continuation-c60-closed-vm-canonical")
-    return operating_cells.validate_c60_closed_vm(value), stamp
+    return operating_cells.validate_c60_closed_vm(value, renewed=field == "closed_renewal"), stamp
 
 
 def _failed_delivery_receipt(descriptor):
@@ -564,8 +567,10 @@ def _fifty_seventh_retired_catalogues(descriptor, receipt):
             require(entry["name"] not in extended[kind], "continuation-c60-terminal-entry-replay")
             extended[kind][entry["name"]] = entry["inventory_sha256"]
         require(extended == retirement["catalogues"], "continuation-c60-terminal-catalogues")
-    if "closed_vm" in descriptor:
-        closed, _ = _c60_closed_vm_receipt(descriptor)
+    for field in ("closed_vm", "closed_renewal"):
+        if field not in descriptor:
+            continue
+        closed, _ = _c60_closed_vm_receipt(descriptor, field)
         for kind, role in (("native_intake_catalogue", "intake"), ("native_run_configuration_catalogue", "configuration")):
             entry = closed["retirement"]["entries"][role]
             require(entry["name"] not in extended[kind], "continuation-c60-closed-vm-entry-replay")
@@ -1170,10 +1175,14 @@ def _continuation_origin_observations(bootstrap, qualified):
                 bootstrap.value["ledger_path"], 57, operating_cells.C60_PRE_INTAKE_RUN,
                 operating_cells.C60_PRE_INTAKE_MAIN, "continuation-c60-before-intake",
             )
-        if "closed_vm" in descriptor:
-            closed, _ = _c60_closed_vm_receipt(descriptor)
+        # The newest withdrawal owns the retained common host gate. Each
+        # older lease still has its original archive and absence verified.
+        for field in ("closed_renewal", "closed_vm"):
+            if field not in descriptor:
+                continue
+            closed, _ = _c60_closed_vm_receipt(descriptor, field)
             current_successor = _revalidate_closed_vm(
-                closed["retirement"], receipt, bootstrap.value["ledger_path"], raw_successor,
+                closed["retirement"], receipt, bootstrap.value["ledger_path"], current_successor or raw_successor,
                 native_cleanup=True, latest_closed=closed,
             )
         fifty_seventh_catalogues = _fifty_seventh_retired_catalogues(descriptor, receipt)
@@ -1532,14 +1541,21 @@ def _revalidate_closed_vm(retirement, previous, successor_bank, successor, *, na
 
     constants = operating_cells
     if latest_closed is not None:
-        operating_cells.validate_c60_closed_vm(latest_closed)
+        renewed = "previous_closed_vm_sha256" in latest_closed
+        operating_cells.validate_c60_closed_vm(latest_closed, renewed=renewed)
         require(native_cleanup and previous["schema"] == 57 and retirement == latest_closed["retirement"],
                 "continuation-c60-closed-vm-history")
-        bootstrap_sha, generation = constants.C60_CLOSED_BOOTSTRAP, 57
-        source, run_id, reusable, job = (constants.C60_CLOSED_MAIN, constants.C60_CLOSED_RUN,
-                                        constants.FIFTY_SEVENTH_SUCCESSOR_REUSABLE, constants.C60_CLOSED_CHECKS[0])
-        lease_id, archive_sha = constants.C60_CLOSED_LEASE, constants.C60_CLOSED_ARCHIVE
-        native_terminal_sha = constants.C60_CLOSED_TERMINAL
+        generation, reusable = 57, constants.FIFTY_SEVENTH_SUCCESSOR_REUSABLE
+        if renewed:
+            bootstrap_sha = constants.C60_RENEWED_BOOTSTRAP
+            source, run_id, job = constants.C60_RENEWED_MAIN, constants.C60_RENEWED_RUN, constants.C60_RENEWED_CHECKS[0]
+            lease_id, archive_sha, native_terminal_sha = (
+                constants.C60_RENEWED_LEASE, constants.C60_RENEWED_ARCHIVE, constants.C60_RENEWED_TERMINAL)
+        else:
+            bootstrap_sha = constants.C60_CLOSED_BOOTSTRAP
+            source, run_id, job = constants.C60_CLOSED_MAIN, constants.C60_CLOSED_RUN, constants.C60_CLOSED_CHECKS[0]
+            lease_id, archive_sha, native_terminal_sha = (
+                constants.C60_CLOSED_LEASE, constants.C60_CLOSED_ARCHIVE, constants.C60_CLOSED_TERMINAL)
     elif native_cleanup and previous["schema"] == 44:
         bootstrap_sha, generation = constants.FORTY_FIFTH_BOOTSTRAP, 44
         source, run_id, reusable, job = (constants.FORTY_FIFTH_MAIN, constants.FORTY_FIFTH_RUN,
@@ -1676,9 +1692,10 @@ def _revalidate_closed_vm(retirement, previous, successor_bank, successor, *, na
                           if row["operation"] == "fence-create" and row["state"] == "verified"]
             ifindex = engine._integer(creator["fence"]["host_ifindex"])
             require(ifindex == latest_closed["host_ifindex"], "continuation-c60-closed-vm-fence")
-            successor = _BoundSuccessor(ledger.canonical(successor), _RetainedHostGate(
-                canonical_record=ledger.canonical(record), source_identity=(run_id, source, reusable),
-                lease_id=lease_id, host_ifindex=ifindex))
+            if type(successor) is not _BoundSuccessor:
+                successor = _BoundSuccessor(ledger.canonical(successor), _RetainedHostGate(
+                    canonical_record=ledger.canonical(record), source_identity=(run_id, source, reusable),
+                    lease_id=lease_id, host_ifindex=ifindex))
         owner = cell_contract.owned_cell_for_cleanup(registry, selector, store, lease_id)
         archive = startup_retirement._post_engine_archive_path(owner)
         if latest_closed is not None:
@@ -4338,6 +4355,10 @@ def _continuation_native_histories(get, descriptor, receipt, *, allow_resume=Non
             failed, _ = _c60_closed_vm_receipt(descriptor)
             families.append((_continuation_c60_closed_native, {}, failed["native"],
                              "continuation-c60-closed-vm-native-drift"))
+        if "closed_renewal" in descriptor:
+            failed, _ = _c60_closed_vm_receipt(descriptor, "closed_renewal")
+            families.append((_continuation_c60_renewed_native, {}, failed["native"],
+                             "continuation-c60-closed-renewal-native-drift"))
     retry_lock = threading.Lock()
     retry_workers = {}
     retry_total = 0
@@ -4494,11 +4515,14 @@ def _native(connected, selected, nonce, token, api_token, *, check_origin=True, 
 
 @identity._diagnostic_step("bootstrap-initial-native")
 def verify_bootstrap_native(connected, bootstrap, selector, nonce, token, api_token, *,
-                            purpose="execution", snapshot_receipt_sha256=None, split_intake=False):
+                            purpose="execution", snapshot_receipt_sha256=None, split_intake=False,
+                            private_execution_locator=False):
     _root()
     try:
         require((snapshot_receipt_sha256 is None and not split_intake) or purpose == "execution",
                 "bootstrap-configuration-purpose")
+        require(not private_execution_locator or (purpose == "execution"
+                and snapshot_receipt_sha256 is None and not split_intake), "bootstrap-configuration-purpose")
         # Parse only a bounded locator. Signature, all claims and actual Main
         # assignment are verified independently by _native before registration.
         admission._secret(token)
@@ -4515,7 +4539,8 @@ def verify_bootstrap_native(connected, bootstrap, selector, nonce, token, api_to
         continuation = bootstrap.value.get("operating_continuation") or {}
         private_observation = purpose == "observer" and continuation.get("schema") in {39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57}
         worker, who, controls, started = _native(connected, selected, nonce, token, api_token,
-            check_host_resources=not (split_intake or private_observation), history_resume_until=challenge["expires_at"])
+            check_host_resources=not (split_intake or private_observation or private_execution_locator),
+            history_resume_until=challenge["expires_at"])
         require(worker == before, "bootstrap-native-drift")
         remaining = min(600, who.valid_until - int(time.time()) - 31)
         require(remaining > 0, "bootstrap-native-expired")
@@ -4843,13 +4868,14 @@ def find_existing_configuration(bootstrap, selector, observer_proof):
     return _find_existing_configuration(bootstrap, selector, observer_proof, purpose="observer")
 
 
-def find_existing_execution_configuration(bootstrap, selector, execution_proof):
+def find_existing_execution_configuration(bootstrap, selector, execution_proof, *, private_locator=False):
     """Read-only SAME job locator; no archive reacquisition or new admission."""
-    return _find_existing_configuration(bootstrap, selector, execution_proof, purpose="execution")
+    return _find_existing_configuration(bootstrap, selector, execution_proof, purpose="execution",
+                                        private_execution_locator=private_locator)
 
 
 @identity._diagnostic_step("observer-lookup")
-def _find_existing_configuration(bootstrap, selector, observer_proof, *, purpose):
+def _find_existing_configuration(bootstrap, selector, observer_proof, *, purpose, private_execution_locator=False):
     """Read-only original-execution locator; caller freshly revalidates proof.
 
     This cannot create/renew a lease or reconfigure an execution. Historical
@@ -4874,7 +4900,7 @@ def _find_existing_configuration(bootstrap, selector, observer_proof, *, purpose
         continuation = bootstrap.value.get("operating_continuation") or {}
         private_observation = purpose == "observer" and continuation.get("schema") in {39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57}
         for result, receipt in _current_configuration_catalogue(bootstrap, root,
-                check_origin_before_read=not private_observation):
+                check_origin_before_read=not (private_observation or private_execution_locator)):
             row = receipt["invocation"]
             if ((row["repository"], row["run_id"], row["source_sha"], row["reusable_sha"], row["selector"])
                     == (SOURCE, who.run_id, who.caller_sha, who.reusable_sha, selector)):
@@ -6023,3 +6049,8 @@ def _continuation_c60_before_intake_native(get):
 def _continuation_c60_closed_native(get):
     return _terminal_family(get, operating_cells.C60_CLOSED_RUN, operating_cells.C60_CLOSED_CHECKS,
                             operating_cells.c60_closed_native_projection)
+
+
+def _continuation_c60_renewed_native(get):
+    return _terminal_family(get, operating_cells.C60_RENEWED_RUN, operating_cells.C60_RENEWED_CHECKS,
+                            operating_cells.c60_renewed_native_projection)

@@ -1252,6 +1252,39 @@ class RootConfigurationTests(unittest.TestCase):
             factory.find_existing_execution_configuration(self.bootstrap, self.selector, proof)
         self.staged.assert_not_called()
 
+    def test_private_upload_locator_reads_sealed_configuration_then_checks_whole_origin(self):
+        result = self.create()
+        prior_inventory = factory._inventory(Path(result.directory))
+        qualified = ({"schema": 32}, {"catalogues": {"native_run_configuration_catalogue": {}}}, None, None)
+        read = factory._read_complete
+        catalogue = factory._current_configuration_catalogue
+        order = []
+
+        def read_original(directory):
+            order.append("read")
+            return read(directory)
+
+        def check_origin(bootstrap, evidence):
+            self.assertEqual((bootstrap, evidence), (self.bootstrap, qualified))
+            order.append("origin")
+
+        def verify_catalogue(*args, **kwargs):
+            with mock.patch.object(factory, "_continuation_receipt", return_value=qualified):
+                return catalogue(*args, **kwargs)
+
+        with mock.patch.object(factory, "_current_configuration_catalogue", side_effect=verify_catalogue), \
+             mock.patch.object(factory, "_read_complete", side_effect=read_original), \
+             mock.patch.object(factory, "_continuation_origin_absent", side_effect=check_origin) as origin:
+            self.assertEqual(factory.find_existing_execution_configuration(
+                self.bootstrap, self.selector, self.proof, private_locator=True), result)
+            self.assertEqual(order, ["read", "origin"])
+            order.clear()
+            origin.side_effect = Denied("continuation-origin-drift")
+            with self.assertRaisesRegex(Denied, "run-configuration-lookup-held"):
+                factory.find_existing_execution_configuration(self.bootstrap, self.selector, self.proof, private_locator=True)
+            self.assertEqual(order, ["read"])
+        self.assertEqual(factory._inventory(Path(result.directory)), prior_inventory)
+
     def test_native_job_start_bound_wins_over_larger_root_lease_window(self):
         self.helper.value["cells"][self.selector]["lease_seconds"] = 5400
         self.helper.seal(); self.bootstrap = self.helper.bootstrap

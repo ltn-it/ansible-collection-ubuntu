@@ -299,6 +299,40 @@ class Schema57QualificationTests(unittest.TestCase):
                                       native_cleanup=True, latest_closed=closed)
         older.assert_called_once_with(previous, bank, successor, current_successor=bound)
 
+    def test_renewed_closed_vm_preserves_both_originals_and_binds_the_new_parent(self):
+        fixtures = Path(__file__).with_name("fixtures")
+        old = json.loads((fixtures / "g06-c60-closed-vm-terminal.json").read_bytes())
+        renewed = json.loads((fixtures / "g06-c60-renewed-closed-heavy.json").read_bytes())
+        self.assertEqual(operating_cells.validate_c60_closed_vm(renewed, renewed=True), renewed)
+        for value in (old, renewed | {"previous_closed_vm_sha256": "0" * 64}):
+            with self.assertRaises(Denied):
+                operating_cells.validate_c60_closed_vm(value, renewed=True)
+        for kind, role in (("native_intake_catalogue", "intake"), ("native_run_configuration_catalogue", "configuration")):
+            entry = renewed["retirement"]["entries"][role]
+            self.assertEqual(renewed["catalogues"][kind], old["catalogues"][kind] | {entry["name"]: entry["inventory_sha256"]})
+
+        workflow = operating_cells.C60_RENEWED_WORKFLOW
+        reusable = operating_cells.FIFTY_SEVENTH_SUCCESSOR_REUSABLE
+        successor = {"run_id": operating_cells.C60_RENEWED_RUN + 1, "run_attempt": 1,
+                     "first_parent": operating_cells.C60_RENEWED_MAIN, "source_sha": "1" * 40,
+                     "source_workflow_sha256": workflow, "reusable_sha": reusable}
+        references = {field: {"path": f"/private/{field}.json", "sha256": digest} for field, digest in (
+            ("qualification", operating_cells.FIFTY_SEVENTH_QUALIFICATION),
+            ("failed_delivery", operating_cells.C60_PRELEASE_PROOF),
+            ("pre_intake", operating_cells.C60_PRE_INTAKE_PROOF),
+            ("closed_vm", operating_cells.C60_CLOSED_PROOF),
+            ("closed_renewal", operating_cells.C60_RENEWED_PROOF),
+        )}
+        descriptor = {"schema": 57, "reason": operating_cells.C60_CLOSED_REASON, "successor": successor} | references
+        operating_cells.validate_continuation_descriptor(descriptor, workflow, reusable)
+        for field in ("closed_vm", "closed_renewal"):
+            with self.assertRaises(Denied):
+                operating_cells.validate_continuation_descriptor(
+                    {key: value for key, value in descriptor.items() if key != field}, workflow, reusable)
+        with self.assertRaises(Denied):
+            operating_cells.validate_continuation_descriptor(descriptor | {
+                "successor": successor | {"first_parent": operating_cells.C60_CLOSED_MAIN}}, workflow, reusable)
+
     def test_closed_vm_revalidator_accepts_only_the_bound_bank_terminal_archive_and_gate(self):
         fixtures = Path(__file__).with_name("fixtures")
         closed = json.loads((fixtures / "g06-c60-closed-vm-terminal.json").read_bytes())

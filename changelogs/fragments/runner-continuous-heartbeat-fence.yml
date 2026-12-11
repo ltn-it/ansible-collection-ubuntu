@@ -1,0 +1,8 @@
+---
+bugfixes:
+  - >-
+    Reserve the full early heartbeat window in the continuous fence policy to keep Incus
+    traffic available through renewal without extending either authorization or lease expiry.
+  - >-
+    Validate the original execution's host origin at the upload locator boundary and refresh
+    native identity before returning the locator for independently authenticated artifact binding.

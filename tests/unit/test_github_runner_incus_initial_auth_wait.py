@@ -44,7 +44,7 @@ class InitialChallengeTests(unittest.TestCase):
         def wait_for_challenge(readable, writable, exceptional, timeout):
             # Model C23's observed 62.514-second pre-challenge work without
             # waiting a full minute on every test run.
-            observed = 92.119 if operation == "heartbeat" and early_renewal else 62.514
+            observed = {"record-upload": 117.0, "heartbeat": 92.119 if early_renewal else 62.514}.get(operation, 62.514)
             if derived and 5 < timeout < observed:
                 return [], [], []
             return original_select(readable, writable, exceptional, timeout)
@@ -57,13 +57,15 @@ class InitialChallengeTests(unittest.TestCase):
                 patch.dict(client.os.environ, {"GITHUB_TOKEN": fixture.API}), \
                 patch.dict(client._CONFIGURATIONS, configurations, clear=True), \
                 patch.dict(client._RENEWAL_LEADS, renewals, clear=True):
-            result = client._authenticate("registered-cell", operation, fixture.LEASE if operation == "heartbeat" else None)
+            artifact = {"id": 101, "digest_sha256": "d" * 64, "size_in_bytes": 4096} if operation == "record-upload" else None
+            result = client._authenticate("registered-cell", operation, fixture.LEASE if operation == "heartbeat" else None,
+                                          artifact=artifact)
         thread.join(timeout=2)
         self.assertIs(result, connection)
         self.assertFalse(failures)
         self.assertEqual(len(frames), 1)
         self.assertEqual(frames[0]["nonce"], fixture.NONCE)
-        expected_idle = 120 if operation == "heartbeat" and early_renewal else 90
+        expected_idle = {"record-upload": 180, "heartbeat": 120 if early_renewal else 90}.get(operation, 90)
         self.assertEqual(wait.call_args.kwargs, {"idle_seconds": expected_idle} if derived else {})
 
     def test_execution_and_observer_wait_for_real_challenge_after_five_second_frame_budget(self):
@@ -77,6 +79,9 @@ class InitialChallengeTests(unittest.TestCase):
     def test_early_renewal_allows_observed_heartbeat_delay_only_for_heartbeat(self):
         self.exchange("heartbeat", 0.01, derived=True, early_renewal=True)
         self.exchange("run", 0.01, derived=True, early_renewal=True)
+
+    def test_record_upload_waits_for_the_locator_origin_check_before_minting_oidc(self):
+        self.exchange("record-upload", 0.01, derived=True)
 
     def test_auth_wait_timeout_denies_without_reading_a_frame_or_sending_auth(self):
         connected, server = socket.socketpair()
@@ -151,7 +156,7 @@ class InitialChallengeTests(unittest.TestCase):
                 self.assertEqual(len(first.frames), 2)
                 self.assertEqual(len(second.frames), 1 if disposition == "denied" else 2)
 
-    def test_record_upload_waits_for_root_verification_without_widening_prechallenge(self):
+    def test_record_upload_waits_for_root_verification_without_changing_other_preauth_waits(self):
         artifact_id = 101
         digest = "sha256:" + "d" * 64
         url = "https://api.github.com/repos/ltn-it/ansible-collection-supplementary/actions/artifacts/101"
@@ -408,6 +413,39 @@ class InitialBudgetTests(unittest.TestCase):
             with self.subTest(policy=policy), self.assertRaisesRegex(Denied, "runtime-early-renewal-policy"):
                 runtime_rpc._validate_early_renewal(policy)
         runtime_rpc._validate_early_renewal({"renewal_lead_seconds": 150, "initial_transition_minimum_seconds": 120})
+
+    def test_continuous_fence_uses_the_full_lead_for_the_observed_native_renewal(self):
+        from incus_lease_issuer import runtime_rpc
+        from incus_lease_issuer.identity import Denied
+        from dataclasses import replace
+
+        # Relative timestamps from the Runner01 lease in run 48701130280.
+        accepted = 0
+        authorization_expires = 286
+        original_fence_expires = 279.598
+        failed_incus_exec = 281.685
+        verified_renewal_duration = 151
+        config = replace(self.config(105), renewal_lead_seconds=175)
+        runtime_rpc._validate_early_renewal({"renewal_lead_seconds": 175, "initial_transition_minimum_seconds": 105})
+        for lead, minimum in ((175, 120), (150, 105), (174, 105)):
+            with self.subTest(lead=lead, minimum=minimum), self.assertRaisesRegex(Denied, "runtime-early-renewal-policy"):
+                runtime_rpc._validate_early_renewal({"renewal_lead_seconds": lead, "initial_transition_minimum_seconds": minimum})
+
+        with patch.object(client.time, "time", return_value=accepted), \
+             patch.dict(client._CONFIGURATIONS, {"test-cell": "a" * 64}, clear=True), \
+             patch.dict(client._RENEWAL_LEADS, {"test-cell": 150}, clear=True):
+            original_renewal = client._heartbeat_at("test-cell", authorization_expires)
+            self.assertLess(original_fence_expires, failed_incus_exec)
+            self.assertLess(failed_incus_exec, original_renewal + verified_renewal_duration)
+            with patch.dict(client._RENEWAL_LEADS, {"test-cell": 175}, clear=True):
+                renewal = client._heartbeat_at("test-cell", authorization_expires)
+
+        wait, preparation_deadline = runtime_rpc._initial_transition_budget(
+            config, authorization_expires, accepted, derived=True)
+        self.assertEqual((wait, preparation_deadline, renewal), (109, 110, 111))
+        self.assertGreater(original_fence_expires - (renewal + verified_renewal_duration), 17)
+        with self.assertRaisesRegex(Denied, "runtime-initial-authorization-budget"):
+            runtime_rpc._initial_transition_budget(config, 281, accepted, derived=True)
 
 
 @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0, "private Root Linux EE only")

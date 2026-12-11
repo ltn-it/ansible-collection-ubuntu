@@ -464,12 +464,17 @@ class RootRuntimeClientTests(unittest.TestCase):
         self.assertFalse(self.errors)
 
     def test_verified_intake_receipt_selects_early_renewal_for_the_same_cell(self):
-        self.mode = "intake"
-        self.renewal_lead = 150
-        self.assertTrue(client.run_cell("registered-cell")["transport_only"])
-        self.assertEqual(client._RENEWAL_LEADS, {"registered-cell": 150})
-        self.assertEqual(self.requests[1][0]["configuration"], "f" * 64)
-        self.assertFalse(self.errors)
+        for lead in (150, 175):
+            with self.subTest(lead=lead):
+                self.mode = "intake"
+                self.renewal_lead = lead
+                self.requests.clear()
+                client._CONFIGURATIONS.clear()
+                client._RENEWAL_LEADS.clear()
+                self.assertTrue(client.run_cell("registered-cell")["transport_only"])
+                self.assertEqual(client._RENEWAL_LEADS, {"registered-cell": lead})
+                self.assertEqual(self.requests[1][0]["configuration"], "f" * 64)
+                self.assertFalse(self.errors)
 
     def test_intake_with_an_unknown_renewal_bound_never_requests_a_worker(self):
         self.mode = "intake"

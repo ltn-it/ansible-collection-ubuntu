@@ -53,12 +53,14 @@ MAX_EVIDENCE_TOTAL_BYTES = 512 * 1024 ** 2
 FRAME_SECONDS = 5
 AUTHENTICATION_IDLE_SECONDS = 60
 DERIVED_PRE_CHALLENGE_SECONDS = 90
+RECORD_UPLOAD_PRE_CHALLENGE_SECONDS = 180
 RECORD_UPLOAD_RESULT_SECONDS = 900
 FINAL_OBSERVATION_IDLE_SECONDS = 240
 INITIAL_AUTH_CAPABILITY = "initial-auth-idle-v1"
 # Keep the derived runtime's preparation reserve in sync with this lead.
 DERIVED_HEARTBEAT_LEAD_SECONDS = 90
 EARLY_RENEWAL_LEAD_SECONDS = 150
+CONTINUOUS_FENCE_RENEWAL_LEAD_SECONDS = 175
 EARLY_RENEWAL_PRE_CHALLENGE_SECONDS = 120
 RUN_TERMINAL_AFTER_DENIED_HEARTBEAT_SECONDS = 240
 sys.dont_write_bytecode = True
@@ -303,7 +305,9 @@ def _authenticate(selector, operation, lease_id=None, *, artifact=None, snapshot
             # The derived lookup rechecks retained host resources before
             # issuing a nonce. No OIDC token has been requested at this point.
             idle_seconds = DERIVED_PRE_CHALLENGE_SECONDS
-            if operation == "heartbeat" and selector in _RENEWAL_LEADS:
+            if operation == "record-upload":
+                idle_seconds = RECORD_UPLOAD_PRE_CHALLENGE_SECONDS
+            elif operation == "heartbeat" and selector in _RENEWAL_LEADS:
                 idle_seconds = EARLY_RENEWAL_PRE_CHALLENGE_SECONDS
             challenge = _authenticated_reply(connected, idle_seconds=idle_seconds)
         _failure(challenge, operation)
@@ -359,7 +363,8 @@ def _authenticate(selector, operation, lease_id=None, *, artifact=None, snapshot
                     and len(_CONFIGURATIONS) < 16)
             if renewal_fields:
                 require(type(ready["renewal_lead_seconds"]) is int
-                        and ready["renewal_lead_seconds"] == EARLY_RENEWAL_LEAD_SECONDS)
+                        and ready["renewal_lead_seconds"] in {
+                            EARLY_RENEWAL_LEAD_SECONDS, CONTINUOUS_FENCE_RENEWAL_LEAD_SECONDS})
             _stable(connection)
             _CONFIGURATIONS[selector] = ready["configuration"]
             if renewal_fields:
@@ -808,6 +813,9 @@ def _capture(connection, terminal):
 
 def _heartbeat_at(selector, authorization):
     lead = _RENEWAL_LEADS.get(selector, DERIVED_HEARTBEAT_LEAD_SECONDS) if selector in _CONFIGURATIONS else 30
+    if lead == CONTINUOUS_FENCE_RENEWAL_LEAD_SECONDS:
+        # Root sealed this complete lead and reserved it before preparing the lease.
+        return authorization - lead
     remaining = authorization - int(time.time())
     return authorization - min(lead, max(1, remaining // 2))
 

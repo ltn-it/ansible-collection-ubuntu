@@ -33,6 +33,9 @@ MAX_AUTH = 40960
 MAX_REPLY = 8192
 IO_SECONDS = 5
 EARLY_RENEWAL_LEAD_SECONDS = 150
+CONTINUOUS_FENCE_RENEWAL_LEAD_SECONDS = 175
+EARLY_RENEWAL_POLICIES = {(EARLY_RENEWAL_LEAD_SECONDS, 120),
+                          (CONTINUOUS_FENCE_RENEWAL_LEAD_SECONDS, 105)}
 
 
 @dataclass(frozen=True)
@@ -72,9 +75,9 @@ def _capacity_policy(value):
 
 def _validate_early_renewal(runtime):
     if "renewal_lead_seconds" in runtime:
-        require(type(runtime["renewal_lead_seconds"]) is int
-                and runtime["renewal_lead_seconds"] == EARLY_RENEWAL_LEAD_SECONDS
-                and runtime.get("initial_transition_minimum_seconds") == 120,
+        lead = runtime["renewal_lead_seconds"]
+        minimum = runtime.get("initial_transition_minimum_seconds")
+        require(type(lead) is int and type(minimum) is int and (lead, minimum) in EARLY_RENEWAL_POLICIES,
                 "runtime-early-renewal-policy")
 
 
@@ -553,8 +556,11 @@ class RuntimeRPC:
                         self._require_origin(native.identity, selector)
                         return admission._finish_runtime_heartbeat(native, connected, selected)
 
+                    minimum_validity = self._config.heartbeat_lead_seconds
+                    if self._config.renewal_lead_seconds == CONTINUOUS_FENCE_RENEWAL_LEAD_SECONDS:
+                        minimum_validity = max(minimum_validity, CONTINUOUS_FENCE_RENEWAL_LEAD_SECONDS)
                     refresh._refresh_locked(session, connected, self._registry, selector, store, lease_id,
-                        authorize_native=authorize, minimum_validity=self._config.heartbeat_lead_seconds)
+                        authorize_native=authorize, minimum_validity=minimum_validity)
                 else:
                     proof = store.consume_runtime_proof(native.nonce, current_worker, who, operation,
                         cell_sha256=selected.cell_sha256, identity_policy_sha256=identity.policy_digest(selected.identity),
@@ -952,9 +958,14 @@ class BootstrapRuntimeRPC:
                               "phase": "intake", **challenge})
             request = _authentication(connected, operation, challenge["nonce"],
                                       bootstrap.value["runtime"]["authentication_timeout_seconds"])
+            # The first upload connection only finds the original configuration.
+            # Check its whole host origin after the catalogue read, then recheck
+            # the same job. The second connection checks origin before upload intent.
+            private_upload_locator = operation == "record-upload"
             proof = run_factory.verify_bootstrap_native(connected, bootstrap, selector, request["nonce"],
                                                         request["token"], request["api_token"],
-                                                        snapshot_receipt_sha256=snapshot, split_intake=split_intake)
+                                                        snapshot_receipt_sha256=snapshot, split_intake=split_intake,
+                                                        private_execution_locator=private_upload_locator)
             if split_intake and snapshot is None:
                 staging = True
                 sealed = run_intake.stage_run_snapshot(proof, connected, proof.policy, request["token"],
@@ -977,8 +988,11 @@ class BootstrapRuntimeRPC:
                         and now + 31 < proof.identity.valid_until
                         and now < configuration.deadline, "bootstrap-native-expired")
             else:
-                configuration = run_factory.find_existing_execution_configuration(bootstrap, selector, proof)
-                run_factory.require_bootstrap_native(proof, connected, proof.policy, request["token"], request["api_token"])
+                configuration = run_factory.find_existing_execution_configuration(
+                    bootstrap, selector, proof, private_locator=private_upload_locator)
+                require_native = (run_factory.require_bootstrap_intake_reader if private_upload_locator
+                                  else run_factory.require_bootstrap_native)
+                require_native(proof, connected, proof.policy, request["token"], request["api_token"])
             del request["token"], request["api_token"]
             self._binding(configuration)
             result = {"schema": 2, "type": "intake-ready", "operation": operation, "cell": selector,
