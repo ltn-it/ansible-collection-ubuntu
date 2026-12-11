@@ -95,6 +95,20 @@ class StopObservationTests(unittest.TestCase):
             self.owner.lease_id, self.store.begin.return_value, "unknown",
             evidence_sha256=ledger.digest({"stage": "instance-stop"}))
 
+    def test_native_success_then_unavailable_instance_state_still_confirms_original_vm(self):
+        stopped = {"state": "stopped_observed", "instance_uuid": self.uuid}
+        self.cleanup.operation_readback.return_value = {"state": "success_requires_resource_readback"}
+        self.cleanup.stop_inventory.side_effect = [
+            incus_admin.InstanceStateUnavailable("incus-admin-http-status"), stopped]
+        clock = SimpleNamespace(monotonic=mock.Mock(side_effect=[100, 110, 191]), sleep=mock.Mock())
+        effect, observed = self.execute(clock)
+        self.assertEqual(observed, stopped)
+        self.action.assert_called_once_with()
+        self.assertEqual(self.cleanup.stop_inventory.call_args_list,
+                         [mock.call(), mock.call(include_uuid=True, pending_stop=self.receipt)])
+        self.store.record.assert_called_once_with(
+            self.owner.lease_id, effect, "verified", evidence_sha256=ledger.digest(stopped))
+
     def test_failed_bound_task_must_clear_before_confirming_a_slow_shutdown(self):
         stopped = {"state": "stopped_observed", "instance_uuid": self.uuid}
         self.cleanup.operation_readback.side_effect = [{"state": "failed_requires_resource_readback"},

@@ -104,10 +104,11 @@ class RootEmergencyStop:
                     observed = (cleanup.stop_inventory(include_uuid=True, pending_stop=receipt)
                                 if require_stopped else readback())
                 except incus_admin.InstanceStateUnavailable:
-                    if not require_stopped:
+                    if stopped_uuid is None or stop_readback_end is None:
                         raise
                     # The bound STOP can briefly make the guest state unavailable.
                     # Re-read the same owned VM within the existing deadline.
+                    require_stopped = True
                 else:
                     if not require_stopped or observed["state"] != "running_observed":
                         break
