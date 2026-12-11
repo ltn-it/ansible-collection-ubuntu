@@ -674,7 +674,10 @@ class RuntimeRPC:
             if writing:
                 # A partially delivered frame gets no second reply/effect retry.
                 raise Denied("runtime-delivery-unknown") from None
-            disposition = "unknown-hold" if lease_id is not None else "denied-before-intent"
+            failed_before_intent = lease_id is None or (
+                operation == "heartbeat" and isinstance(error, refresh.RefreshDenied)
+            )
+            disposition = "denied-before-intent" if failed_before_intent else "unknown-hold"
             outcome = {"schema": 2, "type": "failure", "operation": operation, "disposition": disposition}
             _write(connected, outcome)
             return outcome

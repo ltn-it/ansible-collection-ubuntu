@@ -90,6 +90,12 @@ class RootEmergencyStop:
                     if stopped_uuid is not None and observed["state"] == "missing_requires_stopped_readback":
                         require_stopped = True
                         break
+                    if stopped_uuid is not None and observed["state"] == "failed_requires_resource_readback":
+                        # The guest can keep shutting down after the graceful
+                        # request times out. Wait for this bound task to leave
+                        # the inventory before verifying the same stopped VM.
+                        time.sleep(min(0.25, max(0, end-time.monotonic())))
+                        continue
                     require(observed["state"] == "pending", "emergency-operation-failed")
                     time.sleep(min(0.05, max(0, end-time.monotonic())))
             while True:

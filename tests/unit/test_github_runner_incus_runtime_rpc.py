@@ -393,7 +393,7 @@ class RootRuntimeTests(unittest.TestCase):
     def test_heartbeat_denies_persistent_pre_consume_ledger_lock(self):
         result, replies, before, after, consumed = self._heartbeat_with_pre_consume_lock(release=False)
         self.assertEqual([reply["type"] for reply in replies], ["challenge", "failure"])
-        self.assertEqual(result["type"], "failure")
+        self.assertEqual((result["type"], result["disposition"]), ("failure", "denied-before-intent"))
         self.assertEqual(consumed, 0)
         self.assertEqual(after, before)
         self.assertEqual((self.fixture.context / "binding.json").read_bytes(), self.fixture.old_raw)
@@ -479,7 +479,7 @@ class RootRuntimeTests(unittest.TestCase):
         result, replies, before, after = self._invoke_with_post_authorization_lock(
             fcntl.LOCK_SH, (fcntl.LOCK_EX,), release=False)
         self.assertEqual([reply["type"] for reply in replies], ["challenge", "failure"])
-        self.assertEqual(result["type"], "failure")
+        self.assertEqual((result["type"], result["disposition"]), ("failure", "unknown-hold"))
         self.assertEqual(after["effects"], before["effects"])
         self.assertEqual((self.fixture.context / "binding.json").read_bytes(), self.fixture.old_raw)
         self.assertEqual(self.fixture.nft_calls, [])

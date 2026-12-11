@@ -6,3 +6,7 @@ bugfixes:
   - >-
     Validate the original execution's host origin at the upload locator boundary and refresh
     native identity before returning the locator for independently authenticated artifact binding.
+  - >-
+    Confirm a slow guest shutdown by reading back the original VM after the bound STOP task
+    clears. Report a heartbeat rejected before its first effect as such, so the client can
+    receive the original execution's terminal evidence.
