@@ -16,7 +16,8 @@ import test_github_runner_incus_mutation as transport
 
 FILES = Path(__file__).resolve().parents[2] / "roles/github_runner/files"
 sys.path.insert(0, str(FILES))
-from incus_lease_issuer import (emergency_stop, engine_executor, engine_policy, incus_mutation, ledger, network_fence)
+from incus_lease_issuer import (emergency_stop, engine_executor, engine_policy, incus_admin, incus_mutation, ledger,
+                                network_fence)
 from incus_lease_issuer.identity import Denied
 
 
@@ -69,6 +70,30 @@ class StopObservationTests(unittest.TestCase):
         clock.sleep.assert_not_called()
         self.store.record.assert_called_once_with(self.owner.lease_id, self.store.begin.return_value, "unknown",
                                                  evidence_sha256=ledger.digest({"stage": "instance-stop"}))
+
+    def test_bound_shutdown_rechecks_unavailable_instance_state_without_repeating_stop(self):
+        stopped = {"state": "stopped_observed", "instance_uuid": self.uuid}
+        self.cleanup.stop_inventory.side_effect = [
+            incus_admin.InstanceStateUnavailable("incus-admin-http-status"), stopped]
+        clock = SimpleNamespace(monotonic=mock.Mock(side_effect=[100, 131, 191]), sleep=mock.Mock())
+        effect, observed = self.execute(clock)
+        self.assertEqual(observed, stopped)
+        self.action.assert_called_once_with()
+        self.assertEqual(self.cleanup.stop_inventory.call_args_list,
+                         [mock.call(include_uuid=True, pending_stop=self.receipt)] * 2)
+        self.store.record.assert_called_once_with(
+            self.owner.lease_id, effect, "verified", evidence_sha256=ledger.digest(stopped))
+
+    def test_persistent_unavailable_instance_state_stays_unknown_at_original_deadline(self):
+        self.cleanup.stop_inventory.side_effect = incus_admin.InstanceStateUnavailable("incus-admin-http-status")
+        clock = SimpleNamespace(monotonic=mock.Mock(side_effect=[100, 131, 251]), sleep=mock.Mock())
+        with self.assertRaises(emergency_stop.EmergencyStopUnknown):
+            self.execute(clock)
+        self.action.assert_called_once_with()
+        clock.sleep.assert_not_called()
+        self.store.record.assert_called_once_with(
+            self.owner.lease_id, self.store.begin.return_value, "unknown",
+            evidence_sha256=ledger.digest({"stage": "instance-stop"}))
 
     def test_failed_bound_task_must_clear_before_confirming_a_slow_shutdown(self):
         stopped = {"state": "stopped_observed", "instance_uuid": self.uuid}

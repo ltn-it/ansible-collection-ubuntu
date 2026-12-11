@@ -100,11 +100,18 @@ class RootEmergencyStop:
                     time.sleep(min(0.05, max(0, end-time.monotonic())))
             while True:
                 self._fresh(session, registry, selector, store, owner)
-                observed = (cleanup.stop_inventory(include_uuid=True, pending_stop=receipt)
-                            if require_stopped else readback())
-                if not require_stopped or observed["state"] != "running_observed":
-                    break
-                require(observed["instance_uuid"] == stopped_uuid, "emergency-stop-instance-replaced")
+                try:
+                    observed = (cleanup.stop_inventory(include_uuid=True, pending_stop=receipt)
+                                if require_stopped else readback())
+                except incus_admin.InstanceStateUnavailable:
+                    if not require_stopped:
+                        raise
+                    # The bound STOP can briefly make the guest state unavailable.
+                    # Re-read the same owned VM within the existing deadline.
+                else:
+                    if not require_stopped or observed["state"] != "running_observed":
+                        break
+                    require(observed["instance_uuid"] == stopped_uuid, "emergency-stop-instance-replaced")
                 remaining = stop_readback_end - time.monotonic()
                 require(remaining > 0, "emergency-stop-unobserved")
                 time.sleep(min(0.25, remaining))

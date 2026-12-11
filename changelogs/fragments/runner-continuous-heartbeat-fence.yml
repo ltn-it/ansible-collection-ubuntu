@@ -16,3 +16,6 @@ bugfixes:
   - >-
     Wait briefly for a ledger reader when saving a verified firewall renewal receipt.
     Keep the already applied kernel operation and the original authorization deadline.
+  - >-
+    Observe the same instance again if Incus briefly reports HTTP 500 during an already
+    journaled shutdown. Keep the existing readback deadline and require the original stopped VM.
