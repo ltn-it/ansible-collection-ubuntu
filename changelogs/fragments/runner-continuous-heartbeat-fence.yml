@@ -13,3 +13,6 @@ bugfixes:
   - >-
     Let a short watchdog lock finish before taking the derived run's first preparation lock,
     while keeping the original authentication deadline and one-time effect boundary.
+  - >-
+    Wait briefly for a ledger reader when saving a verified firewall renewal receipt.
+    Keep the already applied kernel operation and the original authorization deadline.
