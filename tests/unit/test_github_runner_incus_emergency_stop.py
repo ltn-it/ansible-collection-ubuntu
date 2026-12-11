@@ -16,7 +16,7 @@ import test_github_runner_incus_mutation as transport
 
 FILES = Path(__file__).resolve().parents[2] / "roles/github_runner/files"
 sys.path.insert(0, str(FILES))
-from incus_lease_issuer import (emergency_stop, engine_executor, engine_policy, ledger, network_fence)
+from incus_lease_issuer import (emergency_stop, engine_executor, engine_policy, incus_mutation, ledger, network_fence)
 from incus_lease_issuer.identity import Denied
 
 
@@ -29,6 +29,55 @@ class GuardTests(unittest.TestCase):
             emergency_stop.RootEmergencyStop(None, None, approved=True)
         with self.assertRaises(TypeError):
             object.__new__(emergency_stop.RootEmergencyStop).stop(None, None, None, None, instance="foreign")
+
+
+class StopObservationTests(unittest.TestCase):
+    def setUp(self):
+        self.worker = object.__new__(emergency_stop.RootEmergencyStop)
+        self.worker._runtime = SimpleNamespace(cleanup_timeout_seconds=30)
+        self.worker._fresh = mock.Mock()
+        self.owner = SimpleNamespace(lease_id="a" * 32)
+        self.store = mock.Mock()
+        self.store.begin.return_value = "b" * 32
+        self.target = "instance:qualified-project:qualified-instance"
+        self.receipt = incus_mutation.MutationReceipt("instance-stop", self.target, "async", transport.OPERATION)
+        self.action = mock.Mock(return_value=self.receipt)
+        self.uuid = "24f9b3d3-d512-4564-9b19-cf17c174fd72"
+        self.cleanup = mock.Mock()
+
+    def execute(self, clock):
+        with mock.patch.object(emergency_stop, "time", clock):
+            return self.worker._execute(None, None, "cell", self.store, self.owner, self.cleanup,
+                "instance-stop", self.target, self.action, self.cleanup.stop_inventory, stopped_uuid=self.uuid)
+
+    def test_slow_graceful_stop_finishes_from_readback_after_the_native_poll_deadline(self):
+        stopped = {"state": "stopped_observed", "instance_uuid": self.uuid}
+        self.cleanup.stop_inventory.side_effect = [{"state": "running_observed", "instance_uuid": self.uuid}, stopped]
+        clock = SimpleNamespace(monotonic=mock.Mock(side_effect=[100, 131, 221]), sleep=mock.Mock())
+        effect, observed = self.execute(clock)
+        self.assertEqual(observed, stopped)
+        self.action.assert_called_once_with()
+        self.assertEqual(self.cleanup.stop_inventory.call_args_list, [mock.call(include_uuid=True, pending_stop=self.receipt)] * 2)
+        self.store.record.assert_called_once_with(self.owner.lease_id, effect, "verified", evidence_sha256=ledger.digest(stopped))
+
+    def test_readback_deadline_never_retries_an_original_stop(self):
+        self.cleanup.stop_inventory.return_value = {"state": "running_observed", "instance_uuid": self.uuid}
+        clock = SimpleNamespace(monotonic=mock.Mock(side_effect=[100, 131, 251]), sleep=mock.Mock())
+        with self.assertRaises(emergency_stop.EmergencyStopUnknown):
+            self.execute(clock)
+        self.action.assert_called_once_with()
+        clock.sleep.assert_not_called()
+        self.store.record.assert_called_once_with(self.owner.lease_id, self.store.begin.return_value, "unknown",
+                                                 evidence_sha256=ledger.digest({"stage": "instance-stop"}))
+
+    def test_running_replacement_is_rejected_without_waiting(self):
+        self.cleanup.stop_inventory.return_value = {
+            "state": "running_observed", "instance_uuid": "5fa48d26-b469-479c-8da1-2c859a861d70"}
+        clock = SimpleNamespace(monotonic=mock.Mock(side_effect=[100, 131]), sleep=mock.Mock())
+        with self.assertRaises(emergency_stop.EmergencyStopUnknown):
+            self.execute(clock)
+        self.action.assert_called_once_with()
+        clock.sleep.assert_not_called()
 
 
 @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0, "private Root Linux EE only")

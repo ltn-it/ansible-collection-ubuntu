@@ -14,6 +14,9 @@ from . import (cell_contract, engine_executor, incus_admin, incus_mutation, ledg
 from .identity import Denied, require
 
 
+INSTANCE_STOP_READBACK_SECONDS = 150
+
+
 class EmergencyStopDenied(Denied):
     pass
 
@@ -67,9 +70,14 @@ class RootEmergencyStop:
             require(type(receipt) is incus_mutation.MutationReceipt and receipt.operation == operation
                     and receipt.target == target, "emergency-native-receipt")
             require_stopped = False
+            stop_readback_end = None
             if receipt.operation_id is not None:
                 store.bind_native_operation(owner.lease_id, effect, receipt.operation_id)
-                end = time.monotonic() + self._runtime.cleanup_timeout_seconds
+                started = time.monotonic()
+                end = started + self._runtime.cleanup_timeout_seconds
+                # The guest can finish shutdown after Incus' native wait.
+                # Only read the journal-bound STOP and the same original VM.
+                stop_readback_end = max(end, started + INSTANCE_STOP_READBACK_SECONDS)
                 while True:
                     self._fresh(session, registry, selector, store, owner)
                     if time.monotonic() >= end:
@@ -91,7 +99,7 @@ class RootEmergencyStop:
                 if not require_stopped or observed["state"] != "running_observed":
                     break
                 require(observed["instance_uuid"] == stopped_uuid, "emergency-stop-instance-replaced")
-                remaining = end - time.monotonic()
+                remaining = stop_readback_end - time.monotonic()
                 require(remaining > 0, "emergency-stop-unobserved")
                 time.sleep(min(0.25, remaining))
             require(observed["state"] == "stopped_observed"

@@ -306,6 +306,12 @@ class RootRuntimeClientTests(unittest.TestCase):
             if self.mode == "denied":
                 connected.sendall(frame({"schema": 2, "type": "failure", "operation": operation, "disposition": "denied-before-intent"}))
                 return
+            late_heartbeat = self.mode in {"heartbeat-terminal-race", "heartbeat-lost-run", "heartbeat-unknown-race"}
+            if operation == "heartbeat" and late_heartbeat:
+                disposition = "unknown-hold" if self.mode == "heartbeat-unknown-race" else "denied-before-intent"
+                connected.sendall(frame({"schema": 2, "type": "failure", "operation": operation, "disposition": disposition}))
+                self.heartbeat_seen.set()
+                return
             if operation in {"heartbeat", "status", "cancel"}:
                 connected.sendall(frame({"schema": 2, "type": "result", "operation": operation, "lease_id": LEASE,
                     "state": "running", "expires_at": self.deadline if self.mode == "heartbeat" else int(time.time()) + 300,
@@ -316,9 +322,11 @@ class RootRuntimeClientTests(unittest.TestCase):
                 self.deadline = int(time.time()) + 300
                 connected.sendall(frame({"schema": 2, "type": "accepted", "operation": "run", "sequence": 0,
                     "lease_id": LEASE, "state": "preparing", "expires_at": self.deadline,
-                    "authorization_expires_at": int(time.time()) + (2 if self.mode == "heartbeat" else 120)}))
-                if self.mode == "heartbeat":
+                    "authorization_expires_at": int(time.time()) + (2 if self.mode == "heartbeat" or late_heartbeat else 120)}))
+                if self.mode == "heartbeat" or late_heartbeat:
                     self.assertTrue(self.heartbeat_seen.wait(5))
+                if self.mode == "heartbeat-lost-run":
+                    return
             if self.mode == "operating" and operation == "run":
                 case = self.operating_case
                 uuid = "12345678-1234-1234-1234-123456789abc"
@@ -509,6 +517,28 @@ class RootRuntimeClientTests(unittest.TestCase):
         self.assertEqual([row[0]["operation"] for row in self.requests], ["run", "heartbeat"])
         self.assertEqual(self.auth._oidc.call_count, 2)
         self.assertEqual(self.errors, [])
+
+    def test_denied_heartbeat_during_shutdown_keeps_the_original_terminal_and_capture(self):
+        self.mode = "heartbeat-terminal-race"
+        result = client.run_cell("registered-cell")
+        self.assertEqual(result["exit"], {"kind": "exited", "code": 0, "signal": None})
+        self.assertEqual(Path(result["capture_path"]).read_bytes(), self.payload)
+        self.assertEqual([row[0]["operation"] for row in self.requests], ["run", "heartbeat"])
+        self.assertFalse(self.errors)
+
+    def test_denied_heartbeat_without_original_terminal_remains_held(self):
+        self.mode = "heartbeat-lost-run"
+        with self.assertRaises(client.ClientUnknown):
+            client.run_cell("registered-cell")
+        self.assertEqual([row[0]["operation"] for row in self.requests], ["run", "heartbeat"])
+        self.assertFalse(self.errors)
+
+    def test_unknown_heartbeat_still_holds_with_a_concurrent_original_terminal(self):
+        self.mode = "heartbeat-unknown-race"
+        with self.assertRaises(client.ClientUnknown):
+            client.run_cell("registered-cell")
+        self.assertEqual([row[0]["operation"] for row in self.requests], ["run", "heartbeat"])
+        self.assertFalse(self.errors)
 
     def test_lost_terminal_or_missing_export_never_returns_success_or_retries(self):
         for mode in ("drop", "no-export"):

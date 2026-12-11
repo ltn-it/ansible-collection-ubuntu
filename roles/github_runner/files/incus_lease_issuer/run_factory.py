@@ -269,6 +269,10 @@ def _controls(bootstrap):
             pre_intake, pre_intake_stamp = _c60_before_intake_receipt(qualified[0])
             controls["operating_continuation"].update(
                 pre_intake_sha256=ledger.digest(pre_intake), pre_intake_file_stamp=list(pre_intake_stamp))
+        if "closed_vm" in qualified[0]:
+            closed, closed_stamp = _c60_closed_vm_receipt(qualified[0])
+            controls["operating_continuation"].update(
+                closed_vm_sha256=ledger.digest(closed), closed_vm_file_stamp=list(closed_stamp))
     return ledger.digest(controls)
 
 
@@ -323,6 +327,8 @@ def _continuation_receipt(value):
             _failed_delivery_receipt(descriptor)
         if "pre_intake" in descriptor:
             _c60_before_intake_receipt(descriptor)
+        if "closed_vm" in descriptor:
+            _c60_closed_vm_receipt(descriptor)
     elif descriptor["schema"] == 56 or receipt.get("schema") == 56:
         require(descriptor["schema"] == receipt.get("schema") == 56,
                 "continuation-fifty-sixth-receipt-kind")
@@ -450,6 +456,15 @@ def _c60_before_intake_receipt(descriptor):
     return operating_cells.validate_c60_before_intake(value), stamp
 
 
+def _c60_closed_vm_receipt(descriptor):
+    reference = descriptor["closed_vm"]
+    proof, raw, stamp = installation._file(reference["path"], MAX_POLICY, private=True, keep=True)
+    require(proof.sha256 == reference["sha256"], "continuation-c60-closed-vm-drift")
+    value = identity.decode_json(raw)
+    require(raw == ledger.canonical(value), "continuation-c60-closed-vm-canonical")
+    return operating_cells.validate_c60_closed_vm(value), stamp
+
+
 def _failed_delivery_receipt(descriptor):
     schema = descriptor["schema"]
     require(schema in {47, 49, 55} or _c60_prelease_followup(descriptor),
@@ -549,6 +564,13 @@ def _fifty_seventh_retired_catalogues(descriptor, receipt):
             require(entry["name"] not in extended[kind], "continuation-c60-terminal-entry-replay")
             extended[kind][entry["name"]] = entry["inventory_sha256"]
         require(extended == retirement["catalogues"], "continuation-c60-terminal-catalogues")
+    if "closed_vm" in descriptor:
+        closed, _ = _c60_closed_vm_receipt(descriptor)
+        for kind, role in (("native_intake_catalogue", "intake"), ("native_run_configuration_catalogue", "configuration")):
+            entry = closed["retirement"]["entries"][role]
+            require(entry["name"] not in extended[kind], "continuation-c60-closed-vm-entry-replay")
+            extended[kind][entry["name"]] = entry["inventory_sha256"]
+        require(extended == closed["catalogues"], "continuation-c60-closed-vm-catalogues")
     return extended
 
 
@@ -1128,6 +1150,7 @@ def _continuation_origin_observations(bootstrap, qualified):
     twelfth_catalogues = None
     raw_successor = descriptor["successor"]
     successor = raw_successor
+    current_successor = None
     if schema == 57:
         _revalidate_fifty_seventh_prelease(
             receipt, bootstrap.value["ledger_path"])
@@ -1147,12 +1170,21 @@ def _continuation_origin_observations(bootstrap, qualified):
                 bootstrap.value["ledger_path"], 57, operating_cells.C60_PRE_INTAKE_RUN,
                 operating_cells.C60_PRE_INTAKE_MAIN, "continuation-c60-before-intake",
             )
+        if "closed_vm" in descriptor:
+            closed, _ = _c60_closed_vm_receipt(descriptor)
+            current_successor = _revalidate_closed_vm(
+                closed["retirement"], receipt, bootstrap.value["ledger_path"], raw_successor,
+                native_cleanup=True, latest_closed=closed,
+            )
         fifty_seventh_catalogues = _fifty_seventh_retired_catalogues(descriptor, receipt)
         receipt = receipt["previous_qualification"]
         schema = 56
     if schema == 56:
-        successor = _revalidate_fifty_sixth_prelease(
-            receipt, bootstrap.value["ledger_path"], raw_successor)
+        arguments = (receipt, bootstrap.value["ledger_path"], raw_successor)
+        if current_successor is None:
+            successor = _revalidate_fifty_sixth_prelease(*arguments)
+        else:
+            successor = _revalidate_fifty_sixth_prelease(*arguments, current_successor=current_successor)
         fifty_sixth_catalogues = receipt["retirement"]["catalogues"]
         receipt = receipt["previous_qualification"]
         schema = 54
@@ -1494,12 +1526,21 @@ def _require_continuation_bank(path, successor):
                 "continuation-original-or-unknown-lease")
 
 
-def _revalidate_closed_vm(retirement, previous, successor_bank, successor, *, native_cleanup):
+def _revalidate_closed_vm(retirement, previous, successor_bank, successor, *, native_cleanup, latest_closed=None):
     """Authenticate an exact closed failure and its continuing scope absence."""
     from . import cleanup_storage, engine_executor, incus_admin, incus_mutation, network_fence, startup_retirement
 
     constants = operating_cells
-    if native_cleanup and previous["schema"] == 44:
+    if latest_closed is not None:
+        operating_cells.validate_c60_closed_vm(latest_closed)
+        require(native_cleanup and previous["schema"] == 57 and retirement == latest_closed["retirement"],
+                "continuation-c60-closed-vm-history")
+        bootstrap_sha, generation = constants.C60_CLOSED_BOOTSTRAP, 57
+        source, run_id, reusable, job = (constants.C60_CLOSED_MAIN, constants.C60_CLOSED_RUN,
+                                        constants.FIFTY_SEVENTH_SUCCESSOR_REUSABLE, constants.C60_CLOSED_CHECKS[0])
+        lease_id, archive_sha = constants.C60_CLOSED_LEASE, constants.C60_CLOSED_ARCHIVE
+        native_terminal_sha = constants.C60_CLOSED_TERMINAL
+    elif native_cleanup and previous["schema"] == 44:
         bootstrap_sha, generation = constants.FORTY_FIFTH_BOOTSTRAP, 44
         source, run_id, reusable, job = (constants.FORTY_FIFTH_MAIN, constants.FORTY_FIFTH_RUN,
                                         constants.FORTY_FOURTH_SUCCESSOR_REUSABLE,
@@ -1626,8 +1667,22 @@ def _revalidate_closed_vm(retirement, previous, successor_bank, successor, *, na
                     "continuation-twenty-second-closed-binding")
         ledger.Ledger._cleanup_complete(list(record["effects"].values()))
         ledger.Ledger._owned_instance_deleted(record)
+        if latest_closed is not None:
+            require(stamp[:2] == (bank["state_file_device"], bank["state_file_inode"])
+                    and terminal["check_run_id"] == job and terminal["controller_sha"] == reusable
+                    and not {"capture_receipt_sha256", "upload_verification", "uploaded_evidence", "upload_transport"} & record.keys(),
+                    "continuation-c60-closed-vm-terminal")
+            (creator,) = [row for row in record["effects"].values()
+                          if row["operation"] == "fence-create" and row["state"] == "verified"]
+            ifindex = engine._integer(creator["fence"]["host_ifindex"])
+            require(ifindex == latest_closed["host_ifindex"], "continuation-c60-closed-vm-fence")
+            successor = _BoundSuccessor(ledger.canonical(successor), _RetainedHostGate(
+                canonical_record=ledger.canonical(record), source_identity=(run_id, source, reusable),
+                lease_id=lease_id, host_ifindex=ifindex))
         owner = cell_contract.owned_cell_for_cleanup(registry, selector, store, lease_id)
         archive = startup_retirement._post_engine_archive_path(owner)
+        if latest_closed is not None:
+            require(str(archive) == latest_closed["private_archive"]["path"], "continuation-c60-closed-vm-archive-path")
         with startup_retirement._post_engine_evidence_quota(config, archive):
             _, raw, _ = installation._file(str(archive / "manifest.json"), 32768, private=True, keep=True)
             manifest = identity.decode_json(raw)
@@ -1659,6 +1714,8 @@ def _revalidate_closed_vm(retirement, previous, successor_bank, successor, *, na
                 and (closure is None or installation._file(ref["path"], MAX_POLICY, private=True)[::2]
                      == (proof, closure_stamp)),
                 "continuation-twenty-second-original-drift")
+    if latest_closed is not None:
+        return successor
 
 
 def _revalidate_forty_ninth_failed_delivery(failed, previous, successor_bank, successor, *,
@@ -1844,7 +1901,7 @@ def _require_fifty_fifth_successor_bank(path, previous_bank, successor):
     _require_continuation_bank(path, successor)
 
 
-def _revalidate_fifty_fifth_failed_delivery(failed, previous, successor_bank, successor):
+def _revalidate_fifty_fifth_failed_delivery(failed, previous, successor_bank, successor, *, current_successor=None):
     """Consume the closed C55 delivery failure without replaying its effects."""
     from . import operating_custody, startup_retirement
 
@@ -1992,23 +2049,27 @@ def _revalidate_fifty_fifth_failed_delivery(failed, previous, successor_bank, su
         bound_successor = _BoundSuccessor(ledger.canonical(successor), retained)
 
         _revalidate_fifty_fifth_absence(
-            config, registry, selector, store, record, successor_bank, bound_successor)
+            config, registry, selector, store, record, successor_bank, bound_successor,
+            current_successor=current_successor)
         after, _, after_stamp = installation._file(state_path, MAX_POLICY, private=True)
         require((after, after_stamp) == (before, state_stamp)
                 and store.read(operating_cells.FIFTY_FIFTH_LEASE) == record,
                 "continuation-fifty-fifth-original-drift")
     require(load_bootstrap(old.path, old.sha256) == old,
             "continuation-fifty-fifth-bootstrap-drift")
-    return bound_successor
+    return bound_successor if current_successor is None else current_successor
 
 
 def _revalidate_fifty_fifth_absence(config, registry, selector, store, record,
-                                    successor_bank, successor):
+                                    successor_bank, successor, *, current_successor=None):
     """Freshly prove the exact old C55 scope absent twice; never mutate it."""
     from . import cleanup_storage, engine_executor, incus_admin, incus_mutation, network_fence
 
     require(type(successor) is _BoundSuccessor,
             "continuation-fifty-fifth-host-gate-binding")
+    live_successor = successor if current_successor is None else current_successor
+    require(type(live_successor) is _BoundSuccessor,
+            "continuation-fifty-fifth-current-host-gate-binding")
     owner = cell_contract.owned_cell_for_cleanup(
         registry, selector, store, operating_cells.FIFTY_FIFTH_LEASE)
     target = owner.incus
@@ -2029,7 +2090,7 @@ def _revalidate_fifty_fifth_absence(config, registry, selector, store, record,
         removed = network_fence._removed_observed(net_policy, owner, record)
         require(removed["host_ifindex"] == successor.retained_host_gate.host_ifindex,
                 "continuation-fifty-fifth-host-gate")
-        _twelfth_host_fence(config, removed["host_ifindex"], successor_bank, successor,
+        _twelfth_host_fence(config, removed["host_ifindex"], successor_bank, live_successor,
                             original_lease=operating_cells.FIFTY_FIFTH_LEASE)
         cleanup_storage._absent([data["engine"]["storage_root"], data["engine"]["runroot"],
                                  data["output_path"], data["context_path"]])
@@ -3621,7 +3682,7 @@ def _revalidate_fiftieth_prelease(receipt, successor_bank, successor, *, current
     return bound_successor if current_successor is None else current_successor
 
 
-def _revalidate_fifty_sixth_prelease(receipt, successor_bank, successor):
+def _revalidate_fifty_sixth_prelease(receipt, successor_bank, successor, *, current_successor=None):
     """Preserve C57's challenge-only bank and its exact Schema-55 history."""
     retired = receipt["retirement"]
     previous = {
@@ -3644,8 +3705,11 @@ def _revalidate_fifty_sixth_prelease(receipt, successor_bank, successor):
     failed, _, _ = _failed_delivery_receipt(qualified[0])
     require(failed == receipt["previous_failed_delivery"],
             "continuation-fifty-sixth-previous-delivery")
-    bound_successor = _revalidate_fifty_fifth_failed_delivery(
-        failed, receipt["previous_qualification"], successor_bank, successor)
+    arguments = (failed, receipt["previous_qualification"], successor_bank, successor)
+    if current_successor is None:
+        bound_successor = _revalidate_fifty_fifth_failed_delivery(*arguments)
+    else:
+        bound_successor = _revalidate_fifty_fifth_failed_delivery(*arguments, current_successor=current_successor)
     require(load_bootstrap(original.path, original.sha256) == original,
             "continuation-fifty-sixth-original-drift")
     return bound_successor
@@ -4270,6 +4334,10 @@ def _continuation_native_histories(get, descriptor, receipt, *, allow_resume=Non
             failed, _ = _c60_before_intake_receipt(descriptor)
             families.append((_continuation_c60_before_intake_native, {}, failed["native"],
                              "continuation-c60-before-intake-native-drift"))
+        if "closed_vm" in descriptor:
+            failed, _ = _c60_closed_vm_receipt(descriptor)
+            families.append((_continuation_c60_closed_native, {}, failed["native"],
+                             "continuation-c60-closed-vm-native-drift"))
     retry_lock = threading.Lock()
     retry_workers = {}
     retry_total = 0
@@ -4865,8 +4933,18 @@ def resolve_configuration(bootstrap, selector, manifest_sha256, *, heartbeat=Fal
         # An initial derived run, authenticated upload, or heartbeat only reads the sealed
         # configuration here. The complete origin check after the read and
         # catalogue readback still precede the fresh native challenge.
-        catalogue = _current_configuration_catalogue(
-            bootstrap, root, check_origin_before_read=not (heartbeat or initial_run or post_read_origin_only))
+        if heartbeat:
+            # Share only pure qualification checks for identical bytes during
+            # this lookup. Each use reopens the file and verifies its digest.
+            # The catalogue and live origin checks still run in full.
+            marker = operating_cells._HEARTBEAT_QUALIFICATIONS.set({})
+            try:
+                catalogue = _current_configuration_catalogue(bootstrap, root, check_origin_before_read=False)
+            finally:
+                operating_cells._HEARTBEAT_QUALIFICATIONS.reset(marker)
+        else:
+            catalogue = _current_configuration_catalogue(
+                bootstrap, root, check_origin_before_read=not (initial_run or post_read_origin_only))
         for configuration, receipt in catalogue:
             if configuration.manifest_sha256 == manifest_sha256:
                 require(receipt["invocation"]["bootstrap_sha256"] == bootstrap.sha256
@@ -5940,3 +6018,8 @@ def _continuation_c60_prelease_native(get):
 def _continuation_c60_before_intake_native(get):
     return _terminal_family(get, operating_cells.C60_PRE_INTAKE_RUN, operating_cells.C60_PRE_INTAKE_CHECKS,
                             operating_cells.c60_before_intake_native_projection)
+
+
+def _continuation_c60_closed_native(get):
+    return _terminal_family(get, operating_cells.C60_CLOSED_RUN, operating_cells.C60_CLOSED_CHECKS,
+                            operating_cells.c60_closed_native_projection)
