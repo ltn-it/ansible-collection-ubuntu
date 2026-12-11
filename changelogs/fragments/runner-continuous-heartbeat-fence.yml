@@ -10,3 +10,6 @@ bugfixes:
     Confirm a slow guest shutdown by reading back the original VM after the bound STOP task
     clears. Report a heartbeat rejected before its first effect as such, so the client can
     receive the original execution's terminal evidence.
+  - >-
+    Let a short watchdog lock finish before taking the derived run's first preparation lock,
+    while keeping the original authentication deadline and one-time effect boundary.

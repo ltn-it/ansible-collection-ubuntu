@@ -300,6 +300,30 @@ def _heartbeat_bank_reads(bootstrap):
         os.close(fd)
 
 
+@contextmanager
+def _derived_preparation_session(path, sha256, challenge_expires_at):
+    """Allow a short watchdog lock to finish before derived run effects."""
+    from . import root_session
+
+    deadline = time.monotonic() + min(5, max(0, challenge_expires_at - time.time()))
+    with ExitStack() as stack:
+        while True:
+            try:
+                session = stack.enter_context(root_session._session(path, sha256))
+            except BlockingIOError as error:
+                if type(error) is not BlockingIOError or error.errno not in {errno.EAGAIN, errno.EWOULDBLOCK}:
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                time.sleep(min(0.05, remaining))
+                if time.monotonic() >= deadline:
+                    raise
+            else:
+                break
+        yield session
+
+
 class RuntimeRPC:
     """Root-fixed factory; no transport/command/Worker/policy request hooks."""
     def __init__(self, root_config_path, expected_config_sha256, *, derived_configuration=None,
@@ -474,8 +498,10 @@ class RuntimeRPC:
                 finally:
                     del request["token"], request["api_token"]
             from . import root_session
-            with root_session._session(self._config.preparation_config_path,
-                                       self._config.preparation_config_sha256) as session:
+            reference = (self._config.preparation_config_path, self._config.preparation_config_sha256)
+            scope = (_derived_preparation_session(*reference, challenge["expires_at"]) if deferred_native
+                     else root_session._session(*reference))
+            with scope as session:
                 config = root_session._require_session(session)
                 self._check()
                 if deferred_native:

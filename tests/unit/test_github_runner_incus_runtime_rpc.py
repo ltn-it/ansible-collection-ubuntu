@@ -3,6 +3,8 @@
 Private fixtures model GitHub and unavailable kernel/network observations only;
 no operating acceptance, native job, Podman or evidence-export qualification.
 """
+from contextlib import nullcontext
+import errno
 import fcntl
 import hashlib
 import io
@@ -29,6 +31,26 @@ sys.path.insert(0, str(FILES))
 import incus_runtime_client
 from incus_lease_issuer import runtime_rpc, identity, ledger, preparation, engine_executor, engine_policy, root_session
 from incus_lease_issuer.identity import Denied
+
+
+class DerivedPreparationSessionTests(unittest.TestCase):
+    def test_only_lock_entry_is_retried(self):
+        session = object()
+        busy = BlockingIOError(errno.EAGAIN, "preparation lock")
+        with mock.patch.object(root_session, "_session", side_effect=[busy, nullcontext(session)]) as enter:
+            with self.assertRaises(BlockingIOError):
+                with runtime_rpc._derived_preparation_session("path", "digest", int(time.time()) + 60) as selected:
+                    self.assertIs(selected, session)
+                    raise busy
+        self.assertEqual(enter.call_args_list, [mock.call("path", "digest")] * 2)
+
+    def test_expired_challenge_never_waits_for_a_busy_lock(self):
+        busy = BlockingIOError(errno.EAGAIN, "preparation lock")
+        with mock.patch.object(root_session, "_session", side_effect=busy) as enter:
+            with self.assertRaises(BlockingIOError):
+                with runtime_rpc._derived_preparation_session("path", "digest", int(time.time()) - 1):
+                    self.fail("acquired a busy lock")
+        enter.assert_called_once_with("path", "digest")
 
 
 def frame(value):
