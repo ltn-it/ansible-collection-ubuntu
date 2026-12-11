@@ -1,6 +1,0 @@
----
-bugfixes:
-  - >-
-    github_runner - add fail-closed Schema 49 continuation support for the exact
-    closed C49 Heavy delivery failure while preserving the active Schema 48
-    qualification and requiring separately published successor pins.

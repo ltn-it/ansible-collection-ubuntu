@@ -1,6 +1,0 @@
----
-bugfixes:
-  - >-
-    github_runner - reacquire the complete Incus namespace census after a
-    kernel-confirmed process group exit, within the existing scan budget.
-    An exited group leader with live threads still prevents admission.
