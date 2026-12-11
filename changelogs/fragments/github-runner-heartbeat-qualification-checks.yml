@@ -1,3 +1,5 @@
 ---
 bugfixes:
   - Reuse sealed qualification validation within one runner heartbeat. Keep fresh file and host checks.
+  - Preserve the original run result when a separate heartbeat is denied before it records an intent during shutdown.
+  - Allow a bounded readback of the same journaled Incus virtual machine after a slow graceful shutdown.
