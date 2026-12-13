@@ -143,6 +143,37 @@ class RootEngineCompilerTests(unittest.TestCase):
         with self.assertRaisesRegex(Denied, "engine-inventory-owner"):
             engine._tree(tree)
 
+    def test_history_reuses_only_hashes_of_the_same_freshly_opened_file(self):
+        tree = self.data["trees"]["workspace"]
+        path = Path(tree["path"]) / "source.yml"
+        before = path.stat()
+        with mock.patch.object(engine.installation, "_hash_file", wraps=engine.installation._hash_file) as hash_file:
+            with engine._historical_tree_digests():
+                original = engine._tree(tree)
+                self.assertEqual(engine._tree(tree), original)
+                self.assertEqual(hash_file.call_count, len(tree["files"]))
+
+                different = deepcopy(tree)
+                different["files"]["source.yml"] = "0" * 64
+                with self.assertRaisesRegex(Denied, "engine-file-drift"):
+                    engine._tree(different)
+                self.assertEqual(hash_file.call_count, len(tree["files"]))
+
+                raw = path.read_bytes()
+                path.write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
+                os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+                after = path.stat()
+                self.assertEqual((after.st_ino, after.st_size, after.st_mtime_ns),
+                                 (before.st_ino, before.st_size, before.st_mtime_ns))
+                self.assertNotEqual(after.st_ctime_ns, before.st_ctime_ns)
+                with self.assertRaisesRegex(Denied, "engine-file-drift"):
+                    engine._tree(tree)
+            path.write_bytes(raw)
+            hash_file.reset_mock()
+            with engine._historical_tree_digests():
+                self.assertEqual(engine._tree(tree), original)
+                self.assertEqual(hash_file.call_count, len(tree["files"]))
+
     def cleanup(self):
         def restore(path):
             info = path.lstat()

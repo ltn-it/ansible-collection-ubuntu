@@ -376,6 +376,63 @@ class Schema57QualificationTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(Denied):
                 run_factory._continuation_c60_tiny_failure_native((routes | {field: altered}).__getitem__)
 
+    def test_unsealed_intake_successor_requires_the_original_failed_job_and_bound_prefix(self):
+        fixtures = Path(__file__).with_name("fixtures")
+        graph = json.loads((fixtures / "g06-c60-unsealed-intake-native.json").read_bytes())
+        proof = {"schema": 1, "state": operating_cells.C60_UNSEALED_REASON, "native": graph,
+                 "previous_qualification_sha256": operating_cells.FIFTY_SEVENTH_QUALIFICATION,
+                 "previous_closed_renewal_sha256": operating_cells.C60_RENEWED_PROOF,
+                 "previous_bootstrap": {"path": "/private/bootstrap.json", "sha256": "a" * 64},
+                 "previous_bank": {"path": "/private/bank", "state_file_sha256": "b" * 64},
+                 "intake_prefix": {"name": "c" * 64, "intent_sha256": "d" * 64}}
+        changed = proof | {"intake_prefix": proof["intake_prefix"] | {"intent_sha256": "0" * 64}}
+        with mock.patch.object(operating_cells, "C60_UNSEALED_PROOF", ledger.digest(proof)):
+            self.assertEqual(operating_cells.validate_c60_unsealed_intake(proof), proof)
+            with self.assertRaises(Denied):
+                operating_cells.validate_c60_unsealed_intake(changed)
+
+        workflow = operating_cells.C60_UNSEALED_WORKFLOW
+        reusable = operating_cells.FIFTY_SEVENTH_SUCCESSOR_REUSABLE
+        reference_digests = {
+            "qualification": operating_cells.FIFTY_SEVENTH_QUALIFICATION,
+            "failed_delivery": operating_cells.C60_PRELEASE_PROOF,
+            "pre_intake": operating_cells.C60_PRE_INTAKE_PROOF,
+            "closed_vm": operating_cells.C60_CLOSED_PROOF,
+            "closed_renewal": operating_cells.C60_RENEWED_PROOF,
+            "unsealed_intake": operating_cells.C60_UNSEALED_PROOF,
+        }
+        descriptor = {"schema": 57, "reason": operating_cells.C60_UNSEALED_REASON,
+                      **{field: {"path": f"/private/{field}.json", "sha256": digest}
+                         for field, digest in reference_digests.items()}}
+        successor = {"run_id": operating_cells.C60_UNSEALED_RUN + 1, "run_attempt": 1,
+                     "first_parent": operating_cells.C60_UNSEALED_MAIN, "source_sha": SUCCESSOR,
+                     "source_workflow_sha256": workflow, "reusable_sha": reusable}
+        descriptor["successor"] = successor
+        operating_cells.validate_continuation_descriptor(descriptor, workflow, reusable)
+        commit = {"sha": SUCCESSOR, "parents": [{"sha": successor["first_parent"]}]}
+        operating_cells.validate_continuation_commit(commit, descriptor, SUCCESSOR, successor["run_id"], reusable)
+        for field in ("unsealed_intake", "closed_renewal"):
+            with self.assertRaises(Denied):
+                operating_cells.validate_continuation_descriptor(
+                    {key: value for key, value in descriptor.items() if key != field}, workflow, reusable)
+        for drift in ({"first_parent": operating_cells.C60_TINY_FAILURE_MAIN},
+                      {"run_id": operating_cells.C60_UNSEALED_RUN}, {"run_attempt": 2}):
+            with self.subTest(drift=drift), self.assertRaises(Denied):
+                operating_cells.validate_continuation_descriptor(
+                    descriptor | {"successor": successor | drift}, workflow, reusable)
+
+        run = graph["run"] | {"repository": {"id": 1103407173, "full_name": run_factory.SOURCE,
+                "private": False, "owner": {"id": 54334171}},
+            "referenced_workflows": [{"path": "ltn-it/modulix-validation/.github/workflows/"
+                "collection-quality-profile-isolated.yml@" + reusable, "sha": reusable}]}
+        inventory = {"total_count": len(graph["jobs"]), "jobs": graph["jobs"]}
+        checks = [row | {"app": {"id": 15368, "slug": "github-actions"}} for row in graph["jobs"]
+                  if row["id"] in operating_cells.C60_UNSEALED_CHECKS]
+        self.assertEqual(operating_cells.c60_unsealed_native_projection(run, inventory, checks), graph)
+        checks[-1] = checks[-1] | {"conclusion": "success"}
+        with self.assertRaises(Denied):
+            operating_cells.c60_unsealed_native_projection(run, inventory, checks)
+
     def test_closed_vm_revalidator_accepts_only_the_bound_bank_terminal_archive_and_gate(self):
         fixtures = Path(__file__).with_name("fixtures")
         closed = json.loads((fixtures / "g06-c60-closed-vm-terminal.json").read_bytes())
