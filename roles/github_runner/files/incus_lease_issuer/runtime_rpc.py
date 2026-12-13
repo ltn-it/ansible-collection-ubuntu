@@ -302,7 +302,7 @@ def _heartbeat_bank_reads(bootstrap):
 
 @contextmanager
 def _derived_preparation_session(path, sha256, challenge_expires_at):
-    """Allow a short watchdog lock to finish before derived run effects."""
+    """Allow a short competing Root session before run or heartbeat effects."""
     from . import root_session
 
     deadline = time.monotonic() + min(5, max(0, challenge_expires_at - time.time()))
@@ -499,8 +499,8 @@ class RuntimeRPC:
                     del request["token"], request["api_token"]
             from . import root_session
             reference = (self._config.preparation_config_path, self._config.preparation_config_sha256)
-            scope = (_derived_preparation_session(*reference, challenge["expires_at"]) if deferred_native
-                     else root_session._session(*reference))
+            scope = (_derived_preparation_session(*reference, challenge["expires_at"])
+                     if deferred_native or heartbeat else root_session._session(*reference))
             with scope as session:
                 config = root_session._require_session(session)
                 self._check()
