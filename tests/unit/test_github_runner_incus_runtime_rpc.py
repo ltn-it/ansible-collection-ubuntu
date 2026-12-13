@@ -254,6 +254,60 @@ class RootRuntimeTests(unittest.TestCase):
                 result, replies = self.invoke(operation)
         return result, replies, attempts
 
+    def test_native_heartbeat_waits_for_preparation_lock_after_observation(self):
+        self.value["authentication_timeout_seconds"] = 20
+        self.seal()
+        before = self.store.read(self.lease)
+        lock_path = Path(self.fixture.fence.config.lock_path)
+        lock_identity = lock_path.stat()
+        flock = fcntl.flock
+        authenticate = runtime_rpc.admission._observe_runtime_heartbeat
+        observation = None
+        release_at = None
+        conflicts = []
+
+        with lock_path.open("rb") as owner:
+            def hold_after_native_observation(*args, **kwargs):
+                nonlocal observation, release_at
+                observation = authenticate(*args, **kwargs)
+                flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                release_at = time.monotonic() + 2.5
+                return observation
+
+            def observe_lock(fd, flags):
+                if release_at is None or not os.path.samestat(lock_identity, os.fstat(fd)):
+                    return flock(fd, flags)
+                if time.monotonic() >= release_at:
+                    flock(owner, fcntl.LOCK_UN)
+                try:
+                    return flock(fd, flags)
+                except BlockingIOError:
+                    conflicts.append(flags)
+                    raise
+
+            with (
+                self.fixture.kernel(),
+                mock.patch.object(fcntl, "flock", side_effect=observe_lock),
+                mock.patch.object(runtime_rpc.admission, "_observe_runtime_heartbeat",
+                                  side_effect=hold_after_native_observation) as authenticate_once,
+            ):
+                result, replies = self.invoke("heartbeat")
+
+        self.assertIsNotNone(observation)
+        authenticate_once.assert_called_once()
+        self.assertTrue(conflicts, "the heartbeat must encounter the actual held preparation lock")
+        self.assertEqual([reply["type"] for reply in replies], ["challenge", "result"])
+        self.assertEqual(result["operation"], "heartbeat")
+        after = self.store.read(self.lease)
+        self.assertEqual(after["expires_at"], before["expires_at"])
+        self.assertEqual(after["authorizations"][:-1], before["authorizations"])
+        self.assertEqual(len(after["authorizations"]), len(before["authorizations"]) + 1)
+        self.assertCountEqual(
+            [(effect["operation"], effect["state"]) for key, effect in after["effects"].items()
+             if key not in before["effects"]],
+            [("context-refresh", "verified"), ("fence-renew", "verified")],
+        )
+
     def _assert_heartbeat_recovers_from_busy_acquisition(self, held, blocked):
         self.value["authentication_timeout_seconds"] = 20
         self.seal()

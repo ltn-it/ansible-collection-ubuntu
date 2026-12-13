@@ -274,7 +274,7 @@ def _controls(bootstrap):
             unsealed, unsealed_stamp = _c60_unsealed_intake_receipt(qualified[0])
             controls["operating_continuation"].update(
                 unsealed_intake_sha256=ledger.digest(unsealed), unsealed_intake_file_stamp=list(unsealed_stamp))
-        for field in ("closed_vm", "closed_renewal"):
+        for field in ("closed_vm", "closed_renewal", "closed_heartbeat"):
             if field in qualified[0]:
                 closed, closed_stamp = _c60_closed_vm_receipt(qualified[0], field)
                 controls["operating_continuation"].update({f"{field}_sha256": ledger.digest(closed),
@@ -333,7 +333,7 @@ def _continuation_receipt(value):
             _failed_delivery_receipt(descriptor)
         if "pre_intake" in descriptor:
             _c60_before_intake_receipt(descriptor)
-        for field in ("closed_vm", "closed_renewal"):
+        for field in ("closed_vm", "closed_renewal", "closed_heartbeat"):
             if field in descriptor:
                 _c60_closed_vm_receipt(descriptor, field)
         if "unsealed_intake" in descriptor:
@@ -480,7 +480,8 @@ def _c60_closed_vm_receipt(descriptor, field="closed_vm"):
     require(proof.sha256 == reference["sha256"], "continuation-c60-closed-vm-drift")
     value = identity.decode_json(raw)
     require(raw == ledger.canonical(value), "continuation-c60-closed-vm-canonical")
-    return operating_cells.validate_c60_closed_vm(value, renewed=field == "closed_renewal"), stamp
+    return operating_cells.validate_c60_closed_vm(
+        value, renewed=field == "closed_renewal", after_unsealed=field == "closed_heartbeat"), stamp
 
 
 def _failed_delivery_receipt(descriptor):
@@ -582,8 +583,15 @@ def _fifty_seventh_retired_catalogues(descriptor, receipt):
             require(entry["name"] not in extended[kind], "continuation-c60-terminal-entry-replay")
             extended[kind][entry["name"]] = entry["inventory_sha256"]
         require(extended == retirement["catalogues"], "continuation-c60-terminal-catalogues")
-    for field in ("closed_vm", "closed_renewal"):
+    for field in ("closed_vm", "closed_renewal", "unsealed_intake", "closed_heartbeat"):
         if field not in descriptor:
+            continue
+        if field == "unsealed_intake":
+            unsealed, _ = _c60_unsealed_intake_receipt(descriptor)
+            entry = unsealed["intake_prefix"]
+            intake = extended["native_intake_catalogue"]
+            require(entry["name"] not in intake, "continuation-c60-unsealed-entry-replay")
+            intake[entry["name"]] = entry["inventory_sha256"]
             continue
         closed, _ = _c60_closed_vm_receipt(descriptor, field)
         for kind, role in (("native_intake_catalogue", "intake"), ("native_run_configuration_catalogue", "configuration")):
@@ -591,12 +599,6 @@ def _fifty_seventh_retired_catalogues(descriptor, receipt):
             require(entry["name"] not in extended[kind], "continuation-c60-closed-vm-entry-replay")
             extended[kind][entry["name"]] = entry["inventory_sha256"]
         require(extended == closed["catalogues"], "continuation-c60-closed-vm-catalogues")
-    if "unsealed_intake" in descriptor:
-        unsealed, _ = _c60_unsealed_intake_receipt(descriptor)
-        entry = unsealed["intake_prefix"]
-        intake = extended["native_intake_catalogue"]
-        require(entry["name"] not in intake, "continuation-c60-unsealed-entry-replay")
-        intake[entry["name"]] = entry["inventory_sha256"]
     return extended
 
 
@@ -1199,7 +1201,7 @@ def _continuation_origin_observations(bootstrap, qualified):
             )
         # The newest withdrawal owns the retained common host gate. Each
         # older lease still has its original archive and absence verified.
-        for field in ("closed_renewal", "closed_vm"):
+        for field in ("closed_heartbeat", "closed_renewal", "closed_vm"):
             if field not in descriptor:
                 continue
             closed, _ = _c60_closed_vm_receipt(descriptor, field)
@@ -1572,11 +1574,18 @@ def _revalidate_closed_vm(retirement, previous, successor_bank, successor, *, na
     constants = operating_cells
     if latest_closed is not None:
         renewed = "previous_closed_vm_sha256" in latest_closed
-        operating_cells.validate_c60_closed_vm(latest_closed, renewed=renewed)
+        after_unsealed = "previous_unsealed_intake_sha256" in latest_closed
+        operating_cells.validate_c60_closed_vm(latest_closed, renewed=renewed, after_unsealed=after_unsealed)
         require(native_cleanup and previous["schema"] == 57 and retirement == latest_closed["retirement"],
                 "continuation-c60-closed-vm-history")
         generation, reusable = 57, constants.FIFTY_SEVENTH_SUCCESSOR_REUSABLE
-        if renewed:
+        if after_unsealed:
+            bootstrap_sha = constants.C60_HEARTBEAT_BOOTSTRAP
+            source, run_id, job = (
+                constants.C60_HEARTBEAT_MAIN, constants.C60_HEARTBEAT_RUN, constants.C60_HEARTBEAT_CHECKS[0])
+            lease_id, archive_sha, native_terminal_sha = (
+                constants.C60_HEARTBEAT_LEASE, constants.C60_HEARTBEAT_ARCHIVE, constants.C60_HEARTBEAT_TERMINAL)
+        elif renewed:
             bootstrap_sha = constants.C60_RENEWED_BOOTSTRAP
             source, run_id, job = constants.C60_RENEWED_MAIN, constants.C60_RENEWED_RUN, constants.C60_RENEWED_CHECKS[0]
             lease_id, archive_sha, native_terminal_sha = (
@@ -4402,6 +4411,10 @@ def _continuation_native_histories(get, descriptor, receipt, *, allow_resume=Non
             failed, _ = _c60_unsealed_intake_receipt(descriptor)
             families.append((_continuation_c60_unsealed_native, {}, failed["native"],
                              "continuation-c60-unsealed-native-drift"))
+        if "closed_heartbeat" in descriptor:
+            failed, _ = _c60_closed_vm_receipt(descriptor, "closed_heartbeat")
+            families.append((_continuation_c60_heartbeat_native, {}, failed["native"],
+                             "continuation-c60-closed-heartbeat-native-drift"))
     retry_lock = threading.Lock()
     retry_workers = {}
     retry_total = 0
@@ -6105,3 +6118,8 @@ def _continuation_c60_tiny_failure_native(get):
 def _continuation_c60_unsealed_native(get):
     return _terminal_family(get, operating_cells.C60_UNSEALED_RUN, operating_cells.C60_UNSEALED_CHECKS,
                             operating_cells.c60_unsealed_native_projection)
+
+
+def _continuation_c60_heartbeat_native(get):
+    return _terminal_family(get, operating_cells.C60_HEARTBEAT_RUN, operating_cells.C60_HEARTBEAT_CHECKS,
+                            operating_cells.c60_heartbeat_native_projection)

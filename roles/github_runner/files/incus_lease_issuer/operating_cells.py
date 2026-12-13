@@ -5374,6 +5374,16 @@ C60_UNSEALED_GRAPH = "4aee1deaa59f9085fd779c5d744518ee9f6d54d455c3c3db1cc58466c8
 C60_UNSEALED_PROOF = "3832c7362edaae61ef46e646c195a292f16ff243f6b3cd65cb94f5a30f0a00b7"
 C60_UNSEALED_WORKFLOW = "5a7a1d96fc467df74450ccedc7406c3c6f107aaa4dd711dfdf1f4a97df8128a1"
 C60_UNSEALED_REASON = "terminal-original-push-with-unsealed-intake-and-no-lease"
+C60_HEARTBEAT_MAIN = "9306d799740e746c508827e80e340e08bdd0d819"
+C60_HEARTBEAT_RUN = 49144231945
+C60_HEARTBEAT_CHECKS = (151179177159, 151186773731)
+C60_HEARTBEAT_BOOTSTRAP = "562d5e9b9b1609d52a45f0cbd9d7dd724e5c1c604478102513b6e07b56b1125b"
+C60_HEARTBEAT_LEASE = "e0128916ad9ff9331b988fe1d034aa9f"
+C60_HEARTBEAT_GRAPH = "adf57f93533f421a2bf953f091f8dd16988fb763d30ae0c6d61c8a15521f4051"
+C60_HEARTBEAT_TERMINAL = "8fa9904d4121af10d465370e43a9accf4a7e22e9d92eaa6e7094557e4466858f"
+C60_HEARTBEAT_ARCHIVE = "67e27fb929337a93c75a51fa67d6ab1f9a790699987224e900cb802a83344262"
+C60_HEARTBEAT_PROOF = "a1f7fa450ced23a34bd80bba35faa2411c563e1df3e229c769373829a007af26"
+C60_HEARTBEAT_WORKFLOW = "3f1826da4a2da997b79aa2b62f0f9ed965ad571b4a0a223f6b329be22eec9cc6"
 
 
 def c60_tiny_failure_native_projection(run, inventory, checks):
@@ -5445,6 +5455,7 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
     closed_vm = before_intake and "closed_vm" in value
     closed_renewal = closed_vm and "closed_renewal" in value
     unsealed_intake = closed_renewal and "unsealed_intake" in value
+    closed_heartbeat = unsealed_intake and "closed_heartbeat" in value
     if followup:
         fields.add("failed_delivery")
     if before_intake:
@@ -5455,6 +5466,8 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         fields.add("closed_renewal")
     if unsealed_intake:
         fields.add("unsealed_intake")
+    if closed_heartbeat:
+        fields.add("closed_heartbeat")
     engine_policy._keys(value, fields)
     ref = engine_policy._keys(value["qualification"], {"path", "sha256"})
     engine_policy._path(ref["path"])
@@ -5463,7 +5476,7 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         reason = C60_PRE_INTAKE_REASON
     if closed_vm:
         reason = C60_CLOSED_REASON
-    if unsealed_intake:
+    if unsealed_intake and not closed_heartbeat:
         reason = C60_UNSEALED_REASON
     require(type(value["schema"]) is int and value["schema"] == 57
             and value["reason"] == reason
@@ -5489,6 +5502,10 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         failed = engine_policy._keys(value["unsealed_intake"], {"path", "sha256"})
         engine_policy._path(failed["path"])
         require(failed["sha256"] == C60_UNSEALED_PROOF, "continuation-c60-unsealed-proof")
+    if closed_heartbeat:
+        failed = engine_policy._keys(value["closed_heartbeat"], {"path", "sha256"})
+        engine_policy._path(failed["path"])
+        require(failed["sha256"] == C60_HEARTBEAT_PROOF, "continuation-c60-closed-heartbeat-proof")
     successor = value["successor"]
     first_parent = C60_PRELEASE_MAIN if followup else FIFTY_SEVENTH_DELIVERY_MAIN
     previous_run = C60_PRELEASE_RUN if followup else FIFTY_SEVENTH_RUN
@@ -5508,6 +5525,9 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
     if unsealed_intake:
         first_parent, previous_run, expected_workflow = (
             C60_UNSEALED_MAIN, C60_UNSEALED_RUN, C60_UNSEALED_WORKFLOW)
+    if closed_heartbeat:
+        first_parent, previous_run, expected_workflow = (
+            C60_HEARTBEAT_MAIN, C60_HEARTBEAT_RUN, C60_HEARTBEAT_WORKFLOW)
     _validate_pinned_operating_successor(
         successor, workflow_sha256, reusable_sha,
         first_parent=first_parent,
@@ -5557,17 +5577,23 @@ def c60_before_intake_native_projection(run, inventory, checks):
     )
 
 
-def validate_c60_closed_vm(value, *, renewed=False):
+def validate_c60_closed_vm(value, *, renewed=False, after_unsealed=False):
     """Bind a failed run's closed VM and original private archive."""
-    extra = {"previous_closed_vm_sha256"} if renewed else set()
+    if after_unsealed:
+        previous = {"previous_unsealed_intake_sha256": C60_UNSEALED_PROOF}
+        lease, terminal, proof, graph = C60_HEARTBEAT_LEASE, C60_HEARTBEAT_TERMINAL, C60_HEARTBEAT_PROOF, C60_HEARTBEAT_GRAPH
+    elif renewed:
+        previous = {"previous_closed_vm_sha256": C60_CLOSED_PROOF}
+        lease, terminal, proof, graph = C60_RENEWED_LEASE, C60_RENEWED_TERMINAL, C60_RENEWED_PROOF, C60_RENEWED_GRAPH
+    else:
+        previous = {}
+        lease, terminal, proof, graph = C60_CLOSED_LEASE, C60_CLOSED_TERMINAL, C60_CLOSED_PROOF, C60_CLOSED_GRAPH
     engine_policy._keys(value, {"schema", "state", "native", "previous_qualification_sha256",
                                 "retirement", "catalogues", "private_archive", "lease_id",
-                                "native_terminal_sha256", "host_ifindex"} | extra)
-    lease, terminal, proof, graph = ((C60_RENEWED_LEASE, C60_RENEWED_TERMINAL, C60_RENEWED_PROOF, C60_RENEWED_GRAPH)
-                                      if renewed else (C60_CLOSED_LEASE, C60_CLOSED_TERMINAL, C60_CLOSED_PROOF, C60_CLOSED_GRAPH))
+                                "native_terminal_sha256", "host_ifindex"} | previous.keys())
     require(type(value["schema"]) is int and value["schema"] == 1 and value["state"] == C60_CLOSED_REASON
             and value["previous_qualification_sha256"] == FIFTY_SEVENTH_QUALIFICATION
-            and (not renewed or value["previous_closed_vm_sha256"] == C60_CLOSED_PROOF)
+            and all(value[key] == expected for key, expected in previous.items())
             and value["lease_id"] == lease and value["native_terminal_sha256"] == terminal
             and ledger.digest(value) == proof and ledger.digest(value["native"]) == graph,
             "continuation-c60-closed-vm-evidence")
@@ -5585,6 +5611,13 @@ def c60_renewed_native_projection(run, inventory, checks):
     return _terminal_native_projection(
         run, inventory, checks, FIFTY_SEVENTH_SUCCESSOR_REUSABLE,
         C60_RENEWED_GRAPH, C60_RENEWED_CHECKS, C60_RENEWED_MAIN,
+    )
+
+
+def c60_heartbeat_native_projection(run, inventory, checks):
+    return _terminal_native_projection(
+        run, inventory, checks, FIFTY_SEVENTH_SUCCESSOR_REUSABLE,
+        C60_HEARTBEAT_GRAPH, C60_HEARTBEAT_CHECKS, C60_HEARTBEAT_MAIN,
     )
 
 
