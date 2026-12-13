@@ -333,6 +333,49 @@ class Schema57QualificationTests(unittest.TestCase):
             operating_cells.validate_continuation_descriptor(descriptor | {
                 "successor": successor | {"first_parent": operating_cells.C60_CLOSED_MAIN}}, workflow, reusable)
 
+        recovered_workflow = operating_cells.C60_TINY_FAILURE_WORKFLOW
+        recovered_parent = operating_cells.C60_TINY_FAILURE_MAIN
+        recovered_run = operating_cells.C60_TINY_FAILURE_RUN + 1
+        recovered = dict(successor, first_parent=recovered_parent, run_id=recovered_run,
+                         source_workflow_sha256=recovered_workflow)
+        resumed = descriptor | {"successor": recovered}
+        operating_cells.validate_continuation_descriptor(resumed, recovered_workflow, reusable)
+        commit = {"sha": recovered["source_sha"], "parents": [{"sha": recovered_parent}]}
+        operating_cells.validate_continuation_commit(commit, resumed, recovered["source_sha"], recovered_run, reusable)
+        for drift in ({"first_parent": successor["first_parent"]}, {"run_id": recovered_run - 1},
+                      {"run_attempt": 2}, {"source_workflow_sha256": workflow}):
+            with self.assertRaises(Denied):
+                operating_cells.validate_continuation_descriptor(
+                    descriptor | {"successor": recovered | drift}, recovered_workflow, reusable)
+        with self.assertRaises(Denied):
+            operating_cells.validate_continuation_commit(
+                commit | {"parents": [{"sha": successor["first_parent"]}]}, resumed,
+                recovered["source_sha"], recovered_run, reusable)
+
+    def test_tiny_failure_native_reader_proves_the_exact_skipped_heavy(self):
+        fixture = Path(__file__).with_name("fixtures") / "g06-c60-tiny-capacity-terminal.json"
+        original = json.loads(fixture.read_bytes())
+        prefix = f"/actions/runs/{operating_cells.C60_TINY_FAILURE_RUN}"
+        jobs_path = prefix + "/attempts/1/jobs?per_page=100&page=1"
+        routes = {prefix: original["run"], jobs_path: original["inventory"]}
+        routes.update({f"/check-runs/{row['id']}": row for row in original["checks"]})
+        get = mock.Mock(side_effect=routes.__getitem__)
+        self.assertEqual(run_factory._continuation_c60_tiny_failure_native(get),
+                         operating_cells.C60_TINY_FAILURE_GRAPH)
+        self.assertEqual(get.call_args_list.count(mock.call(jobs_path)), 2)
+
+        for field, altered in (
+            (prefix, original["run"] | {"head_sha": SUCCESSOR}),
+            (prefix, original["run"] | {"status": "in_progress", "conclusion": None}),
+            (jobs_path, original["inventory"] | {"jobs": [
+                row | {"runner_id": 78, "runner_group_id": 8}
+                if row["id"] == operating_cells.C60_TINY_FAILURE_CHECKS[-1] else row
+                for row in original["inventory"]["jobs"]]}),
+            (f"/check-runs/{original['checks'][-1]['id']}", original["checks"][-1] | {"conclusion": "failure"}),
+        ):
+            with self.subTest(field=field), self.assertRaises(Denied):
+                run_factory._continuation_c60_tiny_failure_native((routes | {field: altered}).__getitem__)
+
     def test_closed_vm_revalidator_accepts_only_the_bound_bank_terminal_archive_and_gate(self):
         fixtures = Path(__file__).with_name("fixtures")
         closed = json.loads((fixtures / "g06-c60-closed-vm-terminal.json").read_bytes())

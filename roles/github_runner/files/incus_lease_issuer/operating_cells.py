@@ -285,7 +285,7 @@ def validate_continuation_commit(commit_native, value, caller_sha, run_id, reusa
         if "closed_vm" in value:
             expected_parent = C60_CLOSED_MAIN
         if "closed_renewal" in value:
-            expected_parent = C60_RENEWED_MAIN
+            expected_parent = row["first_parent"]
     require(type(parents) is list and 1 <= len(parents) <= 2
             and all(type(p) is dict and type(p.get("sha")) is str and re.fullmatch("[0-9a-f]{40}", p["sha"])
                     for p in parents) and parents[0]["sha"] == expected_parent
@@ -5348,6 +5348,34 @@ C60_RENEWED_TERMINAL = "12e3925b64d0430578c6ece550197dda56b34daeeaf7f5a224c06b82
 C60_RENEWED_ARCHIVE = "e7520ca0050803ba77e5eaedff24509c66cdb985136ed461d609471f34c23282"
 C60_RENEWED_PROOF = "6f05871eae9fd960d2964165c793bac4be219451c3f38afcbd089059fd331b9c"
 C60_RENEWED_WORKFLOW = "5e085eee2552b2f0b49cca877a60d9d4ae87b2de7fb5c525fb07d68c1f50d5a6"
+C60_TINY_FAILURE_MAIN = "316040c580ce482cdbaed7aeeb4f8ab4df4680cf"
+C60_TINY_FAILURE_RUN = 49119021321
+C60_TINY_FAILURE_CHECKS = (151096240758, 151096566233, 151096588664)
+C60_TINY_FAILURE_GRAPH = "393d69e4dfe9465530d1b4eabc2257dddea37ae7c08b6955d0350c2a1f0a874b"
+C60_TINY_FAILURE_WORKFLOW = "fb80ac8e4a15c9947efdcb1a6ea20b118e545b7eff9376242642451238e29e6e"
+
+
+def c60_tiny_failure_native_projection(run, inventory, checks):
+    """Prove that Tiny stopped the Main push before Runner01 was assigned."""
+    graph = _terminal_native_projection(
+        run, inventory, checks, FIFTY_SEVENTH_SUCCESSOR_REUSABLE,
+        C60_TINY_FAILURE_GRAPH, C60_TINY_FAILURE_CHECKS, C60_TINY_FAILURE_MAIN,
+        job_count=20)
+    terminal = graph["run"]
+    require((terminal["id"], terminal["run_attempt"], terminal["head_sha"], terminal["event"],
+             terminal["head_branch"], terminal["status"], terminal["conclusion"])
+            == (C60_TINY_FAILURE_RUN, 1, C60_TINY_FAILURE_MAIN, "push", "main", "completed", "failure"),
+            "continuation-c60-tiny-terminal")
+    jobs = {row["id"]: row for row in graph["jobs"]}
+    tiny, aggregate, heavy = (jobs[identifier] for identifier in C60_TINY_FAILURE_CHECKS)
+    require((tiny["name"], tiny["runner_id"], tiny["runner_group_id"], tiny["conclusion"])
+            == ("Tiny matrix / keycloak-tiny / ubuntu-24.04", 80, 5, "failure")
+            and (aggregate["name"], aggregate["conclusion"]) == ("Collection / Tiny", "failure")
+            and (heavy["name"], heavy["runner_id"], heavy["runner_group_id"], heavy["conclusion"])
+            == ("Heavy matrix / central protected validation", None, None, "skipped")
+            and all(row["status"] == "completed" and row["runner_id"] != 78 and row["runner_group_id"] != 8
+                    for row in jobs.values()), "continuation-c60-tiny-no-runner01-jobs")
+    return graph
 
 
 def fifty_seventh_native_projection(run, inventory, checks):
@@ -5418,6 +5446,9 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
     if closed_renewal:
         first_parent, previous_run, expected_workflow = (
             C60_RENEWED_MAIN, C60_RENEWED_RUN, C60_RENEWED_WORKFLOW)
+        if workflow_sha256 == C60_TINY_FAILURE_WORKFLOW:
+            first_parent, previous_run, expected_workflow = (
+                C60_TINY_FAILURE_MAIN, C60_TINY_FAILURE_RUN, C60_TINY_FAILURE_WORKFLOW)
     _validate_pinned_operating_successor(
         successor, workflow_sha256, reusable_sha,
         first_parent=first_parent,
