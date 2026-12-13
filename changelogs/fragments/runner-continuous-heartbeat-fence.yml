@@ -1,0 +1,21 @@
+---
+bugfixes:
+  - >-
+    Reserve the full early heartbeat window in the continuous fence policy to keep Incus
+    traffic available through renewal without extending either authorization or lease expiry.
+  - >-
+    Validate the original execution's host origin at the upload locator boundary and refresh
+    native identity before returning the locator for independently authenticated artifact binding.
+  - >-
+    Confirm a slow guest shutdown by reading back the original VM after the bound STOP task
+    clears. Report a heartbeat rejected before its first effect as such, so the client can
+    receive the original execution's terminal evidence.
+  - >-
+    Let a short watchdog lock finish before taking the derived run's first preparation lock,
+    while keeping the original authentication deadline and one-time effect boundary.
+  - >-
+    Wait briefly for a ledger reader when saving a verified firewall renewal receipt.
+    Keep the already applied kernel operation and the original authorization deadline.
+  - >-
+    Observe the same instance again if Incus briefly reports HTTP 500 during an already
+    journaled shutdown. Keep the existing readback deadline and require the original stopped VM.

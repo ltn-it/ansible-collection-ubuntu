@@ -226,6 +226,20 @@ class RootIncusAdminTests(unittest.TestCase):
         self.deny(admin.RootIncusAdmin, replace(self.target, instance="../foreign"))
         self.assertEqual(len(self.fixture.requests), before)
 
+    def test_only_incus_500_on_instance_state_reports_unavailable(self):
+        selected = admin.RootIncusAdmin(replace(self.target, instance="declared-vm"))
+        self.fixture.reply = response(b'{"type":"error","error_code":500}', status=500)
+        with self.assertRaises(admin.InstanceStateUnavailable):
+            selected.instance_state()
+        with self.assertRaises(Denied) as other_route:
+            selected.instance()
+        self.assertIs(type(other_route.exception), Denied)
+        self.fixture.reply = response(b'{"type":"error","error_code":403}', status=403)
+        with self.assertRaises(Denied) as unauthorized:
+            selected.instance_state()
+        self.assertIs(type(unauthorized.exception), Denied)
+        self.assertEqual(len(self.fixture.requests), 3)
+
     def test_operation_inventory_rejects_unknown_status_duplicate_ids_and_incomplete_shapes(self):
         row = {"id": "12345678-1234-4234-8234-123456789abc", "class": "task",
                "status": "Running", "status_code": 103}

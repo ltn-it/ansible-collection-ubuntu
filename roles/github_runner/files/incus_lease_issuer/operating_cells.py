@@ -284,6 +284,8 @@ def validate_continuation_commit(commit_native, value, caller_sha, run_id, reusa
         expected_parent = C60_PRE_INTAKE_MAIN if "pre_intake" in value else C60_PRELEASE_MAIN
         if "closed_vm" in value:
             expected_parent = C60_CLOSED_MAIN
+        if "closed_renewal" in value:
+            expected_parent = C60_RENEWED_MAIN
     require(type(parents) is list and 1 <= len(parents) <= 2
             and all(type(p) is dict and type(p.get("sha")) is str and re.fullmatch("[0-9a-f]{40}", p["sha"])
                     for p in parents) and parents[0]["sha"] == expected_parent
@@ -5336,6 +5338,16 @@ C60_CLOSED_ARCHIVE = "c040cb37bc6c1f06a6ba138a28982d5994f473fb80abc78ca2aafad9ae
 C60_CLOSED_PROOF = "c41238c230f26605e5ff81532e015dcf34c44beb5172f1bac009c2074c35f6d3"
 C60_CLOSED_WORKFLOW = "0708fd2c85c8e3fc5bc0936cb27b26beae4eae41f69b1785cfbb1b00e8920f24"
 C60_CLOSED_REASON = "terminal-original-push-after-native-vm-cleanup"
+C60_RENEWED_MAIN = "9d170318fc2e372f15875e6a9f9f7227b98e4b7a"
+C60_RENEWED_RUN = 48701130280
+C60_RENEWED_CHECKS = (149703902451, 149721141408)
+C60_RENEWED_BOOTSTRAP = "db227d2065ec32e1af5145061cac44f2277e689b8ee860ffd20120f0ff2ad010"
+C60_RENEWED_LEASE = "03c91b64dfeea279c55bee551e758eef"
+C60_RENEWED_GRAPH = "013b96a1f2c20802bd20ccac9ec33fc33cdd2c0bf29924bc3aa920ee0c6bb3d9"
+C60_RENEWED_TERMINAL = "12e3925b64d0430578c6ece550197dda56b34daeeaf7f5a224c06b824c0df2de"
+C60_RENEWED_ARCHIVE = "e7520ca0050803ba77e5eaedff24509c66cdb985136ed461d609471f34c23282"
+C60_RENEWED_PROOF = "6f05871eae9fd960d2964165c793bac4be219451c3f38afcbd089059fd331b9c"
+C60_RENEWED_WORKFLOW = "5e085eee2552b2f0b49cca877a60d9d4ae87b2de7fb5c525fb07d68c1f50d5a6"
 
 
 def fifty_seventh_native_projection(run, inventory, checks):
@@ -5356,12 +5368,15 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
     followup = "failed_delivery" in value
     before_intake = followup and "pre_intake" in value
     closed_vm = before_intake and "closed_vm" in value
+    closed_renewal = closed_vm and "closed_renewal" in value
     if followup:
         fields.add("failed_delivery")
     if before_intake:
         fields.add("pre_intake")
     if closed_vm:
         fields.add("closed_vm")
+    if closed_renewal:
+        fields.add("closed_renewal")
     engine_policy._keys(value, fields)
     ref = engine_policy._keys(value["qualification"], {"path", "sha256"})
     engine_policy._path(ref["path"])
@@ -5386,6 +5401,10 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         failed = engine_policy._keys(value["closed_vm"], {"path", "sha256"})
         engine_policy._path(failed["path"])
         require(failed["sha256"] == C60_CLOSED_PROOF, "continuation-c60-closed-vm-proof")
+    if closed_renewal:
+        failed = engine_policy._keys(value["closed_renewal"], {"path", "sha256"})
+        engine_policy._path(failed["path"])
+        require(failed["sha256"] == C60_RENEWED_PROOF, "continuation-c60-closed-renewal-proof")
     successor = value["successor"]
     first_parent = C60_PRELEASE_MAIN if followup else FIFTY_SEVENTH_DELIVERY_MAIN
     previous_run = C60_PRELEASE_RUN if followup else FIFTY_SEVENTH_RUN
@@ -5396,6 +5415,9 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
     if closed_vm:
         first_parent, previous_run, expected_workflow = (
             C60_CLOSED_MAIN, C60_CLOSED_RUN, C60_CLOSED_WORKFLOW)
+    if closed_renewal:
+        first_parent, previous_run, expected_workflow = (
+            C60_RENEWED_MAIN, C60_RENEWED_RUN, C60_RENEWED_WORKFLOW)
     _validate_pinned_operating_successor(
         successor, workflow_sha256, reusable_sha,
         first_parent=first_parent,
@@ -5445,15 +5467,19 @@ def c60_before_intake_native_projection(run, inventory, checks):
     )
 
 
-def validate_c60_closed_vm(value):
-    """The latest failed run owns a closed VM and its original private archive."""
+def validate_c60_closed_vm(value, *, renewed=False):
+    """Bind a failed run's closed VM and original private archive."""
+    extra = {"previous_closed_vm_sha256"} if renewed else set()
     engine_policy._keys(value, {"schema", "state", "native", "previous_qualification_sha256",
                                 "retirement", "catalogues", "private_archive", "lease_id",
-                                "native_terminal_sha256", "host_ifindex"})
+                                "native_terminal_sha256", "host_ifindex"} | extra)
+    lease, terminal, proof, graph = ((C60_RENEWED_LEASE, C60_RENEWED_TERMINAL, C60_RENEWED_PROOF, C60_RENEWED_GRAPH)
+                                      if renewed else (C60_CLOSED_LEASE, C60_CLOSED_TERMINAL, C60_CLOSED_PROOF, C60_CLOSED_GRAPH))
     require(type(value["schema"]) is int and value["schema"] == 1 and value["state"] == C60_CLOSED_REASON
             and value["previous_qualification_sha256"] == FIFTY_SEVENTH_QUALIFICATION
-            and value["lease_id"] == C60_CLOSED_LEASE and value["native_terminal_sha256"] == C60_CLOSED_TERMINAL
-            and ledger.digest(value) == C60_CLOSED_PROOF and ledger.digest(value["native"]) == C60_CLOSED_GRAPH,
+            and (not renewed or value["previous_closed_vm_sha256"] == C60_CLOSED_PROOF)
+            and value["lease_id"] == lease and value["native_terminal_sha256"] == terminal
+            and ledger.digest(value) == proof and ledger.digest(value["native"]) == graph,
             "continuation-c60-closed-vm-evidence")
     return value
 
@@ -5462,6 +5488,13 @@ def c60_closed_native_projection(run, inventory, checks):
     return _terminal_native_projection(
         run, inventory, checks, FIFTY_SEVENTH_SUCCESSOR_REUSABLE,
         C60_CLOSED_GRAPH, C60_CLOSED_CHECKS, C60_CLOSED_MAIN,
+    )
+
+
+def c60_renewed_native_projection(run, inventory, checks):
+    return _terminal_native_projection(
+        run, inventory, checks, FIFTY_SEVENTH_SUCCESSOR_REUSABLE,
+        C60_RENEWED_GRAPH, C60_RENEWED_CHECKS, C60_RENEWED_MAIN,
     )
 
 

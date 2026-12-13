@@ -35,6 +35,10 @@ OPERATION_STATUS = {100: "Operation created", 101: "Started", 102: "Stopped", 10
                     200: "Success", 400: "Failure", 401: "Cancelled"}
 
 
+class InstanceStateUnavailable(Denied):
+    """Incus returned an HTTP 500 error for the exact instance state."""
+
+
 @dataclass(frozen=True)
 class AdminTarget:
     socket_path: str
@@ -146,8 +150,11 @@ class _Response:
         self.headers = MappingProxyType(dict(headers))
         return http_status, result
 
-    def read(self):
+    def read(self, *, instance_state=False):
         http_status, result = self.read_envelope()
+        if (instance_state and http_status == 500 and result.get("type") == "error"
+                and type(result.get("error_code")) is int and result["error_code"] == 500):
+            raise InstanceStateUnavailable("incus-admin-http-status")
         require(http_status == 200, "incus-admin-http-status")
         require(result.get("type") == "sync" and type(result.get("status_code")) is int
                 and result["status_code"] == 200 and result.get("status") == "Success"
@@ -232,7 +239,7 @@ class RootIncusAdmin:
             connected.settimeout(remaining)
             connected.sendall(("GET " + routes[route] + " HTTP/1.1\r\nHost: localhost\r\n"
                                "Accept: application/json\r\nConnection: close\r\n\r\n").encode("ascii"))
-            metadata = _Response(connected, deadline).read()
+            metadata = _Response(connected, deadline).read(instance_state=route == "instance-state")
             self._stable(parent)
             require(type(metadata) is expected, "incus-admin-metadata")
             return metadata
