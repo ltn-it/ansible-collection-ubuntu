@@ -90,15 +90,29 @@ class RootEmergencyStop:
                     if stopped_uuid is not None and observed["state"] == "missing_requires_stopped_readback":
                         require_stopped = True
                         break
+                    if stopped_uuid is not None and observed["state"] == "failed_requires_resource_readback":
+                        # The guest can keep shutting down after the graceful
+                        # request times out. Wait for this bound task to leave
+                        # the inventory before verifying the same stopped VM.
+                        time.sleep(min(0.25, max(0, end-time.monotonic())))
+                        continue
                     require(observed["state"] == "pending", "emergency-operation-failed")
                     time.sleep(min(0.05, max(0, end-time.monotonic())))
             while True:
                 self._fresh(session, registry, selector, store, owner)
-                observed = (cleanup.stop_inventory(include_uuid=True, pending_stop=receipt)
-                            if require_stopped else readback())
-                if not require_stopped or observed["state"] != "running_observed":
-                    break
-                require(observed["instance_uuid"] == stopped_uuid, "emergency-stop-instance-replaced")
+                try:
+                    observed = (cleanup.stop_inventory(include_uuid=True, pending_stop=receipt)
+                                if require_stopped else readback())
+                except incus_admin.InstanceStateUnavailable:
+                    if stopped_uuid is None or stop_readback_end is None:
+                        raise
+                    # The bound STOP can briefly make the guest state unavailable.
+                    # Re-read the same owned VM within the existing deadline.
+                    require_stopped = True
+                else:
+                    if not require_stopped or observed["state"] != "running_observed":
+                        break
+                    require(observed["instance_uuid"] == stopped_uuid, "emergency-stop-instance-replaced")
                 remaining = stop_readback_end - time.monotonic()
                 require(remaining > 0, "emergency-stop-unobserved")
                 time.sleep(min(0.25, remaining))

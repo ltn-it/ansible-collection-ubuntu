@@ -16,7 +16,8 @@ import test_github_runner_incus_mutation as transport
 
 FILES = Path(__file__).resolve().parents[2] / "roles/github_runner/files"
 sys.path.insert(0, str(FILES))
-from incus_lease_issuer import (emergency_stop, engine_executor, engine_policy, incus_mutation, ledger, network_fence)
+from incus_lease_issuer import (emergency_stop, engine_executor, engine_policy, incus_admin, incus_mutation, ledger,
+                                network_fence)
 from incus_lease_issuer.identity import Denied
 
 
@@ -69,6 +70,56 @@ class StopObservationTests(unittest.TestCase):
         clock.sleep.assert_not_called()
         self.store.record.assert_called_once_with(self.owner.lease_id, self.store.begin.return_value, "unknown",
                                                  evidence_sha256=ledger.digest({"stage": "instance-stop"}))
+
+    def test_bound_shutdown_rechecks_unavailable_instance_state_without_repeating_stop(self):
+        stopped = {"state": "stopped_observed", "instance_uuid": self.uuid}
+        self.cleanup.stop_inventory.side_effect = [
+            incus_admin.InstanceStateUnavailable("incus-admin-http-status"), stopped]
+        clock = SimpleNamespace(monotonic=mock.Mock(side_effect=[100, 131, 191]), sleep=mock.Mock())
+        effect, observed = self.execute(clock)
+        self.assertEqual(observed, stopped)
+        self.action.assert_called_once_with()
+        self.assertEqual(self.cleanup.stop_inventory.call_args_list,
+                         [mock.call(include_uuid=True, pending_stop=self.receipt)] * 2)
+        self.store.record.assert_called_once_with(
+            self.owner.lease_id, effect, "verified", evidence_sha256=ledger.digest(stopped))
+
+    def test_persistent_unavailable_instance_state_stays_unknown_at_original_deadline(self):
+        self.cleanup.stop_inventory.side_effect = incus_admin.InstanceStateUnavailable("incus-admin-http-status")
+        clock = SimpleNamespace(monotonic=mock.Mock(side_effect=[100, 131, 251]), sleep=mock.Mock())
+        with self.assertRaises(emergency_stop.EmergencyStopUnknown):
+            self.execute(clock)
+        self.action.assert_called_once_with()
+        clock.sleep.assert_not_called()
+        self.store.record.assert_called_once_with(
+            self.owner.lease_id, self.store.begin.return_value, "unknown",
+            evidence_sha256=ledger.digest({"stage": "instance-stop"}))
+
+    def test_native_success_then_unavailable_instance_state_still_confirms_original_vm(self):
+        stopped = {"state": "stopped_observed", "instance_uuid": self.uuid}
+        self.cleanup.operation_readback.return_value = {"state": "success_requires_resource_readback"}
+        self.cleanup.stop_inventory.side_effect = [
+            incus_admin.InstanceStateUnavailable("incus-admin-http-status"), stopped]
+        clock = SimpleNamespace(monotonic=mock.Mock(side_effect=[100, 110, 191]), sleep=mock.Mock())
+        effect, observed = self.execute(clock)
+        self.assertEqual(observed, stopped)
+        self.action.assert_called_once_with()
+        self.assertEqual(self.cleanup.stop_inventory.call_args_list,
+                         [mock.call(), mock.call(include_uuid=True, pending_stop=self.receipt)])
+        self.store.record.assert_called_once_with(
+            self.owner.lease_id, effect, "verified", evidence_sha256=ledger.digest(stopped))
+
+    def test_failed_bound_task_must_clear_before_confirming_a_slow_shutdown(self):
+        stopped = {"state": "stopped_observed", "instance_uuid": self.uuid}
+        self.cleanup.operation_readback.side_effect = [{"state": "failed_requires_resource_readback"},
+                                                      {"state": "missing_requires_stopped_readback"}]
+        self.cleanup.stop_inventory.side_effect = [{"state": "running_observed", "instance_uuid": self.uuid}, stopped]
+        clock = SimpleNamespace(monotonic=mock.Mock(side_effect=[100, 120, 120, 125, 191]), sleep=mock.Mock())
+        effect, observed = self.execute(clock)
+        self.assertEqual(observed, stopped)
+        self.action.assert_called_once_with()
+        self.assertEqual(self.cleanup.operation_readback.call_args_list, [mock.call(self.receipt)] * 2)
+        self.store.record.assert_called_once_with(self.owner.lease_id, effect, "verified", evidence_sha256=ledger.digest(stopped))
 
     def test_running_replacement_is_rejected_without_waiting(self):
         self.cleanup.stop_inventory.return_value = {
@@ -197,6 +248,29 @@ class RootEmergencyStopTests(unittest.TestCase):
         effect = self.store.read(self.lease)["effects"][receipt.effect_id]
         self.assertEqual(effect["incus_operation_id"], transport.OPERATION)
         self.assertEqual((receipt.disposition, effect["state"]), ("stopped_observed", "verified"))
+        self.assertEqual(len(self.puts()), 1)
+
+    def test_native_failed_stop_can_confirm_the_same_vm_after_the_task_clears(self):
+        self.async_stop = True
+        self.refuse_stop = True
+        self.server.operation_code = 400
+        original = self.server.handle
+        polls = []
+
+        def handle(method, path, body):
+            if method == "GET" and path == "/1.0/operations/" + transport.OPERATION:
+                polls.append(self.server.resources[self.state_url]["status"])
+                if len(polls) == 2:
+                    self.server.resources[self.state_url] = {"status": "Stopped", "status_code": 102, "pid": 0}
+                    return transport.reply({"type": "error", "error_code": 404, "error": "expired operation"}, 404)
+            return original(method, path, body)
+
+        self.server.handle = handle
+        receipt = self.stop()
+        self.assertEqual(polls, ["Running", "Running"])
+        self.assertEqual(receipt.disposition, "stopped_observed")
+        effect = self.store.read(self.lease)["effects"][receipt.effect_id]
+        self.assertEqual((effect["state"], effect["incus_operation_id"]), ("verified", transport.OPERATION))
         self.assertEqual(len(self.puts()), 1)
 
     def test_missing_bound_stop_with_running_vm_remains_unknown(self):

@@ -618,6 +618,31 @@ class RootFenceComponentTests(unittest.TestCase):
                 self.call(fence.renew)
             nft.assert_not_called()
 
+    def test_renew_waits_for_reader_only_at_verified_checkpoint(self):
+        self.create_fixture()
+        record = self.store.read(self.lease)
+        deadline = min(record["expires_at"], record["authorizations"][-1]["valid_until"])
+        with open(self.store.path / "lock", "rb") as reader:
+            def hold_reader_after_grant(*args):
+                fcntl.flock(reader, fcntl.LOCK_SH | fcntl.LOCK_NB)
+
+            def release_reader(_):
+                fcntl.flock(reader, fcntl.LOCK_UN)
+
+            with mock.patch.object(fence, "_worker"), mock.patch.object(fence, "_signed"), \
+                 mock.patch.object(host_fence, "grant", side_effect=hold_reader_after_grant) as grant, \
+                 mock.patch.object(fence, "_owned", return_value=({}, 1000, 4, deadline)), \
+                 mock.patch.object(fence, "_nft") as nft, \
+                 mock.patch.object(fence.time, "sleep", side_effect=release_reader) as wait:
+                receipt = self.call(fence.renew)
+
+        self.assertEqual(receipt.operation, "fence-renew")
+        wait.assert_called_once()
+        nft.assert_called_once()
+        grant.assert_called_once()
+        [effect] = [row for row in self.effects() if row["operation"] == "fence-renew"]
+        self.assertEqual(effect["state"], "verified")
+
     def test_real_renew_parser_handles_fractional_clock_and_bounded_apply_delay(self):
         self.create_fixture()
         record = self.store.read(self.lease)
