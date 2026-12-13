@@ -1,0 +1,4 @@
+---
+bugfixes:
+  - Admit the protected Heavy-only successor after the confirmed Tiny capacity
+    failure while preserving the previous closed Runner01 lease and archive.

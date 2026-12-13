@@ -4359,6 +4359,9 @@ def _continuation_native_histories(get, descriptor, receipt, *, allow_resume=Non
             failed, _ = _c60_closed_vm_receipt(descriptor, "closed_renewal")
             families.append((_continuation_c60_renewed_native, {}, failed["native"],
                              "continuation-c60-closed-renewal-native-drift"))
+            if descriptor["successor"]["source_workflow_sha256"] == operating_cells.C60_TINY_FAILURE_WORKFLOW:
+                families.append((_continuation_c60_tiny_failure_native, {}, operating_cells.C60_TINY_FAILURE_GRAPH,
+                                 "continuation-c60-tiny-native-drift"))
     retry_lock = threading.Lock()
     retry_workers = {}
     retry_total = 0
@@ -6054,3 +6057,9 @@ def _continuation_c60_closed_native(get):
 def _continuation_c60_renewed_native(get):
     return _terminal_family(get, operating_cells.C60_RENEWED_RUN, operating_cells.C60_RENEWED_CHECKS,
                             operating_cells.c60_renewed_native_projection)
+
+
+def _continuation_c60_tiny_failure_native(get):
+    graph = _terminal_family(get, operating_cells.C60_TINY_FAILURE_RUN, operating_cells.C60_TINY_FAILURE_CHECKS,
+                             operating_cells.c60_tiny_failure_native_projection)
+    return ledger.digest(graph)
