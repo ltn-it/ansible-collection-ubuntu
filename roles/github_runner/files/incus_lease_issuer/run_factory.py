@@ -270,6 +270,10 @@ def _controls(bootstrap):
             pre_intake, pre_intake_stamp = _c60_before_intake_receipt(qualified[0])
             controls["operating_continuation"].update(
                 pre_intake_sha256=ledger.digest(pre_intake), pre_intake_file_stamp=list(pre_intake_stamp))
+        if "unsealed_intake" in qualified[0]:
+            unsealed, unsealed_stamp = _c60_unsealed_intake_receipt(qualified[0])
+            controls["operating_continuation"].update(
+                unsealed_intake_sha256=ledger.digest(unsealed), unsealed_intake_file_stamp=list(unsealed_stamp))
         for field in ("closed_vm", "closed_renewal"):
             if field in qualified[0]:
                 closed, closed_stamp = _c60_closed_vm_receipt(qualified[0], field)
@@ -332,6 +336,8 @@ def _continuation_receipt(value):
         for field in ("closed_vm", "closed_renewal"):
             if field in descriptor:
                 _c60_closed_vm_receipt(descriptor, field)
+        if "unsealed_intake" in descriptor:
+            _c60_unsealed_intake_receipt(descriptor)
     elif descriptor["schema"] == 56 or receipt.get("schema") == 56:
         require(descriptor["schema"] == receipt.get("schema") == 56,
                 "continuation-fifty-sixth-receipt-kind")
@@ -459,6 +465,15 @@ def _c60_before_intake_receipt(descriptor):
     return operating_cells.validate_c60_before_intake(value), stamp
 
 
+def _c60_unsealed_intake_receipt(descriptor):
+    reference = descriptor["unsealed_intake"]
+    proof, raw, stamp = installation._file(reference["path"], MAX_POLICY, private=True, keep=True)
+    require(proof.sha256 == reference["sha256"], "continuation-c60-unsealed-drift")
+    value = identity.decode_json(raw)
+    require(raw == ledger.canonical(value), "continuation-c60-unsealed-canonical")
+    return operating_cells.validate_c60_unsealed_intake(value), stamp
+
+
 def _c60_closed_vm_receipt(descriptor, field="closed_vm"):
     reference = descriptor[field]
     proof, raw, stamp = installation._file(reference["path"], MAX_POLICY, private=True, keep=True)
@@ -576,6 +591,12 @@ def _fifty_seventh_retired_catalogues(descriptor, receipt):
             require(entry["name"] not in extended[kind], "continuation-c60-closed-vm-entry-replay")
             extended[kind][entry["name"]] = entry["inventory_sha256"]
         require(extended == closed["catalogues"], "continuation-c60-closed-vm-catalogues")
+    if "unsealed_intake" in descriptor:
+        unsealed, _ = _c60_unsealed_intake_receipt(descriptor)
+        entry = unsealed["intake_prefix"]
+        intake = extended["native_intake_catalogue"]
+        require(entry["name"] not in intake, "continuation-c60-unsealed-entry-replay")
+        intake[entry["name"]] = entry["inventory_sha256"]
     return extended
 
 
@@ -1064,7 +1085,8 @@ def _continuation_origin_absent(bootstrap, qualified):
     directory = installation._open_directory(path)
     try:
         stamp = os.fstat(directory)
-        with ledger._observe_active_continuation_bank(path, stamp.st_dev, stamp.st_ino):
+        with (ledger._observe_active_continuation_bank(path, stamp.st_dev, stamp.st_ino),
+              operating_cells._pure_qualification_checks(), engine._historical_tree_digests()):
             _continuation_origin_observations(bootstrap, qualified)
         current = installation._open_directory(path)
         try:
@@ -1185,6 +1207,14 @@ def _continuation_origin_observations(bootstrap, qualified):
                 closed["retirement"], receipt, bootstrap.value["ledger_path"], current_successor or raw_successor,
                 native_cleanup=True, latest_closed=closed,
             )
+        if "unsealed_intake" in descriptor:
+            unsealed, _ = _c60_unsealed_intake_receipt(descriptor)
+            _revalidate_prelease_origin({**unsealed, "previous_qualification": receipt},
+                bootstrap.value["ledger_path"], 57, operating_cells.C60_UNSEALED_RUN,
+                operating_cells.C60_UNSEALED_MAIN, "continuation-c60-unsealed")
+            _revalidate_unsealed_intake_prefix(unsealed["intake_prefix"], operating_cells.C60_UNSEALED_RUN,
+                operating_cells.C60_UNSEALED_MAIN, operating_cells.FIFTY_SEVENTH_SUCCESSOR_REUSABLE,
+                operating_cells.C60_UNSEALED_CHECKS[0], reason="continuation-c60-unsealed")
         fifty_seventh_catalogues = _fifty_seventh_retired_catalogues(descriptor, receipt)
         receipt = receipt["previous_qualification"]
         schema = 56
@@ -3783,7 +3813,12 @@ def _revalidate_fifty_fourth_prelease(receipt, successor_bank):
 
 
 def _revalidate_fifty_second_intake_prefix(prefix):
-    """Re-read C52's four-file prefix without sealing, adopting or deleting it."""
+    _revalidate_unsealed_intake_prefix(prefix, operating_cells.FIFTY_SECOND_RUN, operating_cells.FIFTY_SECOND_MAIN,
+        operating_cells.FIFTY_SECOND_REUSABLE, operating_cells.FIFTY_SECOND_CHECKS[0], reason="continuation-fifty-second")
+
+
+def _revalidate_unsealed_intake_prefix(prefix, run_id, source, reusable, check_run_id, *, reason):
+    """Re-read the four archived intake files in their original root directory."""
     path = Path(run_intake.ROOT) / prefix["name"]
     fd = installation._open_directory(str(path))
     try:
@@ -3792,28 +3827,28 @@ def _revalidate_fifty_second_intake_prefix(prefix):
         require(stamp[:2] == (prefix["device"], prefix["inode"])
                 and digest == prefix["intent_sha256"]
                 and run_intake._entries(fd) == run_intake.INVENTORY - {"sealed.json"},
-                "continuation-fifty-second-unsealed-intake")
+                reason + "-unsealed-intake")
         binding, job = intent["binding"], intent["original_job"]
         require(intent["schema"] == binding["schema"] == 1
                 and ledger.digest(binding) == prefix["name"]
                 and binding["source"] == {
                     "repository": SOURCE, "repository_id": 1103407173,
-                    "commit_sha": operating_cells.FIFTY_SECOND_MAIN,
+                    "commit_sha": source,
                 }
                 and binding["controller"] == {
                     "repository": VALIDATION, "repository_id": 1269461997,
-                    "commit_sha": operating_cells.FIFTY_SECOND_REUSABLE,
+                    "commit_sha": reusable,
                 }
-                and binding["artifact"]["run_id"] == job["run_id"] == operating_cells.FIFTY_SECOND_RUN
-                and binding["artifact"]["head_sha"] == operating_cells.FIFTY_SECOND_MAIN
+                and binding["artifact"]["run_id"] == job["run_id"] == run_id
+                and binding["artifact"]["head_sha"] == source
                 and binding["artifact"]["run_attempt"] == 1
-                and job["job_id"] == job["check_run_id"] == operating_cells.FIFTY_SECOND_CHECKS[0],
-                "continuation-fifty-second-original-job")
+                and job["job_id"] == job["check_run_id"] == check_run_id,
+                reason + "-original-job")
         require(_fifth_retired_entry(path) == prefix["inventory_sha256"]
                 and run_intake._read_at(fd, "intent.json")[1:] == (digest, intent_stamp)
                 and run_intake._entries(fd) == run_intake.INVENTORY - {"sealed.json"}
                 and run_intake._directory_identity(fd) == stamp,
-                "continuation-fifty-second-original-intake-drift")
+                reason + "-original-intake-drift")
     finally:
         os.close(fd)
 
@@ -4359,9 +4394,14 @@ def _continuation_native_histories(get, descriptor, receipt, *, allow_resume=Non
             failed, _ = _c60_closed_vm_receipt(descriptor, "closed_renewal")
             families.append((_continuation_c60_renewed_native, {}, failed["native"],
                              "continuation-c60-closed-renewal-native-drift"))
-            if descriptor["successor"]["source_workflow_sha256"] == operating_cells.C60_TINY_FAILURE_WORKFLOW:
+            if (descriptor["successor"]["source_workflow_sha256"] == operating_cells.C60_TINY_FAILURE_WORKFLOW
+                    or "unsealed_intake" in descriptor):
                 families.append((_continuation_c60_tiny_failure_native, {}, operating_cells.C60_TINY_FAILURE_GRAPH,
                                  "continuation-c60-tiny-native-drift"))
+        if "unsealed_intake" in descriptor:
+            failed, _ = _c60_unsealed_intake_receipt(descriptor)
+            families.append((_continuation_c60_unsealed_native, {}, failed["native"],
+                             "continuation-c60-unsealed-native-drift"))
     retry_lock = threading.Lock()
     retry_workers = {}
     retry_total = 0
@@ -4966,11 +5006,8 @@ def resolve_configuration(bootstrap, selector, manifest_sha256, *, heartbeat=Fal
             # Share only pure qualification checks for identical bytes during
             # this lookup. Each use reopens the file and verifies its digest.
             # The catalogue and live origin checks still run in full.
-            marker = operating_cells._HEARTBEAT_QUALIFICATIONS.set({})
-            try:
+            with operating_cells._pure_qualification_checks():
                 catalogue = _current_configuration_catalogue(bootstrap, root, check_origin_before_read=False)
-            finally:
-                operating_cells._HEARTBEAT_QUALIFICATIONS.reset(marker)
         else:
             catalogue = _current_configuration_catalogue(
                 bootstrap, root, check_origin_before_read=not (initial_run or post_read_origin_only))
@@ -6063,3 +6100,8 @@ def _continuation_c60_tiny_failure_native(get):
     graph = _terminal_family(get, operating_cells.C60_TINY_FAILURE_RUN, operating_cells.C60_TINY_FAILURE_CHECKS,
                              operating_cells.c60_tiny_failure_native_projection)
     return ledger.digest(graph)
+
+
+def _continuation_c60_unsealed_native(get):
+    return _terminal_family(get, operating_cells.C60_UNSEALED_RUN, operating_cells.C60_UNSEALED_CHECKS,
+                            operating_cells.c60_unsealed_native_projection)

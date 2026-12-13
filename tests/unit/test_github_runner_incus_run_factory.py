@@ -122,7 +122,7 @@ class RootBootstrapTests(unittest.TestCase):
     def setUpClass(cls):
         crypto.CurrentJobIdentityTests.setUpClass()
 
-    def test_heartbeat_reuses_only_pure_validation_of_verified_qualification_bytes(self):
+    def test_origin_reuses_only_pure_validation_of_verified_qualification_bytes(self):
         cases = factory.operating_cells
         receipt = {"schema": 22}
         raw = ledger.canonical(receipt)
@@ -145,8 +145,7 @@ class RootBootstrapTests(unittest.TestCase):
             },
         }
         with mock.patch.object(cases, "_validate_continuation_qualification", return_value={"observations": []}) as validate:
-            marker = cases._HEARTBEAT_QUALIFICATIONS.set({})
-            try:
+            with cases._pure_qualification_checks():
                 first = factory._continuation_receipt(bootstrap)
                 validate.assert_called_once_with(receipt)
                 first[1]["schema"] = 23
@@ -158,8 +157,6 @@ class RootBootstrapTests(unittest.TestCase):
                 path.write_bytes(raw + b"\n")
                 with self.assertRaisesRegex(Denied, "continuation-qualification-drift"):
                     factory._continuation_receipt(bootstrap)
-            finally:
-                cases._HEARTBEAT_QUALIFICATIONS.reset(marker)
             path.write_bytes(raw)
             factory._continuation_receipt(bootstrap)
             self.assertEqual(validate.call_count, 2)

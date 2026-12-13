@@ -9,6 +9,8 @@ mandatory at the future Root executor; a compiled argv is not runtime proof.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 import hashlib
 import json
@@ -46,6 +48,8 @@ ENV_KEYS = frozenset({"GITHUB_REPOSITORY", "GITHUB_REPOSITORY_ID", "GITHUB_RUN_I
                      "GITHUB_JOB", "GITHUB_SHA", "GITHUB_WORKFLOW"} | {"QUALITY_INPUT_" + x for x in INPUTS})
 CONTROLLER_FILES = frozenset({"action.yml", "profile-steps.yml", "run-cell.py", "run-devtools.sh", "run-phase.sh"})
 CONTEXT_FILES = frozenset({"config.yml", "client.crt", "client.key", "servercerts/quality.crt"})
+_HISTORY_FILE_DIGESTS = ContextVar("history_engine_file_digests", default=None)
+_MAX_HISTORY_FILE_DIGESTS = 32768
 
 
 @dataclass(frozen=True)
@@ -127,6 +131,16 @@ def _file(path, expected=None, *, private=False, maximum=512 * 1024 * 1024):
     return proof
 
 
+@contextmanager
+def _historical_tree_digests():
+    """Share verified file digests only within one read-only origin observation."""
+    scope = _HISTORY_FILE_DIGESTS.set({})
+    try:
+        yield
+    finally:
+        _HISTORY_FILE_DIGESTS.reset(scope)
+
+
 def _tree(value):
     installation._root()
     _keys(value, {"path", "files", "directories"})
@@ -138,6 +152,7 @@ def _tree(value):
     expected_dirs = {_relative(item) for item in value["directories"]}
     require(len(expected_dirs) == len(value["directories"]) and not (expected_dirs & set(expected_files)), "engine-inventory")
     found_files, found_dirs, total = {}, set(), 0
+    digests = _HISTORY_FILE_DIGESTS.get()
     root = installation._open_directory(path)
     def walk(fd, prefix=""):
         nonlocal total
@@ -163,21 +178,30 @@ def _tree(value):
                 else:
                     require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and relative in expected_files,
                             "engine-unlisted-file")
-                    # The verified directory chain is held open for this one
-                    # fresh walk. Hash the exact named inode without reopening
-                    # all absolute ancestors for every file; no cross-call cache.
                     opened = os.open(entry.name, installation.FILE_FLAGS, dir_fd=fd)
                     try:
-                        require(_stamp(os.fstat(opened)) == _stamp(info), "engine-file-entry-drift")
-                        proof, _, _ = installation._hash_file(opened, path + "/" + relative, 512 * 1024 * 1024)
-                        require(proof.sha256 == expected_files[relative], "engine-file-drift")
-                        require(_stamp(os.stat(entry.name, dir_fd=fd, follow_symlinks=False)) == _stamp(info),
+                        current = os.fstat(opened)
+                        stamp = _stamp(current)
+                        require(stamp == _stamp(info), "engine-file-entry-drift")
+                        file_path = path + "/" + relative
+                        key = (file_path, stamp)
+                        digest = digests.get(key) if digests is not None else None
+                        if digest is None:
+                            proof, _, _ = installation._hash_file(opened, file_path, 512 * 1024 * 1024)
+                            digest = proof.sha256
+                        require(digest == expected_files[relative], "engine-file-drift")
+                        # Reopen the named inode on every visit. Its ctime
+                        # also detects a write that restores the prior mtime.
+                        require(_stamp(os.fstat(opened)) == stamp
+                                and _stamp(os.stat(entry.name, dir_fd=fd, follow_symlinks=False)) == stamp,
                                 "engine-file-entry-drift")
+                        if digests is not None and len(digests) < _MAX_HISTORY_FILE_DIGESTS:
+                            digests[key] = digest
                     finally:
                         os.close(opened)
-                    total += proof.size
+                    total += info.st_size
                     require(total <= MAX_TOTAL, "engine-inventory-size")
-                    found_files[relative] = proof.sha256
+                    found_files[relative] = digest
         require(_stamp(before) == _stamp(os.fstat(fd)), "engine-directory-drift")
     try:
         walk(root)

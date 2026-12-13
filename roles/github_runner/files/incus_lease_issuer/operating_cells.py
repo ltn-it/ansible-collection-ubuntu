@@ -5,6 +5,7 @@ capacity, construct a PreparedCell, or authorize TLS/engine operations. Root
 must acquire the native initial-Main commit and job identity independently.
 """
 from dataclasses import dataclass
+from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 import base64
@@ -339,11 +340,24 @@ def origin_native_projection(run, inventory, checks, commit):
 
 
 ORIGIN_NO_INTAKE = "6019bd8ca2ee3b2784ed90a9c759a7585170a8e385f259e1f4727b308355b568"
-_HEARTBEAT_QUALIFICATIONS = ContextVar("heartbeat_qualification_checks", default=None)
+_QUALIFICATION_CHECKS = ContextVar("continuation_qualification_checks", default=None)
+
+
+@contextmanager
+def _pure_qualification_checks():
+    """Share structural validation of equal qualification bytes in one read."""
+    if _QUALIFICATION_CHECKS.get() is not None:
+        yield
+        return
+    marker = _QUALIFICATION_CHECKS.set({})
+    try:
+        yield
+    finally:
+        _QUALIFICATION_CHECKS.reset(marker)
 
 
 def validate_continuation_qualification(value):
-    checked = _HEARTBEAT_QUALIFICATIONS.get()
+    checked = _QUALIFICATION_CHECKS.get()
     if checked is None:
         return _validate_continuation_qualification(value)
     digest = ledger.digest(value)
@@ -5353,6 +5367,13 @@ C60_TINY_FAILURE_RUN = 49119021321
 C60_TINY_FAILURE_CHECKS = (151096240758, 151096566233, 151096588664)
 C60_TINY_FAILURE_GRAPH = "393d69e4dfe9465530d1b4eabc2257dddea37ae7c08b6955d0350c2a1f0a874b"
 C60_TINY_FAILURE_WORKFLOW = "fb80ac8e4a15c9947efdcb1a6ea20b118e545b7eff9376242642451238e29e6e"
+C60_UNSEALED_MAIN = "e8369a118e9b3b16b4e975267ea71cd187d0697d"
+C60_UNSEALED_RUN = 49130145504
+C60_UNSEALED_CHECKS = (151133641412, 151141054440)
+C60_UNSEALED_GRAPH = "4aee1deaa59f9085fd779c5d744518ee9f6d54d455c3c3db1cc58466c8aa160d"
+C60_UNSEALED_PROOF = "3832c7362edaae61ef46e646c195a292f16ff243f6b3cd65cb94f5a30f0a00b7"
+C60_UNSEALED_WORKFLOW = "5a7a1d96fc467df74450ccedc7406c3c6f107aaa4dd711dfdf1f4a97df8128a1"
+C60_UNSEALED_REASON = "terminal-original-push-with-unsealed-intake-and-no-lease"
 
 
 def c60_tiny_failure_native_projection(run, inventory, checks):
@@ -5378,6 +5399,32 @@ def c60_tiny_failure_native_projection(run, inventory, checks):
     return graph
 
 
+def c60_unsealed_native_projection(run, inventory, checks):
+    graph = _terminal_native_projection(
+        run, inventory, checks, FIFTY_SEVENTH_SUCCESSOR_REUSABLE,
+        C60_UNSEALED_GRAPH, C60_UNSEALED_CHECKS, C60_UNSEALED_MAIN)
+    terminal = graph["run"]
+    require((terminal["id"], terminal["run_attempt"], terminal["head_sha"], terminal["event"],
+             terminal["head_branch"], terminal["status"], terminal["conclusion"])
+            == (C60_UNSEALED_RUN, 1, C60_UNSEALED_MAIN, "push", "main", "completed", "failure")
+            and {row["id"] for row in graph["jobs"] if row["runner_id"] == 78 or row["runner_group_id"] == 8}
+            == set(C60_UNSEALED_CHECKS), "continuation-c60-unsealed-native")
+    return graph
+
+
+def validate_c60_unsealed_intake(value):
+    engine_policy._keys(value, {"schema", "state", "native", "previous_qualification_sha256",
+                                "previous_closed_renewal_sha256", "previous_bootstrap", "previous_bank",
+                                "intake_prefix"})
+    require(type(value["schema"]) is int and value["schema"] == 1 and value["state"] == C60_UNSEALED_REASON
+            and value["previous_qualification_sha256"] == FIFTY_SEVENTH_QUALIFICATION
+            and value["previous_closed_renewal_sha256"] == C60_RENEWED_PROOF
+            and ledger.digest(value) == C60_UNSEALED_PROOF
+            and ledger.digest(value["native"]) == C60_UNSEALED_GRAPH,
+            "continuation-c60-unsealed-evidence")
+    return value
+
+
 def fifty_seventh_native_projection(run, inventory, checks):
     return _terminal_native_projection(
         run, inventory, checks, FIFTY_SEVENTH_REUSABLE,
@@ -5397,6 +5444,7 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
     before_intake = followup and "pre_intake" in value
     closed_vm = before_intake and "closed_vm" in value
     closed_renewal = closed_vm and "closed_renewal" in value
+    unsealed_intake = closed_renewal and "unsealed_intake" in value
     if followup:
         fields.add("failed_delivery")
     if before_intake:
@@ -5405,6 +5453,8 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         fields.add("closed_vm")
     if closed_renewal:
         fields.add("closed_renewal")
+    if unsealed_intake:
+        fields.add("unsealed_intake")
     engine_policy._keys(value, fields)
     ref = engine_policy._keys(value["qualification"], {"path", "sha256"})
     engine_policy._path(ref["path"])
@@ -5413,6 +5463,8 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         reason = C60_PRE_INTAKE_REASON
     if closed_vm:
         reason = C60_CLOSED_REASON
+    if unsealed_intake:
+        reason = C60_UNSEALED_REASON
     require(type(value["schema"]) is int and value["schema"] == 57
             and value["reason"] == reason
             and ref["sha256"] == FIFTY_SEVENTH_QUALIFICATION,
@@ -5433,6 +5485,10 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         failed = engine_policy._keys(value["closed_renewal"], {"path", "sha256"})
         engine_policy._path(failed["path"])
         require(failed["sha256"] == C60_RENEWED_PROOF, "continuation-c60-closed-renewal-proof")
+    if unsealed_intake:
+        failed = engine_policy._keys(value["unsealed_intake"], {"path", "sha256"})
+        engine_policy._path(failed["path"])
+        require(failed["sha256"] == C60_UNSEALED_PROOF, "continuation-c60-unsealed-proof")
     successor = value["successor"]
     first_parent = C60_PRELEASE_MAIN if followup else FIFTY_SEVENTH_DELIVERY_MAIN
     previous_run = C60_PRELEASE_RUN if followup else FIFTY_SEVENTH_RUN
@@ -5449,6 +5505,9 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         if workflow_sha256 == C60_TINY_FAILURE_WORKFLOW:
             first_parent, previous_run, expected_workflow = (
                 C60_TINY_FAILURE_MAIN, C60_TINY_FAILURE_RUN, C60_TINY_FAILURE_WORKFLOW)
+    if unsealed_intake:
+        first_parent, previous_run, expected_workflow = (
+            C60_UNSEALED_MAIN, C60_UNSEALED_RUN, C60_UNSEALED_WORKFLOW)
     _validate_pinned_operating_successor(
         successor, workflow_sha256, reusable_sha,
         first_parent=first_parent,
