@@ -5384,6 +5384,16 @@ C60_HEARTBEAT_TERMINAL = "8fa9904d4121af10d465370e43a9accf4a7e22e9d92eaa6e709455
 C60_HEARTBEAT_ARCHIVE = "67e27fb929337a93c75a51fa67d6ab1f9a790699987224e900cb802a83344262"
 C60_HEARTBEAT_PROOF = "a1f7fa450ced23a34bd80bba35faa2411c563e1df3e229c769373829a007af26"
 C60_HEARTBEAT_WORKFLOW = "3f1826da4a2da997b79aa2b62f0f9ed965ad571b4a0a223f6b329be22eec9cc6"
+C60_HEAVY_SUCCESS_MAIN = "0dc9d266b0a078ea4ed4a067dae27ed3601ad357"
+C60_HEAVY_SUCCESS_RUN = 49157164078
+C60_HEAVY_SUCCESS_CHECKS = (151220351029, 151231785032)
+C60_HEAVY_SUCCESS_BOOTSTRAP = "020b93e77f85300e1efe91dd7ccc7696808c16be6e6f3a2fcf100796e918185c"
+C60_HEAVY_SUCCESS_LEASE = "5107dcbde1722ecdcd05677e0d724533"
+C60_HEAVY_SUCCESS_GRAPH = "b528bd4e0c4f9a1f6d79aca16ebb51642ceb804a2fd41d701a42f454553cbb1d"
+C60_HEAVY_SUCCESS_TERMINAL = "a863f5319249f917012f7bc5f18602d70d2e3ee683d81685b2981076a1de4ee6"
+C60_HEAVY_SUCCESS_PROOF = "d72843217fd1768da86911129b2191f473e9e4d117a67f41f53e4f5c0f341456"
+C60_HEAVY_SUCCESS_WORKFLOW = "f9e0167a2c11502bfeb00ba8de5a8fddcdee9c11275ae04fe80e982e3b6f5f38"
+C60_HEAVY_SUCCESS_REASON = "terminal-original-push-after-verified-heavy-success"
 
 
 def c60_tiny_failure_native_projection(run, inventory, checks):
@@ -5456,6 +5466,7 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
     closed_renewal = closed_vm and "closed_renewal" in value
     unsealed_intake = closed_renewal and "unsealed_intake" in value
     closed_heartbeat = unsealed_intake and "closed_heartbeat" in value
+    successful_heavy = closed_heartbeat and "successful_heavy" in value
     if followup:
         fields.add("failed_delivery")
     if before_intake:
@@ -5468,6 +5479,8 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         fields.add("unsealed_intake")
     if closed_heartbeat:
         fields.add("closed_heartbeat")
+    if successful_heavy:
+        fields.add("successful_heavy")
     engine_policy._keys(value, fields)
     ref = engine_policy._keys(value["qualification"], {"path", "sha256"})
     engine_policy._path(ref["path"])
@@ -5478,6 +5491,8 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         reason = C60_CLOSED_REASON
     if unsealed_intake and not closed_heartbeat:
         reason = C60_UNSEALED_REASON
+    if successful_heavy:
+        reason = C60_HEAVY_SUCCESS_REASON
     require(type(value["schema"]) is int and value["schema"] == 57
             and value["reason"] == reason
             and ref["sha256"] == FIFTY_SEVENTH_QUALIFICATION,
@@ -5506,6 +5521,10 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         failed = engine_policy._keys(value["closed_heartbeat"], {"path", "sha256"})
         engine_policy._path(failed["path"])
         require(failed["sha256"] == C60_HEARTBEAT_PROOF, "continuation-c60-closed-heartbeat-proof")
+    if successful_heavy:
+        success = engine_policy._keys(value["successful_heavy"], {"path", "sha256"})
+        engine_policy._path(success["path"])
+        require(success["sha256"] == C60_HEAVY_SUCCESS_PROOF, "continuation-c60-successful-heavy-proof")
     successor = value["successor"]
     first_parent = C60_PRELEASE_MAIN if followup else FIFTY_SEVENTH_DELIVERY_MAIN
     previous_run = C60_PRELEASE_RUN if followup else FIFTY_SEVENTH_RUN
@@ -5528,6 +5547,9 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
     if closed_heartbeat:
         first_parent, previous_run, expected_workflow = (
             C60_HEARTBEAT_MAIN, C60_HEARTBEAT_RUN, C60_HEARTBEAT_WORKFLOW)
+    if successful_heavy:
+        first_parent, previous_run, expected_workflow = (
+            C60_HEAVY_SUCCESS_MAIN, C60_HEAVY_SUCCESS_RUN, C60_HEAVY_SUCCESS_WORKFLOW)
     _validate_pinned_operating_successor(
         successor, workflow_sha256, reusable_sha,
         first_parent=first_parent,
@@ -5619,6 +5641,39 @@ def c60_heartbeat_native_projection(run, inventory, checks):
         run, inventory, checks, FIFTY_SEVENTH_SUCCESSOR_REUSABLE,
         C60_HEARTBEAT_GRAPH, C60_HEARTBEAT_CHECKS, C60_HEARTBEAT_MAIN,
     )
+
+
+def validate_c60_successful_heavy(value):
+    engine_policy._keys(value, {"schema", "state", "native", "previous_qualification_sha256",
+                                "previous_closed_heartbeat_sha256", "retirement", "catalogues",
+                                "final_receipt", "lease_id", "native_terminal_sha256", "host_ifindex"})
+    require(type(value["schema"]) is int and value["schema"] == 1
+            and value["state"] == C60_HEAVY_SUCCESS_REASON
+            and value["previous_qualification_sha256"] == FIFTY_SEVENTH_QUALIFICATION
+            and value["previous_closed_heartbeat_sha256"] == C60_HEARTBEAT_PROOF
+            and value["lease_id"] == C60_HEAVY_SUCCESS_LEASE
+            and value["native_terminal_sha256"] == C60_HEAVY_SUCCESS_TERMINAL
+            and ledger.digest(value) == C60_HEAVY_SUCCESS_PROOF
+            and ledger.digest(value["native"]) == C60_HEAVY_SUCCESS_GRAPH,
+            "continuation-c60-successful-heavy-evidence")
+    return value
+
+
+def c60_successful_heavy_native_projection(run, inventory, checks):
+    graph = _terminal_native_projection(
+        run, inventory, checks, FIFTY_SEVENTH_SUCCESSOR_REUSABLE,
+        C60_HEAVY_SUCCESS_GRAPH, C60_HEAVY_SUCCESS_CHECKS, C60_HEAVY_SUCCESS_MAIN,
+    )
+    terminal = graph["run"]
+    require((terminal["id"], terminal["run_attempt"], terminal["head_sha"], terminal["event"],
+             terminal["head_branch"], terminal["status"], terminal["conclusion"])
+            == (C60_HEAVY_SUCCESS_RUN, 1, C60_HEAVY_SUCCESS_MAIN, "push", "main", "completed", "success")
+            and {row["id"] for row in graph["jobs"] if row["runner_id"] == 78 or row["runner_group_id"] == 8}
+            == set(C60_HEAVY_SUCCESS_CHECKS)
+            and all(row["status"] == "completed" for row in graph["jobs"])
+            and all(row["conclusion"] == "success" for row in graph["jobs"]
+                    if row["id"] in C60_HEAVY_SUCCESS_CHECKS), "continuation-c60-successful-heavy-native")
+    return graph
 
 
 def _validate_fifty_seventh_qualification(value):

@@ -1,0 +1,5 @@
+---
+bugfixes:
+  - Admit the protected Application Acceptance continuation from the original
+    successful Keycloak Heavy run. Revalidate its signed final receipt, upload,
+    closed ledger, original archives and resource absence.
