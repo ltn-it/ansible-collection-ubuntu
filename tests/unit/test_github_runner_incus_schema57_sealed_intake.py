@@ -93,6 +93,37 @@ def _descriptor():
 
 
 class Schema57SuccessfulHeavyTests(unittest.TestCase):
+    def test_original_successful_heavy_proof_matches_production_pins(self):
+        pins = operating_cells
+        path = Path(__file__).with_name("fixtures") / "g06-c60-successful-heavy.json"
+        proof = json.loads(path.read_bytes())
+        self.assertIs(pins.validate_c60_successful_heavy(proof), proof)
+        graph = proof["native"]
+        final = proof["final_receipt"]
+        signed_context.verify_final_receipt(
+            final, final["receipt"], bytes.fromhex(final["receipt"]["signer_public_key_hex"]))
+        reusable = pins.FIFTY_SEVENTH_SUCCESSOR_REUSABLE
+        run = graph["run"] | {
+            "repository": {"id": 1103407173, "full_name": "ltn-it/ansible-collection-supplementary",
+                           "private": False, "owner": {"id": 54334171}},
+            "referenced_workflows": [{"path": "ltn-it/modulix-validation/.github/workflows/"
+                                      "collection-quality-profile-isolated.yml@" + reusable, "sha": reusable}],
+        }
+        inventory = {"total_count": len(graph["jobs"]), "jobs": graph["jobs"]}
+        jobs = {row["id"]: row for row in graph["jobs"]}
+        checks = [jobs[job_id] | {"app": {"id": 15368, "slug": "github-actions"}}
+                  for job_id in pins.C60_HEAVY_SUCCESS_CHECKS]
+        self.assertEqual(pins.c60_successful_heavy_native_projection(run, inventory, checks), graph)
+        changed_record = proof["retirement"] | {"closed_record_sha256": "0" * 64}
+        changed_receipt = final | {"receipt": final["receipt"] | {"profile": "tiny"}}
+        for altered in (proof | {"retirement": changed_record}, proof | {"final_receipt": changed_receipt},
+                        proof | {"native_terminal_sha256": "0" * 64}):
+            with self.assertRaisesRegex(Denied, "continuation-c60-successful-heavy-evidence"):
+                pins.validate_c60_successful_heavy(altered)
+        with self.assertRaisesRegex(Denied, "continuation-ninth-native-check"):
+            pins.c60_successful_heavy_native_projection(
+                run, inventory, [checks[0], checks[1] | {"conclusion": "failure"}])
+
     def test_signed_closed_lease_requires_verified_upload_and_independent_absence(self):
         pins = operating_cells
         job = pins.C60_HEAVY_SUCCESS_CHECKS[0]
