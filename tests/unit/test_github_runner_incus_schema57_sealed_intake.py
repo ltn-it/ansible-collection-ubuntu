@@ -313,6 +313,55 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
             with self.assertRaises(Denied):
                 pins.validate_continuation_descriptor(value, workflow, reusable)
 
+        retry = descriptor | {
+            "reason": pins.C60_ACCEPTANCE_CLOSED_REASON,
+            "closed_acceptance": {"path": "/previous/closed-acceptance.json",
+                                  "sha256": pins.C60_ACCEPTANCE_CLOSED_PROOF},
+            "successor": successor | {
+                "run_id": pins.C60_ACCEPTANCE_CLOSED_RUN + 1,
+                "first_parent": pins.C60_ACCEPTANCE_CLOSED_MAIN,
+                "source_workflow_sha256": pins.C60_ACCEPTANCE_RETRY_WORKFLOW,
+            },
+        }
+        pins.validate_continuation_descriptor(retry, pins.C60_ACCEPTANCE_RETRY_WORKFLOW, reusable)
+        for value in (
+            {key: rule for key, rule in retry.items() if key != "successful_heavy"},
+            retry | {"successor": retry["successor"] | {"run_id": pins.C60_ACCEPTANCE_CLOSED_RUN}},
+            retry | {"successor": retry["successor"] | {"first_parent": pins.C60_HEAVY_SUCCESS_MAIN}},
+            retry | {"successor": retry["successor"] | {"source_workflow_sha256": workflow}},
+        ):
+            with self.assertRaises(Denied):
+                pins.validate_continuation_descriptor(value, pins.C60_ACCEPTANCE_RETRY_WORKFLOW, reusable)
+
+    def test_closed_acceptance_proof_binds_the_original_failed_native_jobs_and_archive(self):
+        pins = operating_cells
+        path = Path(__file__).with_name("fixtures") / "g06-c60-closed-acceptance.json"
+        proof = json.loads(path.read_bytes())
+        self.assertIs(pins.validate_c60_closed_vm(proof, after_heavy_success=True), proof)
+        graph = proof["native"]
+        reusable = pins.FIFTY_SEVENTH_SUCCESSOR_REUSABLE
+        run = graph["run"] | {
+            "repository": {"id": 1103407173, "full_name": "ltn-it/ansible-collection-supplementary",
+                           "private": False, "owner": {"id": 54334171}},
+            "referenced_workflows": [{"path": "ltn-it/modulix-validation/.github/workflows/"
+                                      "collection-quality-profile-isolated.yml@" + reusable, "sha": reusable}],
+        }
+        inventory = {"total_count": len(graph["jobs"]), "jobs": graph["jobs"]}
+        jobs = {row["id"]: row for row in graph["jobs"]}
+        checks = [jobs[job_id] | {"app": {"id": 15368, "slug": "github-actions"}}
+                  for job_id in pins.C60_ACCEPTANCE_CLOSED_CHECKS]
+        self.assertEqual(pins.c60_closed_acceptance_native_projection(run, inventory, checks), graph)
+        with self.assertRaises(Denied):
+            pins.validate_c60_closed_vm(proof | {"previous_successful_heavy_sha256": "0" * 64},
+                                        after_heavy_success=True)
+        with self.assertRaises(Denied):
+            pins.validate_c60_closed_vm(proof | {"private_archive": proof["private_archive"] | {
+                "manifest_sha256": "0" * 64}}, after_heavy_success=True)
+        with self.assertRaises(Denied):
+            pins.c60_closed_acceptance_native_projection(run, inventory, [checks[0], checks[1] | {
+                "conclusion": "success",
+            }])
+
     def test_native_history_checks_success_on_runner01_and_rereads_the_inventory(self):
         pins = operating_cells
         historical = json.loads((Path(__file__).with_name("fixtures") / "g06-c60-closed-heartbeat.json").read_bytes())
