@@ -1,6 +1,7 @@
 """Schema-57 exact C58 history and C59 delivery-bound successor."""
 
 import json
+import os
 import sys
 import unittest
 from contextlib import ExitStack, nullcontext
@@ -9,12 +10,15 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 FILES = Path(__file__).resolve().parents[2] / "roles/github_runner/files"
 sys.path.insert(0, str(FILES))
 
 from incus_lease_issuer import (cleanup_storage, engine_executor, host_api_fence, incus_admin, incus_mutation,
-                               ledger, network_fence, operating_cells, run_factory, runtime_rpc, startup_retirement)
+                               ledger, network_fence, operating_cells, policy_registry, run_factory, runtime_rpc,
+                               signed_context, startup_retirement)
 from incus_lease_issuer.identity import Denied
 
 
@@ -86,6 +90,248 @@ def _descriptor():
             "reusable_sha": operating_cells.FIFTY_SEVENTH_SUCCESSOR_REUSABLE,
         },
     }
+
+
+class Schema57SuccessfulHeavyTests(unittest.TestCase):
+    def test_signed_closed_lease_requires_verified_upload_and_independent_absence(self):
+        pins = operating_cells
+        job = pins.C60_HEAVY_SUCCESS_CHECKS[0]
+        lease = pins.C60_HEAVY_SUCCESS_LEASE
+        native_identity = {"run_id": pins.C60_HEAVY_SUCCESS_RUN, "caller_sha": pins.C60_HEAVY_SUCCESS_MAIN,
+                           "reusable_sha": pins.FIFTY_SEVENTH_SUCCESSOR_REUSABLE}
+        terminal = {"run_id": native_identity["run_id"], "job_id": job, "check_run_id": job,
+                    "source_sha": native_identity["caller_sha"], "controller_sha": native_identity["reusable_sha"],
+                    "run_attempt": 1, "conclusion": "success", "completed_at": 100}
+        bank = {"path": "/previous/ledger", "device": 1, "inode": 2, "state_file_device": 1,
+                "state_file_inode": 3, "state_file_sha256": "a" * 64}
+        bootstrap = {"path": "/previous/bootstrap.json", "sha256": pins.C60_HEAVY_SUCCESS_BOOTSTRAP,
+                     "device": 1, "inode": 4}
+        loaded = SimpleNamespace(sha256=bootstrap["sha256"], file_stamp=(1, 4), value={"ledger_path": bank["path"]})
+        qualified = {"schema": 57}
+        historical_descriptor = qualified | {"successor": {
+            "run_id": native_identity["run_id"], "source_sha": native_identity["caller_sha"],
+            "reusable_sha": native_identity["reusable_sha"],
+        }}
+        operations = {
+            "fence-create": "fence:test", "fence-remove": "fence:test", "engine-start": "engine:test",
+            "engine-stop": "engine:test", "instance-destroy": "instance:project:vm",
+        }
+        effects = {name: {"operation": name, "target": target, "state": "verified"}
+                   for name, target in operations.items()}
+        effects["fence-create"]["fence"] = {"host_ifindex": 31}
+        effects["engine-start"]["engine_exit"] = {"manifest_sha256": "b" * 64, "exit_code": 0, "signal": None,
+                                                  "stdout_state": "complete", "stderr_state": "complete"}
+        capture = "c" * 64
+        record = {"state": "closed", "closed_at": 102, "identity": native_identity, "native_terminal": terminal,
+                  "owned_instance": {"project": "project", "name": "vm"}, "effects": effects,
+                  "policy_sha256": "d" * 64, "cell_sha256": "e" * 64, "capture_receipt_sha256": capture,
+                  "upload_verification": {"state": "verified"}, "upload_transport": {"state": "verified"},
+                  "uploaded_evidence": {"id": 4001, "name": "quality-result", "digest_sha256": "f" * 64,
+                                        "size_in_bytes": 2048, "capture_receipt_sha256": capture,
+                                        "execution_success": True}}
+        retirement = {"original_bootstrap": bootstrap, "original_bank": bank,
+                      "entries": {}, "closed_record_sha256": ledger.digest(record)}
+        owner = SimpleNamespace(
+            incus={"project": "project", "network": "bridge", "pool": "pool", "instance": "vm"},
+            creator_targets={"certificate-create": "certificate:previous"},
+            engine_descriptor_bytes=ledger.canonical({
+                "environment": {"QUALITY_INPUT_PROFILE": "heavy", "QUALITY_INPUT_SCENARIO": "keycloak-heavy",
+                                "QUALITY_INPUT_TARGET": "ubuntu-24.04"},
+                "engine": {"storage_root": "/previous/storage", "runroot": "/previous/run"},
+                "output_path": "/previous/output", "context_path": "/previous/context",
+            }),
+        )
+        selector = "heavy.keycloak-heavy.ubuntu-24.04"
+        registry = policy_registry.Registry("/previous/registry", "0" * 64, {
+            selector: SimpleNamespace(identity=SimpleNamespace(
+                repository="ltn-it/ansible-collection-supplementary", repository_id=1103407173)),
+        })
+        policy = {"retention_seconds": 0, ledger.G06_NO_WAIT_MARKER: True}
+        observed = record
+
+        class FixtureLedger(ledger.Ledger):
+            def __init__(self, path, *, clock):
+                self.path = Path(path)
+                self.clock = clock
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def lease_ids(self):
+                return (lease,)
+
+            def read(self, identifier):
+                if identifier != lease:
+                    raise AssertionError(identifier)
+                return deepcopy(observed)
+
+            def read_policy(self, digest):
+                if digest != record["policy_sha256"]:
+                    raise AssertionError(digest)
+                return policy
+
+            def _now(self):
+                return int(self.clock())
+
+        private_key = Ed25519PrivateKey.generate()
+        public_key = private_key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        config = mock.Mock(signing_public_key=public_key)
+        admin = mock.Mock()
+        admin.pool_volumes.return_value = []
+        cleanup = mock.Mock()
+        cleanup.certificates_absent.return_value = True
+        state_file = SimpleNamespace(sha256=bank["state_file_sha256"])
+        outside = (
+            mock.patch.object(os, "geteuid", return_value=0),
+            mock.patch.object(ledger, "Ledger", FixtureLedger),
+            mock.patch.object(ledger, "_observe_historical_bank", return_value=nullcontext()),
+            mock.patch.object(pins, "C60_HEAVY_SUCCESS_TERMINAL", ledger.digest(terminal)),
+            mock.patch.object(run_factory, "load_bootstrap", return_value=loaded),
+            mock.patch.object(run_factory, "_continuation_receipt", return_value=(historical_descriptor, qualified)),
+            mock.patch.object(run_factory, "_retired_original_entries",
+                              return_value=(None, config, {"invocation": {"selector": selector}})),
+            mock.patch.object(policy_registry, "load_registry", return_value=registry),
+            mock.patch.object(run_factory.preparation, "_config", return_value=(config, None, None)),
+            mock.patch.object(run_factory.installation, "_file", return_value=(state_file, b"", (1, 3))),
+            mock.patch.object(run_factory.cell_contract, "owned_cell_for_cleanup", return_value=owner),
+            mock.patch.object(incus_admin, "RootIncusAdmin", return_value=admin),
+            mock.patch.object(incus_mutation, "RootIncusCleanup", return_value=cleanup),
+            mock.patch.object(network_fence, "_bound_policy"),
+            mock.patch.object(network_fence, "_removed_observed", return_value={"host_ifindex": 31}),
+            mock.patch.object(run_factory, "_twelfth_host_fence"),
+            mock.patch.object(cleanup_storage, "_absent"),
+            mock.patch.object(engine_executor, "_slice_inactive"),
+        )
+        with ExitStack() as stack:
+            for patch in outside:
+                stack.enter_context(patch)
+            # Use the product signer and verifier. Only the key-file read is supplied by the fixture.
+            with mock.patch.object(signed_context.RootSigner, "_load", return_value=private_key):
+                signer = signed_context.RootSigner("/previous/key.pem", public_key)
+                envelope = signer.issue_final_receipt(registry, selector, FixtureLedger(bank["path"], clock=lambda: 120),
+                                                      lease)
+            signing, _ = envelope["signature"].rsplit(".", 1)
+            wrong_signature = Ed25519PrivateKey.generate().sign(signing.encode("ascii"))
+            wrong_key = envelope | {"signature": signing + "." + signed_context._base(wrong_signature)}
+            altered = envelope | {"receipt": envelope["receipt"] | {"target": "other"}}
+            for fault, error in (
+                ("valid", None), ("altered-receipt", "final-receipt-payload"),
+                ("wrong-key", "final-receipt-signature"), ("record-drift", "continuation-closed-vm-record"),
+                ("upload-verification", "continuation-c60-successful-heavy-upload"),
+                ("upload-transport", "continuation-c60-successful-heavy-upload"),
+                ("incus-presence", "continuation-twenty-second-incus-absence"),
+            ):
+                with self.subTest(fault=fault):
+                    observed = deepcopy(record)
+                    retired = retirement
+                    if fault == "record-drift":
+                        observed["cell_sha256"] = "0" * 64
+                    if fault.startswith("upload-"):
+                        observed[fault.replace("-", "_")]["state"] = "intent"
+                        retired = retirement | {"closed_record_sha256": ledger.digest(observed)}
+                    cleanup.readback.return_value = {
+                        "state": "present" if fault == "incus-presence" else "absent_observed",
+                    }
+                    proof = {
+                        "schema": 1, "state": pins.C60_HEAVY_SUCCESS_REASON, "native": {"run": native_identity},
+                        "previous_qualification_sha256": pins.FIFTY_SEVENTH_QUALIFICATION,
+                        "previous_closed_heartbeat_sha256": pins.C60_HEARTBEAT_PROOF,
+                        "retirement": retired, "catalogues": {}, "lease_id": lease, "host_ifindex": 31,
+                        "native_terminal_sha256": ledger.digest(terminal),
+                        "final_receipt": {"wrong-key": wrong_key, "altered-receipt": altered}.get(fault, envelope),
+                    }
+                    expected = nullcontext() if error is None else self.assertRaisesRegex(Denied, error)
+                    with (mock.patch.object(pins, "C60_HEAVY_SUCCESS_PROOF", ledger.digest(proof)),
+                          mock.patch.object(pins, "C60_HEAVY_SUCCESS_GRAPH", ledger.digest(proof["native"])), expected):
+                        bound = run_factory._revalidate_closed_vm(
+                            retired, qualified, "/successor/ledger", _descriptor()["successor"],
+                            native_cleanup=True, latest_closed=proof, successful=True)
+                        self.assertEqual(bound.retained_host_gate.canonical_record, ledger.canonical(record))
+                        self.assertEqual(cleanup.readback.call_count, 6)
+
+    def test_descriptor_binds_successful_heavy_to_the_next_original_push(self):
+        pins = operating_cells
+        descriptor = _descriptor()
+        descriptor["reason"] = pins.C60_HEAVY_SUCCESS_REASON
+        for field, sha256 in (
+            ("failed_delivery", pins.C60_PRELEASE_PROOF), ("pre_intake", pins.C60_PRE_INTAKE_PROOF),
+            ("closed_vm", pins.C60_CLOSED_PROOF), ("closed_renewal", pins.C60_RENEWED_PROOF),
+            ("unsealed_intake", pins.C60_UNSEALED_PROOF), ("closed_heartbeat", pins.C60_HEARTBEAT_PROOF),
+            ("successful_heavy", pins.C60_HEAVY_SUCCESS_PROOF),
+        ):
+            descriptor[field] = {"path": f"/previous/{field}.json", "sha256": sha256}
+        workflow = pins.C60_HEAVY_SUCCESS_WORKFLOW
+        reusable = pins.FIFTY_SEVENTH_SUCCESSOR_REUSABLE
+        run = pins.C60_HEAVY_SUCCESS_RUN + 1
+        successor = descriptor["successor"]
+        successor.update(run_id=run, first_parent=pins.C60_HEAVY_SUCCESS_MAIN, source_workflow_sha256=workflow)
+        commit = {"sha": SUCCESSOR, "parents": [{"sha": successor["first_parent"]}]}
+        pins.validate_continuation_descriptor(descriptor, workflow, reusable)
+        pins.validate_continuation_commit(commit, descriptor, SUCCESSOR, run, reusable)
+        missing = {field: value for field, value in descriptor.items() if field != "successful_heavy"}
+        wrong_proof = descriptor | {"successful_heavy": descriptor["successful_heavy"] | {"sha256": "0" * 64}}
+        wrong_successors = (
+            {"run_id": run - 1}, {"run_attempt": 2}, {"first_parent": pins.C60_HEARTBEAT_MAIN},
+            {"source_workflow_sha256": pins.C60_HEARTBEAT_WORKFLOW},
+        )
+        for value in (missing, wrong_proof, *(descriptor | {"successor": successor | change}
+                                              for change in wrong_successors)):
+            with self.assertRaises(Denied):
+                pins.validate_continuation_descriptor(value, workflow, reusable)
+
+    def test_native_history_checks_success_on_runner01_and_rereads_the_inventory(self):
+        pins = operating_cells
+        historical = json.loads((Path(__file__).with_name("fixtures") / "g06-c60-closed-heartbeat.json").read_bytes())
+        graph = historical["native"]
+        graph["run"].update(id=pins.C60_HEAVY_SUCCESS_RUN, head_sha=pins.C60_HEAVY_SUCCESS_MAIN,
+                            conclusion="success")
+        for row in graph["jobs"]:
+            row.update(run_id=graph["run"]["id"], head_sha=graph["run"]["head_sha"])
+            if row["id"] in pins.C60_HEARTBEAT_CHECKS:
+                index = pins.C60_HEARTBEAT_CHECKS.index(row["id"])
+                row.update(id=pins.C60_HEAVY_SUCCESS_CHECKS[index], conclusion="success",
+                           runner_id=78, runner_group_id=8)
+        graph["jobs"].sort(key=lambda row: row["id"])
+        reusable = pins.FIFTY_SEVENTH_SUCCESSOR_REUSABLE
+        run = graph["run"] | {
+            "repository": {"id": 1103407173, "full_name": "ltn-it/ansible-collection-supplementary",
+                           "private": False, "owner": {"id": 54334171}},
+            "referenced_workflows": [{"path": "ltn-it/modulix-validation/.github/workflows/"
+                                      "collection-quality-profile-isolated.yml@" + reusable, "sha": reusable}],
+        }
+        inventory = {"total_count": len(graph["jobs"]), "jobs": graph["jobs"]}
+        check_ids = pins.C60_HEAVY_SUCCESS_CHECKS
+        checks = [next(row for row in graph["jobs"] if row["id"] == job)
+                  | {"app": {"id": 15368, "slug": "github-actions"}} for job in check_ids]
+        prefix = f"/actions/runs/{run['id']}"
+        inventory_path = prefix + "/attempts/1/jobs?per_page=100&page=1"
+        responses = {prefix: run, inventory_path: inventory,
+                     **{f"/check-runs/{row['id']}": row for row in checks}}
+        with mock.patch.object(pins, "C60_HEAVY_SUCCESS_GRAPH", ledger.digest(graph)):
+            get = mock.Mock(side_effect=responses.__getitem__)
+            self.assertEqual(run_factory._continuation_c60_successful_heavy_native(get), graph)
+            self.assertEqual(get.call_args_list, [
+                mock.call(prefix), mock.call(inventory_path),
+                *(mock.call(f"/check-runs/{job}") for job in check_ids), mock.call(inventory_path),
+            ])
+            changed_inventory = inventory | {"total_count": 23}
+            with self.assertRaisesRegex(Denied, "continuation-ninth-native-inventory-drift"):
+                run_factory._continuation_c60_successful_heavy_native(
+                    mock.Mock(side_effect=[run, inventory, *checks, changed_inventory]))
+            with self.assertRaisesRegex(Denied, "continuation-ninth-native-check"):
+                pins.c60_successful_heavy_native_projection(run, inventory, [checks[0], checks[1] | {
+                    "conclusion": "failure",
+                }])
+        rejected_jobs = deepcopy(graph["jobs"])
+        final = next(row for row in rejected_jobs if row["id"] == check_ids[1])
+        final.update(runner_id=12, runner_group_id=4)
+        rejected = graph | {"jobs": rejected_jobs}
+        with (mock.patch.object(pins, "C60_HEAVY_SUCCESS_GRAPH", ledger.digest(rejected)),
+              self.assertRaisesRegex(Denied, "continuation-c60-successful-heavy-native")):
+            pins.c60_successful_heavy_native_projection(run, inventory | {"jobs": rejected_jobs}, checks)
 
 
 class Schema57QualificationTests(unittest.TestCase):
