@@ -5405,6 +5405,17 @@ C60_ACCEPTANCE_CLOSED_ARCHIVE = "fecc6cf55cf3c41b51d1dbad02f056e7f83711e857f6c84
 C60_ACCEPTANCE_CLOSED_PROOF = "73a4994a77b4be18938718241ebd8e4edb0cbfb9361013f5855754a328a7cde7"
 C60_ACCEPTANCE_RETRY_WORKFLOW = "eef81a6584b70b9259454b4840823ac1a136bf908a5b338fff027172755a5483"
 C60_ACCEPTANCE_CLOSED_REASON = "terminal-original-push-after-closed-acceptance-failure"
+C60_ACCEPTANCE_RENEWAL_MAIN = "74fe0833e32e2498b0a5187f413779a85b4277d7"
+C60_ACCEPTANCE_RENEWAL_RUN = 49322323063
+C60_ACCEPTANCE_RENEWAL_CHECKS = (151777645269, 151826783500)
+C60_ACCEPTANCE_RENEWAL_BOOTSTRAP = "d1462f2e1ca2cc0796dfd3e0b1f14278948ea5fce2237c549808ccc17ff129b4"
+C60_ACCEPTANCE_RENEWAL_LEASE = "943958e64bbd99846d6642d6a00590fe"
+C60_ACCEPTANCE_RENEWAL_GRAPH = "16e924b7ff12712bf5cfadff616bfe82104b53f49bb185e4de886792728f215a"
+C60_ACCEPTANCE_RENEWAL_TERMINAL = "9b5d6de306cca0172ce16376b836e7182d1f6d86b50997152a180d0c52e21ee2"
+C60_ACCEPTANCE_RENEWAL_ARCHIVE = "6915e785955fe679ce4044287a4199371b7a2208ccc8879980b423c27728193b"
+C60_ACCEPTANCE_RENEWAL_PROOF = "1ca62bcfb3e81aa341bc44214aaa188b20908b6dcb4d109dc3b4baf5e8d247d1"
+C60_ACCEPTANCE_RENEWAL_WORKFLOW = "af3f956bf28adaab2f61e02c3f97de66d6f519b6fd08be80196935fbdefce5f2"
+C60_ACCEPTANCE_RENEWAL_REASON = "terminal-original-push-after-closed-acceptance-renewal-failure"
 
 
 def c60_tiny_failure_native_projection(run, inventory, checks):
@@ -5479,6 +5490,7 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
     closed_heartbeat = unsealed_intake and "closed_heartbeat" in value
     successful_heavy = closed_heartbeat and "successful_heavy" in value
     closed_acceptance = successful_heavy and "closed_acceptance" in value
+    closed_acceptance_renewal = closed_acceptance and "closed_acceptance_renewal" in value
     if followup:
         fields.add("failed_delivery")
     if before_intake:
@@ -5495,6 +5507,8 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         fields.add("successful_heavy")
     if closed_acceptance:
         fields.add("closed_acceptance")
+    if closed_acceptance_renewal:
+        fields.add("closed_acceptance_renewal")
     engine_policy._keys(value, fields)
     ref = engine_policy._keys(value["qualification"], {"path", "sha256"})
     engine_policy._path(ref["path"])
@@ -5509,6 +5523,8 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         reason = C60_HEAVY_SUCCESS_REASON
     if closed_acceptance:
         reason = C60_ACCEPTANCE_CLOSED_REASON
+    if closed_acceptance_renewal:
+        reason = C60_ACCEPTANCE_RENEWAL_REASON
     require(type(value["schema"]) is int and value["schema"] == 57
             and value["reason"] == reason
             and ref["sha256"] == FIFTY_SEVENTH_QUALIFICATION,
@@ -5545,6 +5561,10 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         failed = engine_policy._keys(value["closed_acceptance"], {"path", "sha256"})
         engine_policy._path(failed["path"])
         require(failed["sha256"] == C60_ACCEPTANCE_CLOSED_PROOF, "continuation-c60-closed-acceptance-proof")
+    if closed_acceptance_renewal:
+        failed = engine_policy._keys(value["closed_acceptance_renewal"], {"path", "sha256"})
+        engine_policy._path(failed["path"])
+        require(failed["sha256"] == C60_ACCEPTANCE_RENEWAL_PROOF, "continuation-c60-acceptance-renewal-proof")
     successor = value["successor"]
     first_parent = C60_PRELEASE_MAIN if followup else FIFTY_SEVENTH_DELIVERY_MAIN
     previous_run = C60_PRELEASE_RUN if followup else FIFTY_SEVENTH_RUN
@@ -5573,6 +5593,9 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
     if closed_acceptance:
         first_parent, previous_run, expected_workflow = (
             C60_ACCEPTANCE_CLOSED_MAIN, C60_ACCEPTANCE_CLOSED_RUN, C60_ACCEPTANCE_RETRY_WORKFLOW)
+    if closed_acceptance_renewal:
+        first_parent, previous_run, expected_workflow = (
+            C60_ACCEPTANCE_RENEWAL_MAIN, C60_ACCEPTANCE_RENEWAL_RUN, C60_ACCEPTANCE_RENEWAL_WORKFLOW)
     _validate_pinned_operating_successor(
         successor, workflow_sha256, reusable_sha,
         first_parent=first_parent,
@@ -5622,10 +5645,17 @@ def c60_before_intake_native_projection(run, inventory, checks):
     )
 
 
-def validate_c60_closed_vm(value, *, renewed=False, after_unsealed=False, after_heavy_success=False):
+def validate_c60_closed_vm(value, *, renewed=False, after_unsealed=False, after_heavy_success=False,
+                           after_closed_acceptance=False):
     """Bind a failed run's closed VM and original private archive."""
     reason = C60_CLOSED_REASON
-    if after_heavy_success:
+    if after_closed_acceptance:
+        previous = {"previous_closed_acceptance_sha256": C60_ACCEPTANCE_CLOSED_PROOF}
+        lease, terminal, proof, graph = (
+            C60_ACCEPTANCE_RENEWAL_LEASE, C60_ACCEPTANCE_RENEWAL_TERMINAL,
+            C60_ACCEPTANCE_RENEWAL_PROOF, C60_ACCEPTANCE_RENEWAL_GRAPH)
+        reason = C60_ACCEPTANCE_RENEWAL_REASON
+    elif after_heavy_success:
         previous = {"previous_successful_heavy_sha256": C60_HEAVY_SUCCESS_PROOF}
         lease, terminal, proof, graph = (C60_ACCEPTANCE_CLOSED_LEASE, C60_ACCEPTANCE_CLOSED_TERMINAL,
                                         C60_ACCEPTANCE_CLOSED_PROOF, C60_ACCEPTANCE_CLOSED_GRAPH)
@@ -5676,6 +5706,13 @@ def c60_closed_acceptance_native_projection(run, inventory, checks):
     return _terminal_native_projection(
         run, inventory, checks, FIFTY_SEVENTH_SUCCESSOR_REUSABLE,
         C60_ACCEPTANCE_CLOSED_GRAPH, C60_ACCEPTANCE_CLOSED_CHECKS, C60_ACCEPTANCE_CLOSED_MAIN,
+    )
+
+
+def c60_acceptance_renewal_native_projection(run, inventory, checks):
+    return _terminal_native_projection(
+        run, inventory, checks, FIFTY_SEVENTH_SUCCESSOR_REUSABLE,
+        C60_ACCEPTANCE_RENEWAL_GRAPH, C60_ACCEPTANCE_RENEWAL_CHECKS, C60_ACCEPTANCE_RENEWAL_MAIN,
     )
 
 
