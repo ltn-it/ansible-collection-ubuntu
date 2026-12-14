@@ -389,6 +389,18 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
         self._assert_acceptance_native_graph(proof, pins.C60_ACCEPTANCE_RENEWAL_CHECKS,
             pins.c60_acceptance_renewal_native_projection, run_factory._continuation_c60_acceptance_renewal_native)
 
+    def test_acceptance_pre_engine_rejects_malformed_or_original_volume_scope(self):
+        admin = mock.Mock(spec=incus_admin.RootIncusAdmin)
+        for volumes in ([], [{"project": "another-project"}]):
+            with self.subTest(volumes=volumes):
+                admin.pool_volumes.return_value = volumes
+                run_factory._require_pre_engine_volume_absence(admin, "original-project")
+        for entry in ({}, {"project": None}, {"project": 3}, {"project": "original-project"}):
+            with self.subTest(entry=entry):
+                admin.pool_volumes.return_value = [{"project": "another-project"}, entry]
+                with self.assertRaisesRegex(Denied, "continuation-c60-acceptance-pre-engine-volumes"):
+                    run_factory._require_pre_engine_volume_absence(admin, "original-project")
+
     def test_acceptance_pre_engine_proof_binds_the_original_graph_and_private_archive(self):
         pins = operating_cells
         path = Path(__file__).with_name("fixtures") / "g06-c60-closed-acceptance-pre-engine.json"

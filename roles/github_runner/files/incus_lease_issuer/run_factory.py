@@ -1838,6 +1838,11 @@ def _revalidate_closed_vm(retirement, previous, successor_bank, successor, *,
         return successor
 
 
+def _require_pre_engine_volume_absence(admin, project):
+    require(all(type(row.get("project")) is str and row["project"] != project for row in admin.pool_volumes()),
+            "continuation-c60-acceptance-pre-engine-volumes")
+
+
 def _revalidate_closed_acceptance_pre_engine(closed, previous, successor_bank, successor):
     """Re-open the archived failure before engine entry and confirm continuing absence."""
     from . import engine_executor, finalization, incus_admin, network_fence, startup_retirement
@@ -1908,8 +1913,8 @@ def _revalidate_closed_acceptance_pre_engine(closed, previous, successor_bank, s
             lease_id=lease_id, host_ifindex=ifindex))
         for _ in range(2):
             _closed_preparation_absence(configuration, owner, store)
-            require(all(row.get("project") != target["project"] for row in admin.pool_volumes())
-                    and network_fence._removed_observed(net_policy, owner, record)["host_ifindex"] == ifindex,
+            _require_pre_engine_volume_absence(admin, target["project"])
+            require(network_fence._removed_observed(net_policy, owner, record)["host_ifindex"] == ifindex,
                     "continuation-c60-acceptance-pre-engine-resources")
             engine_executor._slice_inactive(lease_id)
             _twelfth_host_fence(config, ifindex, successor_bank, current, original_lease=lease_id)
