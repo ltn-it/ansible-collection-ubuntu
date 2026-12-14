@@ -272,7 +272,10 @@ class RootFinalizer:
         from . import root_session, startup_retirement
         with root_session._session(self._runtime.preparation_config_path,
                                   self._runtime.preparation_config_sha256) as session:
-            owner, config, record, *_ = self._startup_scope(session, registry, selector, store, lease_id)
+            owner, config, record, policy, *_ = self._startup_scope(session, registry, selector, store, lease_id)
+            if ledger.G06_NO_WAIT_MARKER in policy and "fence-create" in owner.creators:
+                inventory = startup_retirement.observe_published_without_engine(owner, store, config)
+                return startup_retirement.publish_published_archive(store, lease_id, record, inventory)
             abort = startup_retirement.original_preparation_abort(store, lease_id, record)
             if abort is None:
                 return None
@@ -291,19 +294,29 @@ class RootFinalizer:
             require(startup_retirement.private_archive_locator(store, lease_id) == (archive_dir, archive_sha256),
                     "startup-retirement-archive-locator")
             archive = startup_retirement.archived_original(archive_dir, archive_sha256, record)
-            inventory = startup_retirement.observe_before_context(owner, store, config)
+            published = ledger.G06_NO_WAIT_MARKER in policy and "fence-create" in owner.creators
+            observe = (startup_retirement.observe_published_without_engine if published
+                       else startup_retirement.observe_before_context)
+            inventory = observe(owner, store, config)
             observed_at = store._now()
-            observations = {"original": ledger.digest(record), "inventory": ledger.digest(inventory),
-                "at": observed_at, "startup_boundary": startup_retirement.START_BOUNDARY, "start_effect": None,
-                "exclusive_ownership": True, "never_started_vm": True, "active_consumers": 0,
-                "access_withdrawn": True}
-            require(startup_retirement.effective_floor(record, policy, selector=selector, profile=profile,
-                    scenario=scenario, target=target, archive=archive, observations=observations,
-                    now=store._now()) == observed_at, "startup-retirement-native-gate")
+            original_sha256 = ledger.digest(record)
+            inventory_sha256 = ledger.digest(inventory)
+            if published:
+                require(archive["original"] == original_sha256 and archive["inventory"] == inventory_sha256
+                        and record["native_terminal"]["observed_at"] <= observed_at,
+                        "startup-retirement-published-native-gate")
+            else:
+                observations = {"original": original_sha256, "inventory": inventory_sha256,
+                    "at": observed_at, "startup_boundary": startup_retirement.START_BOUNDARY, "start_effect": None,
+                    "exclusive_ownership": True, "never_started_vm": True, "active_consumers": 0,
+                    "access_withdrawn": True}
+                require(startup_retirement.effective_floor(record, policy, selector=selector, profile=profile,
+                        scenario=scenario, target=target, archive=archive, observations=observations,
+                        now=store._now()) == observed_at, "startup-retirement-native-gate")
             require(startup_retirement.archived_original(archive_dir, archive_sha256, record) == archive,
                     "startup-retirement-archive-drift")
             operating_custody._retain_partial_preparation(registry, selector, store, lease_id, pre_vm={
-                "original_sha256": observations["original"], "observed_at": observed_at,
+                "original_sha256": original_sha256, "observed_at": observed_at,
                 "archive_sha256": archive["sha256"], "inventory_sha256": archive["inventory"]})
         return self.finalize_partial_preparation(registry, selector, store, lease_id)
 
@@ -317,7 +330,10 @@ class RootFinalizer:
             record = store.read(lease_id)
             locator = self._pre_vm_archive(store, lease_id, record)
             require(locator is not None and locator[0] == archive_dir, "startup-retirement-archive-locator")
-            expected = startup_retirement.observe_before_context(owner, store, config, closed=True)
+            if "fence-create" in owner.creators:
+                expected = startup_retirement.observe_published_without_engine(owner, store, config, closed=True)
+            else:
+                expected = startup_retirement.observe_before_context(owner, store, config, closed=True)
             receipt = {"schema": 1, "lease_id": lease_id, "closed_record_sha256": ledger.digest(record),
                        "archive_sha256": locator[1], "resources": expected,
                        "native_acceptance": False}
