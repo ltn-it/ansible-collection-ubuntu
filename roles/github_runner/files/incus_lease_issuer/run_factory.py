@@ -278,7 +278,7 @@ def _controls(bootstrap):
             unsealed, unsealed_stamp = _c60_unsealed_intake_receipt(qualified[0])
             controls["operating_continuation"].update(
                 unsealed_intake_sha256=ledger.digest(unsealed), unsealed_intake_file_stamp=list(unsealed_stamp))
-        for field in ("closed_vm", "closed_renewal", "closed_heartbeat", "successful_heavy"):
+        for field in ("closed_vm", "closed_renewal", "closed_heartbeat", "successful_heavy", "closed_acceptance"):
             if field in qualified[0]:
                 closed, closed_stamp = _c60_closed_vm_receipt(qualified[0], field)
                 controls["operating_continuation"].update({f"{field}_sha256": ledger.digest(closed),
@@ -337,7 +337,7 @@ def _continuation_receipt(value):
             _failed_delivery_receipt(descriptor)
         if "pre_intake" in descriptor:
             _c60_before_intake_receipt(descriptor)
-        for field in ("closed_vm", "closed_renewal", "closed_heartbeat", "successful_heavy"):
+        for field in ("closed_vm", "closed_renewal", "closed_heartbeat", "successful_heavy", "closed_acceptance"):
             if field in descriptor:
                 _c60_closed_vm_receipt(descriptor, field)
         if "unsealed_intake" in descriptor:
@@ -487,7 +487,8 @@ def _c60_closed_vm_receipt(descriptor, field="closed_vm"):
     if field == "successful_heavy":
         return operating_cells.validate_c60_successful_heavy(value), stamp
     return operating_cells.validate_c60_closed_vm(
-        value, renewed=field == "closed_renewal", after_unsealed=field == "closed_heartbeat"), stamp
+        value, renewed=field == "closed_renewal", after_unsealed=field == "closed_heartbeat",
+        after_heavy_success=field == "closed_acceptance"), stamp
 
 
 def _failed_delivery_receipt(descriptor):
@@ -589,7 +590,8 @@ def _fifty_seventh_retired_catalogues(descriptor, receipt):
             require(entry["name"] not in extended[kind], "continuation-c60-terminal-entry-replay")
             extended[kind][entry["name"]] = entry["inventory_sha256"]
         require(extended == retirement["catalogues"], "continuation-c60-terminal-catalogues")
-    for field in ("closed_vm", "closed_renewal", "unsealed_intake", "closed_heartbeat", "successful_heavy"):
+    for field in ("closed_vm", "closed_renewal", "unsealed_intake", "closed_heartbeat", "successful_heavy",
+                  "closed_acceptance"):
         if field not in descriptor:
             continue
         if field == "unsealed_intake":
@@ -1207,7 +1209,7 @@ def _continuation_origin_observations(bootstrap, qualified):
             )
         # The newest withdrawal owns the retained common host gate. Each
         # older lease still has its original archive and absence verified.
-        for field in ("successful_heavy", "closed_heartbeat", "closed_renewal", "closed_vm"):
+        for field in ("closed_acceptance", "successful_heavy", "closed_heartbeat", "closed_renewal", "closed_vm"):
             if field not in descriptor:
                 continue
             closed, _ = _c60_closed_vm_receipt(descriptor, field)
@@ -1592,11 +1594,19 @@ def _revalidate_closed_vm(retirement, previous, successor_bank, successor, *,
     elif latest_closed is not None:
         renewed = "previous_closed_vm_sha256" in latest_closed
         after_unsealed = "previous_unsealed_intake_sha256" in latest_closed
-        operating_cells.validate_c60_closed_vm(latest_closed, renewed=renewed, after_unsealed=after_unsealed)
+        after_heavy_success = "previous_successful_heavy_sha256" in latest_closed
+        operating_cells.validate_c60_closed_vm(latest_closed, renewed=renewed, after_unsealed=after_unsealed,
+                                              after_heavy_success=after_heavy_success)
         require(native_cleanup and previous["schema"] == 57 and retirement == latest_closed["retirement"],
                 "continuation-c60-closed-vm-history")
         generation, reusable = 57, constants.FIFTY_SEVENTH_SUCCESSOR_REUSABLE
-        if after_unsealed:
+        if after_heavy_success:
+            bootstrap_sha = constants.C60_ACCEPTANCE_CLOSED_BOOTSTRAP
+            source, run_id, job = (constants.C60_ACCEPTANCE_CLOSED_MAIN, constants.C60_ACCEPTANCE_CLOSED_RUN,
+                                   constants.C60_ACCEPTANCE_CLOSED_CHECKS[0])
+            lease_id, archive_sha, native_terminal_sha = (constants.C60_ACCEPTANCE_CLOSED_LEASE,
+                constants.C60_ACCEPTANCE_CLOSED_ARCHIVE, constants.C60_ACCEPTANCE_CLOSED_TERMINAL)
+        elif after_unsealed:
             bootstrap_sha = constants.C60_HEARTBEAT_BOOTSTRAP
             source, run_id, job = (
                 constants.C60_HEARTBEAT_MAIN, constants.C60_HEARTBEAT_RUN, constants.C60_HEARTBEAT_CHECKS[0])
@@ -4455,6 +4465,10 @@ def _continuation_native_histories(get, descriptor, receipt, *, allow_resume=Non
             success, _ = _c60_closed_vm_receipt(descriptor, "successful_heavy")
             families.append((_continuation_c60_successful_heavy_native, {}, success["native"],
                              "continuation-c60-successful-heavy-native-drift"))
+        if "closed_acceptance" in descriptor:
+            failed, _ = _c60_closed_vm_receipt(descriptor, "closed_acceptance")
+            families.append((_continuation_c60_closed_acceptance_native, {}, failed["native"],
+                             "continuation-c60-closed-acceptance-native-drift"))
     retry_lock = threading.Lock()
     retry_workers = {}
     retry_total = 0
@@ -6168,3 +6182,9 @@ def _continuation_c60_heartbeat_native(get):
 def _continuation_c60_successful_heavy_native(get):
     return _terminal_family(get, operating_cells.C60_HEAVY_SUCCESS_RUN, operating_cells.C60_HEAVY_SUCCESS_CHECKS,
                             operating_cells.c60_successful_heavy_native_projection)
+
+
+def _continuation_c60_closed_acceptance_native(get):
+    return _terminal_family(get, operating_cells.C60_ACCEPTANCE_CLOSED_RUN,
+                            operating_cells.C60_ACCEPTANCE_CLOSED_CHECKS,
+                            operating_cells.c60_closed_acceptance_native_projection)

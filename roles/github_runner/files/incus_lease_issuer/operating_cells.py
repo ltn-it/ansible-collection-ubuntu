@@ -5394,6 +5394,17 @@ C60_HEAVY_SUCCESS_TERMINAL = "a863f5319249f917012f7bc5f18602d70d2e3ee683d81685b2
 C60_HEAVY_SUCCESS_PROOF = "d72843217fd1768da86911129b2191f473e9e4d117a67f41f53e4f5c0f341456"
 C60_HEAVY_SUCCESS_WORKFLOW = "d62da0216e091f0a8eb00fd48f892052f46b9436a94230c080e7d03fa3e3a576"
 C60_HEAVY_SUCCESS_REASON = "terminal-original-push-after-verified-heavy-success"
+C60_ACCEPTANCE_CLOSED_MAIN = "9ec7a19bd385884a6687a2da5ec7edc3c52ece09"
+C60_ACCEPTANCE_CLOSED_RUN = 49286521198
+C60_ACCEPTANCE_CLOSED_CHECKS = (151649838925, 151666430174)
+C60_ACCEPTANCE_CLOSED_BOOTSTRAP = "c887206665b28299834d854bd5354e0392873f926283fcec9646e9b17d809fb2"
+C60_ACCEPTANCE_CLOSED_LEASE = "20064263459f1bc00895fe9f812caf76"
+C60_ACCEPTANCE_CLOSED_GRAPH = "0d558380c4b05dd72f5cabf142e70d0b210c483aebc05ebf555dead5c5a83120"
+C60_ACCEPTANCE_CLOSED_TERMINAL = "620ea960417fd0b9c262f9724cca957a5334a83f463d9614cb7cfa7c10a7fc4a"
+C60_ACCEPTANCE_CLOSED_ARCHIVE = "fecc6cf55cf3c41b51d1dbad02f056e7f83711e857f6c8442719dc11c546aeb9"
+C60_ACCEPTANCE_CLOSED_PROOF = "73a4994a77b4be18938718241ebd8e4edb0cbfb9361013f5855754a328a7cde7"
+C60_ACCEPTANCE_RETRY_WORKFLOW = "eef81a6584b70b9259454b4840823ac1a136bf908a5b338fff027172755a5483"
+C60_ACCEPTANCE_CLOSED_REASON = "terminal-original-push-after-closed-acceptance-failure"
 
 
 def c60_tiny_failure_native_projection(run, inventory, checks):
@@ -5467,6 +5478,7 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
     unsealed_intake = closed_renewal and "unsealed_intake" in value
     closed_heartbeat = unsealed_intake and "closed_heartbeat" in value
     successful_heavy = closed_heartbeat and "successful_heavy" in value
+    closed_acceptance = successful_heavy and "closed_acceptance" in value
     if followup:
         fields.add("failed_delivery")
     if before_intake:
@@ -5481,6 +5493,8 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         fields.add("closed_heartbeat")
     if successful_heavy:
         fields.add("successful_heavy")
+    if closed_acceptance:
+        fields.add("closed_acceptance")
     engine_policy._keys(value, fields)
     ref = engine_policy._keys(value["qualification"], {"path", "sha256"})
     engine_policy._path(ref["path"])
@@ -5493,6 +5507,8 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         reason = C60_UNSEALED_REASON
     if successful_heavy:
         reason = C60_HEAVY_SUCCESS_REASON
+    if closed_acceptance:
+        reason = C60_ACCEPTANCE_CLOSED_REASON
     require(type(value["schema"]) is int and value["schema"] == 57
             and value["reason"] == reason
             and ref["sha256"] == FIFTY_SEVENTH_QUALIFICATION,
@@ -5525,6 +5541,10 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         success = engine_policy._keys(value["successful_heavy"], {"path", "sha256"})
         engine_policy._path(success["path"])
         require(success["sha256"] == C60_HEAVY_SUCCESS_PROOF, "continuation-c60-successful-heavy-proof")
+    if closed_acceptance:
+        failed = engine_policy._keys(value["closed_acceptance"], {"path", "sha256"})
+        engine_policy._path(failed["path"])
+        require(failed["sha256"] == C60_ACCEPTANCE_CLOSED_PROOF, "continuation-c60-closed-acceptance-proof")
     successor = value["successor"]
     first_parent = C60_PRELEASE_MAIN if followup else FIFTY_SEVENTH_DELIVERY_MAIN
     previous_run = C60_PRELEASE_RUN if followup else FIFTY_SEVENTH_RUN
@@ -5550,6 +5570,9 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
     if successful_heavy:
         first_parent, previous_run, expected_workflow = (
             C60_HEAVY_SUCCESS_MAIN, C60_HEAVY_SUCCESS_RUN, C60_HEAVY_SUCCESS_WORKFLOW)
+    if closed_acceptance:
+        first_parent, previous_run, expected_workflow = (
+            C60_ACCEPTANCE_CLOSED_MAIN, C60_ACCEPTANCE_CLOSED_RUN, C60_ACCEPTANCE_RETRY_WORKFLOW)
     _validate_pinned_operating_successor(
         successor, workflow_sha256, reusable_sha,
         first_parent=first_parent,
@@ -5599,9 +5622,15 @@ def c60_before_intake_native_projection(run, inventory, checks):
     )
 
 
-def validate_c60_closed_vm(value, *, renewed=False, after_unsealed=False):
+def validate_c60_closed_vm(value, *, renewed=False, after_unsealed=False, after_heavy_success=False):
     """Bind a failed run's closed VM and original private archive."""
-    if after_unsealed:
+    reason = C60_CLOSED_REASON
+    if after_heavy_success:
+        previous = {"previous_successful_heavy_sha256": C60_HEAVY_SUCCESS_PROOF}
+        lease, terminal, proof, graph = (C60_ACCEPTANCE_CLOSED_LEASE, C60_ACCEPTANCE_CLOSED_TERMINAL,
+                                        C60_ACCEPTANCE_CLOSED_PROOF, C60_ACCEPTANCE_CLOSED_GRAPH)
+        reason = C60_ACCEPTANCE_CLOSED_REASON
+    elif after_unsealed:
         previous = {"previous_unsealed_intake_sha256": C60_UNSEALED_PROOF}
         lease, terminal, proof, graph = C60_HEARTBEAT_LEASE, C60_HEARTBEAT_TERMINAL, C60_HEARTBEAT_PROOF, C60_HEARTBEAT_GRAPH
     elif renewed:
@@ -5613,7 +5642,7 @@ def validate_c60_closed_vm(value, *, renewed=False, after_unsealed=False):
     engine_policy._keys(value, {"schema", "state", "native", "previous_qualification_sha256",
                                 "retirement", "catalogues", "private_archive", "lease_id",
                                 "native_terminal_sha256", "host_ifindex"} | previous.keys())
-    require(type(value["schema"]) is int and value["schema"] == 1 and value["state"] == C60_CLOSED_REASON
+    require(type(value["schema"]) is int and value["schema"] == 1 and value["state"] == reason
             and value["previous_qualification_sha256"] == FIFTY_SEVENTH_QUALIFICATION
             and all(value[key] == expected for key, expected in previous.items())
             and value["lease_id"] == lease and value["native_terminal_sha256"] == terminal
@@ -5640,6 +5669,13 @@ def c60_heartbeat_native_projection(run, inventory, checks):
     return _terminal_native_projection(
         run, inventory, checks, FIFTY_SEVENTH_SUCCESSOR_REUSABLE,
         C60_HEARTBEAT_GRAPH, C60_HEARTBEAT_CHECKS, C60_HEARTBEAT_MAIN,
+    )
+
+
+def c60_closed_acceptance_native_projection(run, inventory, checks):
+    return _terminal_native_projection(
+        run, inventory, checks, FIFTY_SEVENTH_SUCCESSOR_REUSABLE,
+        C60_ACCEPTANCE_CLOSED_GRAPH, C60_ACCEPTANCE_CLOSED_CHECKS, C60_ACCEPTANCE_CLOSED_MAIN,
     )
 
 

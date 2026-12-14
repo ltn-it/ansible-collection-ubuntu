@@ -6,6 +6,7 @@ custody or dispatcher qualification. No host tests or external services.
 """
 from dataclasses import replace
 from contextlib import contextmanager, nullcontext, ExitStack
+import fcntl
 import hashlib
 import json
 import os
@@ -289,6 +290,36 @@ class RootRefreshTests(unittest.TestCase):
         with self.kernel(), self.assertRaises(refresh.RefreshDenied):
             self.invoke()
         self.assertEqual(self.store.read(self.lease), before)
+
+    def test_published_context_outcome_waits_for_a_brief_ledger_reader(self):
+        self.running_fixture()
+        original_publish = context_publisher.RootContextPublisher.publish
+        original_retry = ledger._ShortLockWait.retry
+        readers = []
+        attempts = []
+
+        def publish_with_reader(instance, *args, **kwargs):
+            receipt = original_publish(instance, *args, **kwargs)
+            descriptor = os.open(self.store.path / "lock", os.O_RDONLY)
+            self.addCleanup(os.close, descriptor)
+            fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            readers.append(descriptor)
+            return receipt
+
+        def release_reader(wait, error):
+            attempts.append(error.args)
+            fcntl.flock(readers[0], fcntl.LOCK_UN)
+            return original_retry(wait, error)
+
+        with mock.patch.object(context_publisher.RootContextPublisher, "publish", publish_with_reader), \
+                mock.patch.object(ledger._ShortLockWait, "retry", release_reader), self.kernel():
+            result = self.invoke()
+        self.assertEqual(attempts, [("ledger-busy",)])
+        self.assertEqual(len(readers), 1)
+        self.assertEqual([row["state"] for row in self.effects("context-refresh")], ["verified"])
+        self.assertEqual([row["state"] for row in self.effects("fence-renew")], ["verified", "verified"])
+        self.assertEqual(result.binding_sha256, hashlib.sha256((self.context / "binding.json").read_bytes()).hexdigest())
+        self.assertEqual(len(self.nft_calls), 1)
 
     def test_changed_root_tls_bytes_cannot_be_resigned_as_a_fresh_context(self):
         path = self.context / "client.key"

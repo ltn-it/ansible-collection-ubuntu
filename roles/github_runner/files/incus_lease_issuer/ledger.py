@@ -1523,9 +1523,9 @@ class Ledger:
         }
         require(not (blockers.get(operation, set()) & live), "effect-dependent-resource")
 
-    def _outcome(self, identifier, effect_id, outcome, evidence_sha256, *, reconcile):
+    def _outcome(self, identifier, effect_id, outcome, evidence_sha256, *, reconcile, lock_wait=None):
         require(type(evidence_sha256) is str and HEX.fullmatch(evidence_sha256), "invalid-effect-evidence")
-        with self._transaction() as state:
+        with self._transaction(lock_wait=lock_wait) as state:
             lease = self._lease(state, identifier)
             require(lease["state"] != "closed", "lease-closed")
             effect = lease["effects"].get(effect_id)
@@ -1539,8 +1539,8 @@ class Ledger:
             if reconcile:
                 effect["reconciled"] = True
 
-    def record(self, identifier, effect_id, outcome, *, evidence_sha256):
-        self._outcome(identifier, effect_id, outcome, evidence_sha256, reconcile=False)
+    def record(self, identifier, effect_id, outcome, *, evidence_sha256, lock_wait=None):
+        self._outcome(identifier, effect_id, outcome, evidence_sha256, reconcile=False, lock_wait=lock_wait)
 
     def bind_certificate_scope(self, identifier, effect_id, *, initial_fingerprint, certificate_name,
                                project, baseline_inventory_sha256, authorizer_profile):

@@ -1,0 +1,5 @@
+---
+bugfixes:
+  - Allow a brief ledger reader to finish before recording an already verified
+    Incus heartbeat context publication. Preserve the existing authorization
+    deadline and require the recorded outcome before renewing network access.
