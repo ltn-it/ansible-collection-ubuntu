@@ -923,11 +923,15 @@ def _partial_custody_record(value, record, policy):
                         for key in ("archive_sha256", "inventory_sha256", "original_sha256"))
                 and type(evidence["observed_at"]) is int
                 and record["native_terminal"]["observed_at"] <= evidence["observed_at"]
-                and value["retain_until"] == evidence["observed_at"]
-                and not fence_binding and not revoke
-                and all(row["operation"] in startup_retirement.PRE_AUTHORITY_CREATORS
-                        for row in record["effects"].values() if row["operation"] in ledger.PROVISIONING),
+                and value["retain_until"] == evidence["observed_at"],
                 "partial-custody-pre-vm-binding")
+        if fence_binding and ledger.G06_NO_WAIT_MARKER in policy:
+            startup_retirement.published_pre_engine_failure(record)
+        else:
+            require(not fence_binding and not revoke
+                    and all(row["operation"] in startup_retirement.PRE_AUTHORITY_CREATORS
+                            for row in record["effects"].values() if row["operation"] in ledger.PROVISIONING),
+                    "partial-custody-pre-vm-binding")
     else:
         require(value["retain_until"] == value["terminal_at"] + policy["retention_seconds"],
                 "partial-custody-retention")

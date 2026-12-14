@@ -1349,6 +1349,37 @@ class IncusLedgerTests(unittest.TestCase):
             effect = store.begin(lease, "engine-start", targets["engine-start"])
             self.assertEqual(store.read(lease)["effects"][effect]["state"], "intent")
 
+    def test_engine_start_shares_preflight_reads_and_waits_only_before_intent(self):
+        with self.open() as store, (self.path / "lock").open("rb") as watchdog:
+            lease, _, _, _ = self.prepare(store)
+            targets = self.provision(store, lease, through="fence-create")
+            published = store.begin(lease, "context-publish", targets["context-publish"])
+            store.record(lease, published, "verified", evidence_sha256=EVIDENCE)
+            renewal = store.begin(lease, "fence-renew", targets["fence-renew"])
+            store.bind_fence_authorization(lease, renewal, **self.fence_authorization(store, lease))
+            store.record(lease, renewal, "verified", evidence_sha256=EVIDENCE)
+            before = store.read(lease)
+
+            fcntl.flock(watchdog, fcntl.LOCK_SH)
+            store.require_exclusive_preparation(lease)
+            with self.assertRaisesRegex(Denied, "ledger-busy"):
+                store.begin_engine_start(lease)
+            self.assertEqual(store.read(lease), before)
+
+            retry = ledger._ShortLockWait.retry
+            def release_reader(wait, error):
+                fcntl.flock(watchdog, fcntl.LOCK_UN)
+                return retry(wait, error)
+
+            with mock.patch.object(ledger._ShortLockWait, "retry", autospec=True,
+                                   side_effect=release_reader) as waited:
+                effect = store.begin_engine_start(lease)
+            waited.assert_called_once()
+            self.assertEqual(store.read(lease)["effects"][effect]["state"], "intent")
+            self.assertEqual(store.read(lease)["effects"][effect]["target"], targets["engine-start"])
+            with self.assertRaisesRegex(Denied, "effect-unresolved"):
+                store.begin_engine_start(lease)
+
     def test_first_owned_disable_can_withdraw_during_unknown_engine_and_never_resolve_or_retry_it(self):
         with self.open() as store:
             lease, _, _, _ = self.prepare(store)

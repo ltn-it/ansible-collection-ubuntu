@@ -366,7 +366,9 @@ def _closed_partial_evidence(registry, selector, store, lease, record, config):
     locator = finalization.RootFinalizer._pre_vm_archive(store, lease, record)
     require(locator is not None, "g06-fixed-closure-partial-archive")
     directory, archive_digest = locator
-    resources = startup_retirement.observe_before_context(owner, store, config, closed=True)
+    observe = (startup_retirement.observe_published_without_engine if "fence-create" in owner.creators
+               else startup_retirement.observe_before_context)
+    resources = observe(owner, store, config, closed=True)
     bound = record["partial_preparation_custody"]["pre_vm_retirement"]
     require(startup_retirement.readback_confirmed(directory, lease, record, bound, resources=resources),
             "g06-fixed-closure-partial-readback")

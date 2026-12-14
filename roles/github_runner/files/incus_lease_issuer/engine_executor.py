@@ -1057,7 +1057,7 @@ def _start_locked(session, registry, selector, store, lease_id, receipt):
         with _preflight(config, prepared, store, manifest) as storage_view:
             _bound(config, registry, selector, store, lease_id, receipt)
             _start_budget(prepared, manifest)
-            effect = store.begin(lease_id, "engine-start", "engine:lit-lease-" + lease_id)
+            effect = store.begin_engine_start(lease_id)
             _idmapped_preflight(prepared, manifest)
             # Probing never extends authorization; reauthenticate current
             # signed bytes, policy, native assignment and deadline afterward.
@@ -1069,13 +1069,14 @@ def _start_locked(session, registry, selector, store, lease_id, receipt):
             return _spawn(prepared, manifest, store, effect, storage_view=storage_view)
     except EngineUnknown:
         raise
-    except Exception:
+    except Exception as error:
         if effect is not None:
             try:
                 store.record(lease_id, effect, "unknown", evidence_sha256=ledger.digest({"stage": "engine-prestart-probe"}))
             except Exception:
                 pass
             raise EngineUnknown("engine-prestart-unknown") from None
+        identity._diagnostic_failed("engine-prestart", error)
         raise Denied("engine-start-denied") from None
 
 
