@@ -172,6 +172,10 @@ def load_bootstrap(path, expected_sha256, *, heartbeat=False):
     runtime_rpc._capacity_policy(value["capacity"])
     cells = value["cells"]
     require(type(cells) is dict and 0 < len(cells) <= 256, "bootstrap-cells")
+    if type(continuation) is dict and "successful_heavy" in continuation:
+        require(set(cells) == {policy_registry.profile_selector(
+            "application_acceptance", "keycloak-application-acceptance", "ubuntu-24.04")},
+            "bootstrap-c60-application-acceptance-selector")
     names = set()
     for name, template in cells.items():
         require(type(name) is str and policy_registry.SELECTOR.fullmatch(name), "bootstrap-selector")
@@ -274,7 +278,7 @@ def _controls(bootstrap):
             unsealed, unsealed_stamp = _c60_unsealed_intake_receipt(qualified[0])
             controls["operating_continuation"].update(
                 unsealed_intake_sha256=ledger.digest(unsealed), unsealed_intake_file_stamp=list(unsealed_stamp))
-        for field in ("closed_vm", "closed_renewal", "closed_heartbeat"):
+        for field in ("closed_vm", "closed_renewal", "closed_heartbeat", "successful_heavy"):
             if field in qualified[0]:
                 closed, closed_stamp = _c60_closed_vm_receipt(qualified[0], field)
                 controls["operating_continuation"].update({f"{field}_sha256": ledger.digest(closed),
@@ -333,7 +337,7 @@ def _continuation_receipt(value):
             _failed_delivery_receipt(descriptor)
         if "pre_intake" in descriptor:
             _c60_before_intake_receipt(descriptor)
-        for field in ("closed_vm", "closed_renewal", "closed_heartbeat"):
+        for field in ("closed_vm", "closed_renewal", "closed_heartbeat", "successful_heavy"):
             if field in descriptor:
                 _c60_closed_vm_receipt(descriptor, field)
         if "unsealed_intake" in descriptor:
@@ -480,6 +484,8 @@ def _c60_closed_vm_receipt(descriptor, field="closed_vm"):
     require(proof.sha256 == reference["sha256"], "continuation-c60-closed-vm-drift")
     value = identity.decode_json(raw)
     require(raw == ledger.canonical(value), "continuation-c60-closed-vm-canonical")
+    if field == "successful_heavy":
+        return operating_cells.validate_c60_successful_heavy(value), stamp
     return operating_cells.validate_c60_closed_vm(
         value, renewed=field == "closed_renewal", after_unsealed=field == "closed_heartbeat"), stamp
 
@@ -583,7 +589,7 @@ def _fifty_seventh_retired_catalogues(descriptor, receipt):
             require(entry["name"] not in extended[kind], "continuation-c60-terminal-entry-replay")
             extended[kind][entry["name"]] = entry["inventory_sha256"]
         require(extended == retirement["catalogues"], "continuation-c60-terminal-catalogues")
-    for field in ("closed_vm", "closed_renewal", "unsealed_intake", "closed_heartbeat"):
+    for field in ("closed_vm", "closed_renewal", "unsealed_intake", "closed_heartbeat", "successful_heavy"):
         if field not in descriptor:
             continue
         if field == "unsealed_intake":
@@ -1201,13 +1207,14 @@ def _continuation_origin_observations(bootstrap, qualified):
             )
         # The newest withdrawal owns the retained common host gate. Each
         # older lease still has its original archive and absence verified.
-        for field in ("closed_heartbeat", "closed_renewal", "closed_vm"):
+        for field in ("successful_heavy", "closed_heartbeat", "closed_renewal", "closed_vm"):
             if field not in descriptor:
                 continue
             closed, _ = _c60_closed_vm_receipt(descriptor, field)
+            success_mode = {"successful": True} if field == "successful_heavy" else {}
             current_successor = _revalidate_closed_vm(
                 closed["retirement"], receipt, bootstrap.value["ledger_path"], current_successor or raw_successor,
-                native_cleanup=True, latest_closed=closed,
+                native_cleanup=True, latest_closed=closed, **success_mode,
             )
         if "unsealed_intake" in descriptor:
             unsealed, _ = _c60_unsealed_intake_receipt(descriptor)
@@ -1567,12 +1574,22 @@ def _require_continuation_bank(path, successor):
                 "continuation-original-or-unknown-lease")
 
 
-def _revalidate_closed_vm(retirement, previous, successor_bank, successor, *, native_cleanup, latest_closed=None):
-    """Authenticate an exact closed failure and its continuing scope absence."""
+def _revalidate_closed_vm(retirement, previous, successor_bank, successor, *,
+                          native_cleanup, latest_closed=None, successful=False):
+    """Authenticate the exact original terminal record and continuing scope absence."""
     from . import cleanup_storage, engine_executor, incus_admin, incus_mutation, network_fence, startup_retirement
 
     constants = operating_cells
-    if latest_closed is not None:
+    if successful:
+        operating_cells.validate_c60_successful_heavy(latest_closed)
+        require(native_cleanup and previous["schema"] == 57 and retirement == latest_closed["retirement"],
+                "continuation-c60-successful-heavy-history")
+        generation, reusable = 57, constants.FIFTY_SEVENTH_SUCCESSOR_REUSABLE
+        bootstrap_sha = constants.C60_HEAVY_SUCCESS_BOOTSTRAP
+        source, run_id, job = (constants.C60_HEAVY_SUCCESS_MAIN, constants.C60_HEAVY_SUCCESS_RUN,
+                               constants.C60_HEAVY_SUCCESS_CHECKS[0])
+        lease_id, native_terminal_sha = constants.C60_HEAVY_SUCCESS_LEASE, constants.C60_HEAVY_SUCCESS_TERMINAL
+    elif latest_closed is not None:
         renewed = "previous_closed_vm_sha256" in latest_closed
         after_unsealed = "previous_unsealed_intake_sha256" in latest_closed
         operating_cells.validate_c60_closed_vm(latest_closed, renewed=renewed, after_unsealed=after_unsealed)
@@ -1705,8 +1722,25 @@ def _revalidate_closed_vm(retirement, previous, successor_bank, successor, *, na
         record = store.read(lease_id)
         terminal = record["native_terminal"]
         require(ledger.digest(record) == retirement["closed_record_sha256"] and record["state"] == "closed"
-                and record["owned_instance"]["uuid"] == record["custody"]["instance_uuid"]
-                and terminal["conclusion"] == "failure", "continuation-closed-vm-record")
+                and terminal["conclusion"] == ("success" if successful else "failure"),
+                "continuation-closed-vm-record")
+        if successful:
+            from . import operating_custody, signed_context
+
+            envelope = latest_closed["final_receipt"]
+            require(record.get("custody") is None
+                    and record["upload_verification"]["state"] == record["upload_transport"]["state"] == "verified",
+                    "continuation-c60-successful-heavy-upload")
+            payload = operating_custody.final_receipt_payload(
+                registry, selector, store, lease_id, config.signing_public_key.hex(),
+                issued_at=envelope["receipt"]["issued_at"])
+            signed_context.verify_final_receipt(envelope, payload, config.signing_public_key)
+            require((payload["profile"], payload["scenario"], payload["target"])
+                    == ("heavy", "keycloak-heavy", "ubuntu-24.04"),
+                    "continuation-c60-successful-heavy-profile")
+        else:
+            require(record["owned_instance"]["uuid"] == record["custody"]["instance_uuid"],
+                    "continuation-closed-vm-record")
         if closure is None:
             policy = store.read_policy(record["policy_sha256"])
             require(ledger.digest(terminal) == native_terminal_sha
@@ -1725,7 +1759,8 @@ def _revalidate_closed_vm(retirement, previous, successor_bank, successor, *, na
         if latest_closed is not None:
             require(stamp[:2] == (bank["state_file_device"], bank["state_file_inode"])
                     and terminal["check_run_id"] == job and terminal["controller_sha"] == reusable
-                    and not {"capture_receipt_sha256", "upload_verification", "uploaded_evidence", "upload_transport"} & record.keys(),
+                    and (successful or not {"capture_receipt_sha256", "upload_verification",
+                                             "uploaded_evidence", "upload_transport"} & record.keys()),
                     "continuation-c60-closed-vm-terminal")
             (creator,) = [row for row in record["effects"].values()
                           if row["operation"] == "fence-create" and row["state"] == "verified"]
@@ -1736,16 +1771,17 @@ def _revalidate_closed_vm(retirement, previous, successor_bank, successor, *, na
                     canonical_record=ledger.canonical(record), source_identity=(run_id, source, reusable),
                     lease_id=lease_id, host_ifindex=ifindex))
         owner = cell_contract.owned_cell_for_cleanup(registry, selector, store, lease_id)
-        archive = startup_retirement._post_engine_archive_path(owner)
-        if latest_closed is not None:
-            require(str(archive) == latest_closed["private_archive"]["path"], "continuation-c60-closed-vm-archive-path")
-        with startup_retirement._post_engine_evidence_quota(config, archive):
-            _, raw, _ = installation._file(str(archive / "manifest.json"), 32768, private=True, keep=True)
-            manifest = identity.decode_json(raw)
-            kind = "custody-failure" if native_cleanup else "post-engine-failure"
-            require(manifest["lease_id"] == lease_id and manifest["kind"] == kind,
-                    "continuation-closed-vm-archive-binding")
-            startup_retirement._verify_post_engine_archive(archive, manifest, archive_sha)
+        if not successful:
+            archive = startup_retirement._post_engine_archive_path(owner)
+            if latest_closed is not None:
+                require(str(archive) == latest_closed["private_archive"]["path"], "continuation-c60-closed-vm-archive-path")
+            with startup_retirement._post_engine_evidence_quota(config, archive):
+                _, raw, _ = installation._file(str(archive / "manifest.json"), 32768, private=True, keep=True)
+                manifest = identity.decode_json(raw)
+                kind = "custody-failure" if native_cleanup else "post-engine-failure"
+                require(manifest["lease_id"] == lease_id and manifest["kind"] == kind,
+                        "continuation-closed-vm-archive-binding")
+                startup_retirement._verify_post_engine_archive(archive, manifest, archive_sha)
         target = owner.incus
         certificate = owner.creator_targets["certificate-create"].removeprefix("certificate:")
         admin = incus_admin.RootIncusAdmin(incus_admin.AdminTarget(config.incus_socket_path, target["project"],
@@ -4415,6 +4451,10 @@ def _continuation_native_histories(get, descriptor, receipt, *, allow_resume=Non
             failed, _ = _c60_closed_vm_receipt(descriptor, "closed_heartbeat")
             families.append((_continuation_c60_heartbeat_native, {}, failed["native"],
                              "continuation-c60-closed-heartbeat-native-drift"))
+        if "successful_heavy" in descriptor:
+            success, _ = _c60_closed_vm_receipt(descriptor, "successful_heavy")
+            families.append((_continuation_c60_successful_heavy_native, {}, success["native"],
+                             "continuation-c60-successful-heavy-native-drift"))
     retry_lock = threading.Lock()
     retry_workers = {}
     retry_total = 0
@@ -6123,3 +6163,8 @@ def _continuation_c60_unsealed_native(get):
 def _continuation_c60_heartbeat_native(get):
     return _terminal_family(get, operating_cells.C60_HEARTBEAT_RUN, operating_cells.C60_HEARTBEAT_CHECKS,
                             operating_cells.c60_heartbeat_native_projection)
+
+
+def _continuation_c60_successful_heavy_native(get):
+    return _terminal_family(get, operating_cells.C60_HEAVY_SUCCESS_RUN, operating_cells.C60_HEAVY_SUCCESS_CHECKS,
+                            operating_cells.c60_successful_heavy_native_projection)

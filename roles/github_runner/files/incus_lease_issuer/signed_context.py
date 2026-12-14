@@ -294,6 +294,25 @@ class RootSigner:
         return payload, key.sign(runner01_admission.CLOSURE_DOMAIN + payload)
 
 
+def verify_final_receipt(envelope, expected, pinned_public_key):
+    """Verify a historical final receipt against its original closed Root ledger."""
+    require(type(envelope) is dict and set(envelope) == {"schema", "receipt", "signature"}
+            and type(envelope["schema"]) is int and envelope["schema"] == 1
+            and envelope["receipt"] == expected, "final-receipt-payload")
+    token = envelope["signature"]
+    require(type(token) is str and 0 < len(token) <= 16384 and token.count(".") == 2,
+            "final-receipt-token")
+    header, payload, signature = token.split(".")
+    expected_header = {"alg": "EdDSA", "typ": "lit-incus-final-quality+jwt",
+                       "kid": hashlib.sha256(pinned_public_key).hexdigest()}
+    require(header == _base(ledger.canonical(expected_header))
+            and payload == _base(ledger.canonical(expected)), "final-receipt-binding")
+    try:
+        _public(pinned_public_key).verify(identity.unbase(signature), (header + "." + payload).encode("ascii"))
+    except InvalidSignature:
+        raise Denied("final-receipt-signature") from None
+
+
 def _decode_signed(token, pinned_public_key):
     require(type(token) is str and 0 < len(token) <= 16384, "context-token-size")
     pieces = token.split(".")
