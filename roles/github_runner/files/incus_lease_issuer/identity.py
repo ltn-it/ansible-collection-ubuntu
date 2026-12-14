@@ -61,7 +61,8 @@ _DIAGNOSTIC_STAGES = frozenset({
     "observer-native", "runtime-selected", "continuation-origin",
     "continuation-origin-c12", "continuation-origin-c11", "continuation-origin-c10",
     "continuation-origin-c9", "continuation-commit",
-    "namespace-census", "collector-finish", "fence-create", "host-api-grant", "engine-spawn", "runtime-native-heartbeat",
+    "namespace-census", "collector-finish", "fence-create", "host-api-grant", "engine-prestart",
+    "engine-spawn", "runtime-native-heartbeat",
     "runtime-native-heartbeat-finish", "runtime-native-heartbeat-consume", "runtime-heartbeat-refresh",
     "runtime-ledger-open", "runtime-challenge-issue",
 })
@@ -133,6 +134,8 @@ _DIAGNOSTIC_REASONS = frozenset({
     "runtime-heartbeat-challenge-expired",
     "runtime-previous-authorization-expired", "refresh-native-worker", "challenge-replay-or-worker",
     "expired-admission", "lease-not-active",
+    "engine-start-budget-expired", "engine-other-pilot-lease-active", "fence-kernel-budget-expired",
+    "fence-kernel-allow-absent", "fence-authorization-unverified",
     "engine-cidfile", "engine-container-inspect", "engine-container-not-owned",
     "engine-supervisor-exited-before-tracking", "engine-capture-limit-before-tracking", "engine-tracking-timeout",
 })

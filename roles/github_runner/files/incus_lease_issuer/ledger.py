@@ -1360,9 +1360,15 @@ class Ledger:
                     for key, lease in state["leases"].items()), "engine-other-pilot-lease-active")
 
     def require_exclusive_preparation(self, identifier):
-        with self._transaction() as state:
+        with self._transaction(read_only=True) as state:
             self._lease(state, identifier)
             self._require_exclusive_preparation(state, identifier)
+
+    def begin_engine_start(self, identifier):
+        """Commit one start intent after a bounded wait at lock entry."""
+        with self._transaction(lock_wait=_ShortLockWait()) as state:
+            self._require_exclusive_preparation(state, identifier)
+            return self._begin(state, identifier, "engine-start", "engine:lit-lease-" + identifier)
 
     def begin(self, identifier, operation, target):
         """Persist ONE intent before a Root executor acts; never run or retry it.

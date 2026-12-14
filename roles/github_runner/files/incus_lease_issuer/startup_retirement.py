@@ -25,6 +25,7 @@ MAX_ARCHIVE_MEMBER = 8 * 1024 * 1024
 PRE_AUTHORITY_CREATORS = frozenset({"network-create", "project-create", "profile-configure"})
 PRE_AUTHORITY_STAGES = frozenset({"project-create", "profile-configure", "bridge-readback", "context-materialize"})
 START_BOUNDARY = "root-journal-before-vm-authority"
+PUBLISHED_START_BOUNDARY = "root-journal-after-withdrawal-without-engine-intent"
 
 
 def business_policy(original):
@@ -161,11 +162,11 @@ def archived_original(directory, manifest_sha256, record):
                                               MAX_ARCHIVE_MEMBER, private=True, keep=True)
         require(member.sha256 == manifest[name] and member.size > 0, "startup-retirement-archive-member")
         contents[name] = data
+    original = identity.decode_json(contents["original"])
     bound = record.get("partial_preparation_custody", {}).get("pre_vm_retirement")
     if bound is None:
         require(contents["original"] == ledger.canonical(record), "startup-retirement-archived-original-drift")
     else:
-        original = identity.decode_json(contents["original"])
         require(manifest["original"] == bound["original_sha256"] and manifest["inventory"] == bound["inventory_sha256"]
                 and manifest_sha256 == bound["archive_sha256"]
                 and type(original) is dict and contents["original"] == ledger.canonical(original)
@@ -173,6 +174,10 @@ def archived_original(directory, manifest_sha256, record):
                                                                "native_terminal"))
                 and all(record["effects"].get(effect) == value for effect, value in original["effects"].items()),
                 "startup-retirement-armed-original-drift")
+    if any(row["operation"] == "context-publish" for row in original["effects"].values()):
+        require(contents["failure"] == ledger.canonical(published_pre_engine_failure(original))
+                and identity.decode_json(contents["inventory"])["boundary"] == PUBLISHED_START_BOUNDARY,
+                "startup-retirement-published-archive-boundary")
     require(contents["terminal"] == ledger.canonical(record["native_terminal"]),
             "startup-retirement-archived-terminal-drift")
     require(installation._file(manifest_path, 65536, private=True, keep=True) == (proof, raw, stamp),
@@ -182,6 +187,29 @@ def archived_original(directory, manifest_sha256, record):
 
 def pre_vm_archive_enabled(policy):
     return policy.get("startup_retirement") == POLICY or ledger.G06_NO_WAIT_MARKER in policy
+
+
+def published_pre_engine_failure(record):
+    """Bind the actual ended lease after withdrawal and before any start intent."""
+    from . import operating_custody
+
+    terminal = record["native_terminal"]
+    operating_custody._terminal_record(terminal, record)
+    effects = tuple(record["effects"].values())
+    operations = {effect["operation"] for effect in effects}
+    originals = {"context-publish", "engine-prepare", "slice-create", "fence-create", "fence-renew",
+                 "fence-disable", "certificate-revoke"}
+    require(terminal["conclusion"] in FAILURES
+            and record["state"] in {"prepared", "cancelled", "closed"}
+            and not {"owned_instance", "custody", "upload_verification", "uploaded_evidence"} & record.keys()
+            and originals <= operations
+            and "engine-start" not in operations
+            and all(effect["state"] == "verified" for effect in effects if effect["operation"] in originals),
+            "startup-retirement-published-without-engine")
+    fence = operating_custody._partial_fence_withdrawal(record)
+    require(len(fence) == 1, "startup-retirement-published-withdrawal")
+    return {"schema": 1, "boundary": PUBLISHED_START_BOUNDARY,
+            "native_terminal_sha256": ledger.digest(terminal), **fence}
 
 
 def pre_vm_cell_matches(policy, selector, profile, scenario, target):
@@ -282,6 +310,59 @@ def observe_before_context(owner, store, config, *, closed=False):
             "uncreated_worker_paths": paths}
 
 
+def observe_published_without_engine(owner, store, config, *, closed=False):
+    """Independently read the withdrawn, never-started lease before or after cleanup."""
+    from . import cell_contract, engine_executor, incus_admin, incus_mutation, kernel, network_fence
+
+    require(os.geteuid() == 0 and type(owner) is cell_contract.PartialPreparationOwner
+            and type(store) is ledger.Ledger and store.owner_uid == 0
+            and cell_contract.revalidate_partial_preparation(owner, store),
+            "startup-retirement-root-owner")
+    record = store.read(owner.lease_id)
+    policy = store.read_policy(record["policy_sha256"])
+    require(ledger.G06_NO_WAIT_MARKER in policy and policy["retention_seconds"] == 0
+            and (record["state"] == "closed") is closed
+            and all(effect["state"] == "verified" for effect in record["effects"].values()),
+            "startup-retirement-published-policy")
+    published_pre_engine_failure(record)
+    target = owner.incus
+    fingerprint = owner.creator_targets["certificate-create"].removeprefix("certificate:")
+    admin = incus_admin.RootIncusAdmin(incus_admin.AdminTarget(config.incus_socket_path,
+        target["project"], target["network"], "default", target["pool"], (fingerprint,)))
+    cleanup = incus_mutation.RootPartialPreparationCleanup(admin, owner, store)
+    require(cleanup.certificates_absent(), "startup-retirement-live-credential")
+    worker = ledger.Worker(**record["worker"])
+    resources = {"fence": network_fence.verify_disabled(owner, store, worker, config)}
+    for kind in ("project", "bridge"):
+        resources[kind] = cleanup.readback(kind)
+        expected = "absent_observed" if closed else "required_fields_match"
+        require(resources[kind]["state"] == expected, "startup-retirement-published-resource")
+    if closed:
+        engine_executor._slice_inactive(owner.lease_id)
+        descriptor = identity.decode_json(owner.engine_descriptor_bytes)
+        paths = (owner.engine_descriptor_path, descriptor["context_path"], descriptor["output_path"],
+                 descriptor["engine"]["storage_root"], descriptor["engine"]["runroot"])
+        require(not any(os.path.lexists(path) for path in paths)
+                and all(type(row.get("project")) is str and row["project"] != target["project"]
+                        for row in admin.pool_volumes()), "startup-retirement-published-resources-live")
+        resources["absent_paths"] = list(paths)
+    else:
+        resources["quiet"] = cleanup.quiet_project()
+        creator = engine_executor._slice_creator(record)
+        value = creator["engine_slice"]
+        ledger._validate_slice(value, kernel.read_boot_id())
+        require(creator["evidence_sha256"] == ledger.digest(value), "startup-retirement-published-slice")
+        engine_executor._slice_active(owner.lease_id)
+        engine_executor._drained_cgroup(engine_executor._slice_name(owner.lease_id), value)
+        resources["drained_slice"] = value
+    require(cleanup.certificates_absent() and store.read(owner.lease_id) == record
+            and cell_contract.revalidate_partial_preparation(owner, store),
+            "startup-retirement-scope-drift")
+    return {"schema": 1, "boundary": PUBLISHED_START_BOUNDARY, "lease": owner.lease_id,
+            "creator_identity": owner.creators, "descriptor_sha256": owner.engine_descriptor_sha256,
+            "resources": resources}
+
+
 def private_archive_locator(store, lease_id):
     """Only a Root-provisioned immutable archive can opt a lease into the earlier lane."""
     require(type(lease_id) is str and ledger.ID.fullmatch(lease_id), "startup-retirement-lease")
@@ -354,8 +435,6 @@ def original_preparation_abort(store, lease_id, record):
 
 def publish_original_archive(store, lease_id, record, failure, inventory):
     """Make the validated original archive durable before publishing its locator."""
-    from . import generation_publisher
-
     terminal = record["native_terminal"]
     require(type(failure) is dict and set(failure) == {"schema", "native_terminal_sha256", "root_abort"}
             and type(failure["schema"]) is int and failure["schema"] == 1
@@ -363,13 +442,25 @@ def publish_original_archive(store, lease_id, record, failure, inventory):
             and failure["root_abort"] is not None
             and failure["root_abort"] == original_preparation_abort(store, lease_id, record),
             "startup-retirement-native-diagnostic")
+    return _publish_original_archive(store, lease_id, record, failure, inventory)
+
+
+def publish_published_archive(store, lease_id, record, inventory):
+    require(inventory["boundary"] == PUBLISHED_START_BOUNDARY and inventory["lease"] == lease_id,
+            "startup-retirement-published-archive-boundary")
+    return _publish_original_archive(store, lease_id, record, published_pre_engine_failure(record), inventory)
+
+
+def _publish_original_archive(store, lease_id, record, failure, inventory):
+    from . import generation_publisher
+
     require(store.read(lease_id) == record, "startup-retirement-original-drift")
     folder = Path(store.path).parent / "startup-retirement" / lease_id
     if not os.path.lexists(folder.parent):
         generation_publisher._mkdir(folder.parent)
     staged = folder.with_name("." + lease_id + "." + uuid.uuid4().hex)
     generation_publisher._mkdir(staged)
-    members = {"original": record, "terminal": terminal, "failure": failure, "inventory": inventory}
+    members = {"original": record, "terminal": record["native_terminal"], "failure": failure, "inventory": inventory}
     hashes = {name: generation_publisher._json(staged / (name + ".json"), value) for name, value in members.items()}
     require(store.read(lease_id) == record, "startup-retirement-original-drift")
     binding = generation_publisher._json(staged / "manifest.json", hashes)
