@@ -233,6 +233,76 @@ class RootRefreshTests(unittest.TestCase):
         self.assertEqual(host_grant["baseline_sha256"], hashlib.sha256(baseline.read_bytes()).hexdigest())
         self.assertEqual(len(self.host_sends), 2)  # One baseline, one actual paired grant.
 
+    def _run_with_renewal_contention(self, release, *, reader=True):
+        self.running_fixture()
+        before = self.store.read(self.lease)
+        original_begin = ledger.Ledger.begin
+        original_retry = ledger._ShortLockWait.retry
+        original_renew = network_fence.renew
+        lock = []
+        retries = []
+        begins = []
+        begin_errors = []
+
+        def lock_bank(mode):
+            fd = os.open(self.store.path / "lock", os.O_RDWR)
+            self.addCleanup(os.close, fd)
+            fcntl.flock(fd, mode | fcntl.LOCK_NB)
+            lock.append(fd)
+
+        def lock_before_renewal(instance, identifier, operation, target, **kwargs):
+            if operation == "fence-renew":
+                begins.append(operation)
+                if reader:
+                    lock_bank(fcntl.LOCK_SH)
+            try:
+                return original_begin(instance, identifier, operation, target, **kwargs)
+            except ledger.Denied as error:
+                begin_errors.append(error.args)
+                raise
+
+        def renew(*args, **kwargs):
+            if not reader:
+                lock_bank(fcntl.LOCK_EX)
+            return original_renew(*args, **kwargs)
+
+        def retry(budget, error):
+            self.assertEqual(error.args, ("ledger-busy",))
+            retries.append(error.args)
+            if release:
+                fcntl.flock(lock[-1], fcntl.LOCK_UN)
+            return original_retry(budget, error)
+
+        with mock.patch.object(ledger.Ledger, "begin", lock_before_renewal), \
+                mock.patch.object(network_fence, "renew", renew), \
+                mock.patch.object(ledger._ShortLockWait, "retry", retry), self.kernel():
+            if release:
+                self.assertEqual(self.invoke().lease_id, self.lease)
+            else:
+                with self.assertRaises(refresh.RefreshUnknown):
+                    self.invoke()
+        after = self.store.read(self.lease)
+        self.assertEqual(len(begins), 1)
+        self.assertEqual(len(after["authorizations"]), len(before["authorizations"]) + 1)
+        self.assertEqual(after["expires_at"], before["expires_at"])
+        self.assertEqual(after["identity"], before["identity"])
+        self.assertEqual([row["state"] for row in self.effects("context-refresh")], ["verified"])
+        self.assertEqual([row["state"] for row in self.effects("fence-renew")],
+                         ["verified", "verified"] if release else ["verified"])
+        self.assertEqual(len(self.nft_calls), int(release))
+        return begin_errors, retries
+
+    def test_one_successful_renewal_after_contending_reader_releases(self):
+        self.assertEqual(self._run_with_renewal_contention(release=True), ([], [("ledger-busy",)]))
+
+    def test_one_successful_renewal_after_contending_writer_releases(self):
+        self.assertEqual(self._run_with_renewal_contention(release=True, reader=False), ([], [("ledger-busy",)]))
+
+    def test_persistent_reader_permits_no_new_intent_or_network_effect(self):
+        begin_errors, retries = self._run_with_renewal_contention(release=False)
+        self.assertEqual(begin_errors, [("ledger-busy",)])
+        self.assertTrue(retries)
+
     def test_short_old_authorization_can_expire_before_fresh_refresh_without_extending_hard_lease(self):
         before = self.store.read(self.lease)
         now = before["authorizations"][-1]["valid_until"] + 1
