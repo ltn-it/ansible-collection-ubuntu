@@ -166,6 +166,7 @@ def _refresh_locked(session, connected_socket, registry, selector, store, lease_
             target = "context:" + selected.cell_sha256 + ":" + auth["token_id_sha256"]
             effect = store._begin(state, lease_id, "context-refresh", target)
             attempted = True
+        outcome_lock = ledger._ShortLockWait()
         try:
             prepared = cell_contract.prepare_cell(registry, selector, store, lease_id)
             require(prepared.engine_descriptor_path == descriptor and prepared.engine_descriptor_bytes == engine_raw
@@ -216,7 +217,7 @@ def _refresh_locked(session, connected_socket, registry, selector, store, lease_
             _same_worker(connected_socket, selected, before["worker"])
             store.record(lease_id, effect, "verified", evidence_sha256=ledger.digest({
                 "binding_sha256": proof.sha256, "authorization_sha256": ledger.digest(auth),
-                "engine_policy_sha256": manifest.sha256}))
+                "engine_policy_sha256": manifest.sha256}), lock_wait=outcome_lock)
             # No network write occurs until new live publication
             # is independently verified for the current identity.
             network_fence.renew(config.network_fence_policy_path, config.network_fence_policy_sha256,
@@ -225,10 +226,12 @@ def _refresh_locked(session, connected_socket, registry, selector, store, lease_
                     and store.read(lease_id)["expires_at"] == before["expires_at"], "refresh-final-drift")
             _same_worker(connected_socket, selected, before["worker"])
             return RefreshReceipt(lease_id, prepared.expires_at, proof.sha256, ledger.digest(auth))
-        except Exception:
+        except Exception as error:
+            if authorize_native is not None:
+                identity._diagnostic_failed("runtime-heartbeat-refresh", error)
             try:
                 store.record(lease_id, effect, "unknown", evidence_sha256=ledger.digest({
-                    "component": "refresh", "stage": "context-publication"}))
+                    "component": "refresh", "stage": "context-publication"}), lock_wait=outcome_lock)
             except Exception:
                 pass  # Retain intent/already verified record without retry or overwrite.
             raise RefreshUnknown("refresh-unknown") from None
