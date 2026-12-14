@@ -279,7 +279,7 @@ def _controls(bootstrap):
             controls["operating_continuation"].update(
                 unsealed_intake_sha256=ledger.digest(unsealed), unsealed_intake_file_stamp=list(unsealed_stamp))
         for field in ("closed_vm", "closed_renewal", "closed_heartbeat", "successful_heavy", "closed_acceptance",
-                      "closed_acceptance_renewal"):
+                      "closed_acceptance_renewal", "closed_acceptance_pre_engine"):
             if field in qualified[0]:
                 closed, closed_stamp = _c60_closed_vm_receipt(qualified[0], field)
                 controls["operating_continuation"].update({f"{field}_sha256": ledger.digest(closed),
@@ -339,7 +339,7 @@ def _continuation_receipt(value):
         if "pre_intake" in descriptor:
             _c60_before_intake_receipt(descriptor)
         for field in ("closed_vm", "closed_renewal", "closed_heartbeat", "successful_heavy", "closed_acceptance",
-                      "closed_acceptance_renewal"):
+                      "closed_acceptance_renewal", "closed_acceptance_pre_engine"):
             if field in descriptor:
                 _c60_closed_vm_receipt(descriptor, field)
         if "unsealed_intake" in descriptor:
@@ -488,6 +488,8 @@ def _c60_closed_vm_receipt(descriptor, field="closed_vm"):
     require(raw == ledger.canonical(value), "continuation-c60-closed-vm-canonical")
     if field == "successful_heavy":
         return operating_cells.validate_c60_successful_heavy(value), stamp
+    if field == "closed_acceptance_pre_engine":
+        return operating_cells.validate_c60_closed_acceptance_pre_engine(value), stamp
     return operating_cells.validate_c60_closed_vm(
         value, renewed=field == "closed_renewal", after_unsealed=field == "closed_heartbeat",
         after_heavy_success=field == "closed_acceptance",
@@ -594,7 +596,7 @@ def _fifty_seventh_retired_catalogues(descriptor, receipt):
             extended[kind][entry["name"]] = entry["inventory_sha256"]
         require(extended == retirement["catalogues"], "continuation-c60-terminal-catalogues")
     for field in ("closed_vm", "closed_renewal", "unsealed_intake", "closed_heartbeat", "successful_heavy",
-                  "closed_acceptance", "closed_acceptance_renewal"):
+                  "closed_acceptance", "closed_acceptance_renewal", "closed_acceptance_pre_engine"):
         if field not in descriptor:
             continue
         if field == "unsealed_intake":
@@ -1212,6 +1214,10 @@ def _continuation_origin_observations(bootstrap, qualified):
             )
         # The newest withdrawal owns the retained common host gate. Each
         # older lease still has its original archive and absence verified.
+        if "closed_acceptance_pre_engine" in descriptor:
+            closed, _ = _c60_closed_vm_receipt(descriptor, "closed_acceptance_pre_engine")
+            current_successor = _revalidate_closed_acceptance_pre_engine(
+                closed, receipt, bootstrap.value["ledger_path"], raw_successor)
         for field in ("closed_acceptance_renewal", "closed_acceptance", "successful_heavy", "closed_heartbeat",
                       "closed_renewal", "closed_vm"):
             if field not in descriptor:
@@ -1830,6 +1836,86 @@ def _revalidate_closed_vm(retirement, previous, successor_bank, successor, *,
                 "continuation-twenty-second-original-drift")
     if latest_closed is not None:
         return successor
+
+
+def _revalidate_closed_acceptance_pre_engine(closed, previous, successor_bank, successor):
+    """Re-open the archived failure before engine entry and confirm continuing absence."""
+    from . import engine_executor, finalization, incus_admin, network_fence, startup_retirement
+
+    operating_cells.validate_c60_closed_acceptance_pre_engine(closed)
+    retirement = closed["retirement"]
+    ref, bank = retirement["original_bootstrap"], retirement["original_bank"]
+    old = load_bootstrap(ref["path"], ref["sha256"])
+    descriptor, qualification, _, _ = _continuation_receipt(old.value)
+    run = operating_cells.C60_ACCEPTANCE_PRE_ENGINE_RUN
+    job = operating_cells.C60_ACCEPTANCE_PRE_ENGINE_CHECKS[0]
+    source = operating_cells.C60_ACCEPTANCE_PRE_ENGINE_MAIN
+    reusable = operating_cells.FIFTY_SEVENTH_SUCCESSOR_REUSABLE
+    original = descriptor["successor"]
+    require(old.sha256 == operating_cells.C60_ACCEPTANCE_PRE_ENGINE_BOOTSTRAP
+            and old.file_stamp[:2] == (ref["device"], ref["inode"]) and descriptor["schema"] == 57
+            and qualification == previous and (original["run_id"], original["source_sha"], original["reusable_sha"])
+            == (run, source, reusable) and old.value["ledger_path"] == bank["path"] != successor_bank,
+            "continuation-c60-acceptance-pre-engine-bootstrap")
+    _, configuration, sealed = _retired_original_entries(old, retirement["entries"], source, reusable, run, job,
+                                                         revalidating=True)
+    selector = sealed["invocation"]["selector"]
+    registry = policy_registry.load_registry(configuration.registry_path, configuration.registry_sha256)
+    require(registry.select(selector).ledger_path == bank["path"], "continuation-c60-acceptance-pre-engine-bank")
+    config, _, _ = preparation._config(configuration.preparation_config_path, configuration.preparation_config_sha256)
+    lease_id = closed["lease_id"]
+    path = str(Path(bank["path"]) / "state.json")
+    with ledger._observe_historical_bank(bank["path"], bank["device"], bank["inode"]), ledger.Ledger(
+            bank["path"], clock=time.time) as store:
+        fd = installation._open_directory(successor_bank)
+        try:
+            target_bank = os.fstat(fd)
+            require((target_bank.st_dev, target_bank.st_ino) != (bank["device"], bank["inode"]),
+                    "continuation-c60-acceptance-pre-engine-bank-alias")
+        finally:
+            os.close(fd)
+        before, _, stamp = installation._file(path, MAX_POLICY, private=True)
+        require((before.sha256, *stamp[:2]) == (bank["state_file_sha256"], bank["state_file_device"],
+                bank["state_file_inode"]) and store.lease_ids() == (lease_id,), "continuation-c60-acceptance-pre-engine-bank")
+        record = store.read(lease_id)
+        terminal = record["native_terminal"]
+        require(record["state"] == "closed" and ledger.digest(record) == retirement["closed_record_sha256"]
+                and record["closed_at"] == retirement["closed_at"] <= time.time()
+                and ledger.digest(terminal) == closed["native_terminal_sha256"]
+                and (terminal["run_id"], terminal["job_id"], terminal["check_run_id"], terminal["source_sha"],
+                     terminal["controller_sha"], terminal["run_attempt"], terminal["conclusion"])
+                == (run, job, job, source, reusable, 1, "failure")
+                and "upload_transport" not in record, "continuation-c60-acceptance-pre-engine-terminal")
+        startup_retirement.published_pre_engine_failure(record)
+        policy = store.read_policy(record["policy_sha256"])
+        require(ledger.G06_NO_WAIT_MARKER in policy and policy["retention_seconds"] == 0,
+                "continuation-c60-acceptance-pre-engine-policy")
+        ledger.Ledger._cleanup_complete(list(record["effects"].values()))
+        archive = closed["private_archive"]
+        locator = finalization.RootFinalizer._pre_vm_archive(store, lease_id, record)
+        retirement_proof = record["partial_preparation_custody"]["pre_vm_retirement"]
+        require(locator == (archive["path"], archive["sha256"]) and startup_retirement.readback_confirmed(
+                archive["path"], lease_id, record, retirement_proof),
+                "continuation-c60-acceptance-pre-engine-archive")
+        owner = cell_contract.partial_preparation_owner(registry, selector, store, lease_id)
+        target = owner.incus
+        admin = incus_admin.RootIncusAdmin(incus_admin.AdminTarget(config.incus_socket_path, target["project"],
+            target["network"], "default", target["pool"], ()))
+        net_policy = network_fence._bound_policy(config.network_fence_policy_path, config.network_fence_policy_sha256, config)
+        ifindex = closed["host_ifindex"]
+        current = _BoundSuccessor(ledger.canonical(successor), _RetainedHostGate(
+            canonical_record=ledger.canonical(record), source_identity=(run, source, reusable),
+            lease_id=lease_id, host_ifindex=ifindex))
+        for _ in range(2):
+            _closed_preparation_absence(configuration, owner, store)
+            require(all(row.get("project") != target["project"] for row in admin.pool_volumes())
+                    and network_fence._removed_observed(net_policy, owner, record)["host_ifindex"] == ifindex,
+                    "continuation-c60-acceptance-pre-engine-resources")
+            engine_executor._slice_inactive(lease_id)
+            _twelfth_host_fence(config, ifindex, successor_bank, current, original_lease=lease_id)
+        require(installation._file(path, MAX_POLICY, private=True)[::2] == (before, stamp)
+                and store.read(lease_id) == record, "continuation-c60-acceptance-pre-engine-drift")
+    return current
 
 
 def _revalidate_forty_ninth_failed_delivery(failed, previous, successor_bank, successor, *,
@@ -4485,6 +4571,10 @@ def _continuation_native_histories(get, descriptor, receipt, *, allow_resume=Non
             failed, _ = _c60_closed_vm_receipt(descriptor, "closed_acceptance_renewal")
             families.append((_continuation_c60_acceptance_renewal_native, {}, failed["native"],
                              "continuation-c60-acceptance-renewal-native-drift"))
+        if "closed_acceptance_pre_engine" in descriptor:
+            failed, _ = _c60_closed_vm_receipt(descriptor, "closed_acceptance_pre_engine")
+            families.append((_continuation_c60_acceptance_pre_engine_native, {}, failed["native"],
+                             "continuation-c60-acceptance-pre-engine-native-drift"))
     retry_lock = threading.Lock()
     retry_workers = {}
     retry_total = 0
@@ -6210,3 +6300,9 @@ def _continuation_c60_acceptance_renewal_native(get):
     return _terminal_family(get, operating_cells.C60_ACCEPTANCE_RENEWAL_RUN,
                             operating_cells.C60_ACCEPTANCE_RENEWAL_CHECKS,
                             operating_cells.c60_acceptance_renewal_native_projection)
+
+
+def _continuation_c60_acceptance_pre_engine_native(get):
+    return _terminal_family(get, operating_cells.C60_ACCEPTANCE_PRE_ENGINE_RUN,
+                            operating_cells.C60_ACCEPTANCE_PRE_ENGINE_CHECKS,
+                            operating_cells.c60_acceptance_pre_engine_native_projection)

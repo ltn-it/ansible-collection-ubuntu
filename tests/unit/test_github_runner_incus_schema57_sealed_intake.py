@@ -354,6 +354,28 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
             with self.assertRaises(Denied):
                 pins.validate_continuation_descriptor(value, pins.C60_ACCEPTANCE_RENEWAL_WORKFLOW, reusable)
 
+        pre_engine = renewal | {
+            "reason": pins.C60_ACCEPTANCE_PRE_ENGINE_REASON,
+            "closed_acceptance_pre_engine": {"path": "/previous/closed-acceptance-pre-engine.json",
+                                             "sha256": pins.C60_ACCEPTANCE_PRE_ENGINE_PROOF},
+            "successor": renewal["successor"] | {
+                "run_id": pins.C60_ACCEPTANCE_PRE_ENGINE_RUN + 1,
+                "first_parent": pins.C60_ACCEPTANCE_PRE_ENGINE_MAIN,
+                "source_workflow_sha256": pins.C60_ACCEPTANCE_PRE_ENGINE_WORKFLOW,
+            },
+        }
+        workflow = pins.C60_ACCEPTANCE_PRE_ENGINE_WORKFLOW
+        pins.validate_continuation_descriptor(pre_engine, workflow, reusable)
+        for value in (
+            {key: rule for key, rule in pre_engine.items() if key != "closed_acceptance_renewal"},
+            pre_engine | {"closed_acceptance_pre_engine": renewal["closed_acceptance_renewal"]},
+            pre_engine | {"successor": pre_engine["successor"] | {"run_id": pins.C60_ACCEPTANCE_PRE_ENGINE_RUN}},
+            pre_engine | {"successor": pre_engine["successor"] | {"first_parent": pins.C60_ACCEPTANCE_RENEWAL_MAIN}},
+            pre_engine | {"successor": pre_engine["successor"] | {"run_attempt": 2}},
+        ):
+            with self.assertRaises(Denied):
+                pins.validate_continuation_descriptor(value, workflow, reusable)
+
     def test_acceptance_renewal_proof_preserves_its_closed_predecessor_and_original_graph(self):
         pins = operating_cells
         path = Path(__file__).with_name("fixtures") / "g06-c60-closed-acceptance-renewal.json"
@@ -364,8 +386,25 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
         with self.assertRaises(Denied):
             pins.validate_c60_closed_vm(proof | {"previous_closed_acceptance_sha256": "0" * 64},
                                         after_closed_acceptance=True)
+        self._assert_acceptance_native_graph(proof, pins.C60_ACCEPTANCE_RENEWAL_CHECKS,
+            pins.c60_acceptance_renewal_native_projection, run_factory._continuation_c60_acceptance_renewal_native)
+
+    def test_acceptance_pre_engine_proof_binds_the_original_graph_and_private_archive(self):
+        pins = operating_cells
+        path = Path(__file__).with_name("fixtures") / "g06-c60-closed-acceptance-pre-engine.json"
+        proof = json.loads(path.read_bytes())
+        self.assertIs(pins.validate_c60_closed_acceptance_pre_engine(proof), proof)
+        with self.assertRaises(Denied):
+            pins.validate_c60_closed_vm(proof, after_closed_acceptance=True)
+        with self.assertRaises(Denied):
+            pins.validate_c60_closed_acceptance_pre_engine(
+                proof | {"private_archive": proof["private_archive"] | {"sha256": "0" * 64}})
+        self._assert_acceptance_native_graph(proof, pins.C60_ACCEPTANCE_PRE_ENGINE_CHECKS,
+            pins.c60_acceptance_pre_engine_native_projection, run_factory._continuation_c60_acceptance_pre_engine_native)
+
+    def _assert_acceptance_native_graph(self, proof, check_ids, projection, fetch):
         graph = proof["native"]
-        reusable = pins.FIFTY_SEVENTH_SUCCESSOR_REUSABLE
+        reusable = operating_cells.FIFTY_SEVENTH_SUCCESSOR_REUSABLE
         run = graph["run"] | {
             "repository": {"id": 1103407173, "full_name": "ltn-it/ansible-collection-supplementary",
                            "private": False, "owner": {"id": 54334171}},
@@ -375,14 +414,14 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
         inventory = {"total_count": len(graph["jobs"]), "jobs": graph["jobs"]}
         jobs = {row["id"]: row for row in graph["jobs"]}
         checks = [jobs[job_id] | {"app": {"id": 15368, "slug": "github-actions"}}
-                  for job_id in pins.C60_ACCEPTANCE_RENEWAL_CHECKS]
-        self.assertEqual(pins.c60_acceptance_renewal_native_projection(run, inventory, checks), graph)
+                  for job_id in check_ids]
+        self.assertEqual(projection(run, inventory, checks), graph)
         prefix = f"/actions/runs/{run['id']}"
         get = mock.Mock(side_effect=[run, inventory, *checks, inventory])
-        self.assertEqual(run_factory._continuation_c60_acceptance_renewal_native(get), graph)
+        self.assertEqual(fetch(get), graph)
         self.assertEqual(get.call_args_list, [
             mock.call(prefix), mock.call(prefix + "/attempts/1/jobs?per_page=100&page=1"),
-            *(mock.call(f"/check-runs/{job}") for job in pins.C60_ACCEPTANCE_RENEWAL_CHECKS),
+            *(mock.call(f"/check-runs/{job}") for job in check_ids),
             mock.call(prefix + "/attempts/1/jobs?per_page=100&page=1"),
         ])
 
