@@ -220,10 +220,12 @@ def _refresh_locked(session, connected_socket, registry, selector, store, lease_
                 "engine_policy_sha256": manifest.sha256}), lock_wait=outcome_lock)
             # No network write occurs until new live publication
             # is independently verified for the current identity.
-            network_fence.renew(config.network_fence_policy_path, config.network_fence_policy_sha256,
-                                prepared, store, worker, config)
-            require(store.read(lease_id)["authorizations"][-1] == auth
-                    and store.read(lease_id)["expires_at"] == before["expires_at"], "refresh-final-drift")
+            with store._wait_for_renewal_lock():
+                network_fence.renew(config.network_fence_policy_path, config.network_fence_policy_sha256,
+                                    prepared, store, worker, config)
+                final = store.read(lease_id)
+                require(final["authorizations"][-1] == auth and final["expires_at"] == before["expires_at"],
+                        "refresh-final-drift")
             _same_worker(connected_socket, selected, before["worker"])
             return RefreshReceipt(lease_id, prepared.expires_at, proof.sha256, ledger.digest(auth))
         except Exception as error:

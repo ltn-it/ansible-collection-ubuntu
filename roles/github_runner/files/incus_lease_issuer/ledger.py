@@ -368,6 +368,7 @@ class _ShortLockWait:
 _HISTORICAL_READ = ContextVar("ledger_historical_read", default=None)
 _ACTIVE_CONTINUATION_READ = ContextVar("ledger_active_continuation_read", default=None)
 _HEARTBEAT_READ = ContextVar("ledger_heartbeat_read", default=None)
+_RENEWAL_LOCK_WAIT = ContextVar("ledger_renewal_lock_wait", default=None)
 
 
 @contextlib.contextmanager
@@ -566,6 +567,16 @@ class Ledger:
                 pass
 
     @contextlib.contextmanager
+    def _wait_for_renewal_lock(self):
+        """Bound contention at lock acquisition without replaying transactions."""
+        require(_RENEWAL_LOCK_WAIT.get() is None, "ledger-renewal-lock-wait-active")
+        token = _RENEWAL_LOCK_WAIT.set((self, _ShortLockWait()))
+        try:
+            yield
+        finally:
+            _RENEWAL_LOCK_WAIT.reset(token)
+
+    @contextlib.contextmanager
     def _transaction(self, *, read_only=False, lock_wait=None):
         require(self.fd >= 0, "ledger-closed")
         info = os.fstat(self.fd)
@@ -593,6 +604,9 @@ class Ledger:
             # Watchdog reads and historical admission can inspect the same
             # state together. Only state changes require exclusivity.
             mode = fcntl.LOCK_SH if read_only else fcntl.LOCK_EX
+            renewal = _RENEWAL_LOCK_WAIT.get()
+            if lock_wait is None and renewal is not None and renewal[0] is self:
+                lock_wait = renewal[1]
             while True:
                 try:
                     fcntl.flock(fd, mode | fcntl.LOCK_NB)
