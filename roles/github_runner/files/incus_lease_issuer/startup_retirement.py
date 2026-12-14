@@ -197,14 +197,15 @@ def published_pre_engine_failure(record):
     operating_custody._terminal_record(terminal, record)
     effects = tuple(record["effects"].values())
     operations = {effect["operation"] for effect in effects}
-    originals = {"context-publish", "engine-prepare", "slice-create", "fence-create", "fence-renew",
-                 "fence-disable", "certificate-revoke"}
+    originals = {"context-publish", "engine-prepare", "slice-create", "fence-create", "fence-disable",
+                 "certificate-revoke"}
+    verified = originals | {"fence-renew"}
     require(terminal["conclusion"] in FAILURES
             and record["state"] in {"prepared", "cancelled", "closed"}
             and not {"owned_instance", "custody", "upload_verification", "uploaded_evidence"} & record.keys()
             and originals <= operations
             and "engine-start" not in operations
-            and all(effect["state"] == "verified" for effect in effects if effect["operation"] in originals),
+            and all(effect["state"] == "verified" for effect in effects if effect["operation"] in verified),
             "startup-retirement-published-without-engine")
     fence = operating_custody._partial_fence_withdrawal(record)
     require(len(fence) == 1, "startup-retirement-published-withdrawal")

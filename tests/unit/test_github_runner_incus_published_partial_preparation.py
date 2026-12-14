@@ -12,7 +12,7 @@ from unittest import mock
 
 import test_github_runner_incus_partial_preparation as partial
 from incus_lease_issuer import (cell_contract, cleanup_storage, engine_executor, engine_policy, finalization,
-    identity, incus_admin, kernel, ledger, network_fence, operating_custody, policy_registry, preparation,
+    fixed_gateway, identity, incus_admin, kernel, ledger, network_fence, operating_custody, policy_registry, preparation,
     root_session, runtime_rpc, signed_context, startup_retirement)
 from incus_lease_issuer.identity import Denied
 
@@ -328,6 +328,12 @@ class PublishedZeroWaitRecoveryTests(unittest.TestCase):
         PublishedPartialPreparationTests.setUpClass()
 
     def test_withdrawn_failure_without_engine_intent_archives_and_closes(self):
+        self._archive_and_close(renewed=True)
+
+    def test_withdrawn_failure_before_first_renewal_archives_and_closes(self):
+        self._archive_and_close(renewed=False)
+
+    def _archive_and_close(self, *, renewed):
         scope, baseline = "7" * 64, "c" * 64
         archive_policy = ledger.Ledger.archive_policy
 
@@ -360,6 +366,7 @@ class PublishedZeroWaitRecoveryTests(unittest.TestCase):
         fixture.io.server.resources["/1.0/instances?project=" + project] = []
         fixture.io.server.resources["/1.0/operations?project=" + project + "&recursion=1"] = {}
         helper = PublishedPartialPreparationTests()
+        self.addCleanup(helper.doCleanups)
         helper.f = fixture
         helper.config = preparation._config(str(fixture.io.config), fixture.io.sha)[0]
         helper.create_slice(mock.Mock())
@@ -371,15 +378,16 @@ class PublishedZeroWaitRecoveryTests(unittest.TestCase):
         store.bind_host_api_fence(lease, fence, policy_sha256="d" * 64, baseline_sha256=baseline, boot_id=boot,
                                   host_netns_device=4, host_netns_inode=4026531840, nft_table_handle=4)
         store.record(lease, fence, "verified", evidence_sha256="e" * 64)
-        original = store.read(lease)
-        auth = original["authorizations"][-1]
-        renew = store.begin(lease, "fence-renew", target + ":" + auth["token_id_sha256"])
-        window = {"authorization_sha256": ledger.digest(auth), "issued_boot_ns": 1,
-                  "expires_boot_ns": 2, "allow_expires_at": min(auth["valid_until"], original["expires_at"])}
-        store.bind_fence_authorization(lease, renew, **window)
-        store.bind_host_api_authorization(lease, renew, baseline_sha256=baseline, host_ifindex=21,
-                                          peer_ipv4="10.250.23.2", **window)
-        store.record(lease, renew, "verified", evidence_sha256="f" * 64)
+        if renewed:
+            original = store.read(lease)
+            auth = original["authorizations"][-1]
+            renew = store.begin(lease, "fence-renew", target + ":" + auth["token_id_sha256"])
+            window = {"authorization_sha256": ledger.digest(auth), "issued_boot_ns": 1,
+                      "expires_boot_ns": 2, "allow_expires_at": min(auth["valid_until"], original["expires_at"])}
+            store.bind_fence_authorization(lease, renew, **window)
+            store.bind_host_api_authorization(lease, renew, baseline_sha256=baseline, host_ifindex=21,
+                                              peer_ipv4="10.250.23.2", **window)
+            store.record(lease, renew, "verified", evidence_sha256="f" * 64)
         self.assertIsNone(startup_retirement.private_archive_locator(store, lease))
         with self.assertRaises(Denied):
             fixture.finalizer.archive_before_vm_authority(fixture.registry, selector, store, lease)
@@ -407,6 +415,11 @@ class PublishedZeroWaitRecoveryTests(unittest.TestCase):
                                side_effect=lambda *args: nullcontext()):
             fixture.finalizer.withdraw_partial_preparation(fixture.registry, selector, store, lease)
             withdrawn = store.read(lease)
+            if renewed:
+                unresolved = copy.deepcopy(withdrawn)
+                unresolved["effects"][renew]["state"] = "unknown"
+                with self.assertRaisesRegex(Denied, "startup-retirement-published-without-engine"):
+                    startup_retirement.published_pre_engine_failure(unresolved)
             archive, digest = fixture.finalizer.archive_before_vm_authority(fixture.registry, selector, store, lease)
             self.assertEqual((Path(archive) / "original.json").read_bytes(), ledger.canonical(withdrawn))
             crossed = copy.deepcopy(withdrawn)
@@ -419,11 +432,15 @@ class PublishedZeroWaitRecoveryTests(unittest.TestCase):
             self.assertEqual(store.read(lease), withdrawn)
             result = fixture.finalizer.retire_before_vm_authority(fixture.registry, selector, store, lease,
                                                                   archive, digest)
+            closed = store.read(lease)
+            resources, evidence = fixed_gateway._closed_partial_evidence(
+                fixture.registry, selector, store, lease, closed, helper.config)
+            self.assertEqual(resources["boundary"], startup_retirement.PUBLISHED_START_BOUNDARY)
+            self.assertEqual(evidence, {"private_manifest_sha256": digest})
         cut.assert_called_once()
         stop.assert_called_once_with(lease, "stop")
         self.assertEqual(result["state"], "FAILED_PARTIAL_PREPARATION_CLOSED")
         self.assertFalse(result["native_acceptance"])
-        closed = store.read(lease)
         self.assertEqual(closed["state"], "closed")
         self.assertNotIn("owned_instance", closed)
         self.assertFalse(any(row["operation"] == "engine-start" for row in closed["effects"].values()))
