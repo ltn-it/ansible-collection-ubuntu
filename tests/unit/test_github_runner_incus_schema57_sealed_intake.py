@@ -1024,6 +1024,155 @@ class Schema57QualificationTests(unittest.TestCase):
                     self.assertEqual(successor.retained_host_gate.canonical_record, ledger.canonical(record))
                     verify_archive.assert_called_once_with(archive, manifest, operating_cells.C60_CLOSED_ARCHIVE)
 
+    def test_closed_pre_engine_revalidator_binds_archive_bank_and_live_absence(self):
+        pins = operating_cells
+        closed = json.loads((Path(__file__).with_name("fixtures") /
+                             "g06-c60-closed-acceptance-pre-engine.json").read_bytes())
+        pins.validate_c60_closed_acceptance_pre_engine(closed)
+        retirement = closed["retirement"]
+        bank, ref = retirement["original_bank"], retirement["original_bootstrap"]
+        lease, ifindex = closed["lease_id"], closed["host_ifindex"]
+        run, source = pins.C60_ACCEPTANCE_PRE_ENGINE_RUN, pins.C60_ACCEPTANCE_PRE_ENGINE_MAIN
+        job, reusable = pins.C60_ACCEPTANCE_PRE_ENGINE_CHECKS[0], pins.FIFTY_SEVENTH_SUCCESSOR_REUSABLE
+        previous = {"schema": 57}
+        descriptor = previous | {"successor": {"run_id": run, "source_sha": source, "reusable_sha": reusable}}
+        old = SimpleNamespace(sha256=ref["sha256"], file_stamp=(ref["device"], ref["inode"]),
+                              value={"ledger_path": bank["path"]})
+        terminal = {"schema": 1, "repository": run_factory.SOURCE, "repository_id": 1103407173,
+                    "run_id": run, "job_id": job, "check_run_id": job, "source_sha": source,
+                    "controller_sha": reusable, "run_attempt": 1, "conclusion": "failure",
+                    "completed_at": retirement["closed_at"] - 2, "observed_at": retirement["closed_at"] - 1,
+                    "native_sha256": "a" * 64, "cell_sha256": "b" * 64}
+        authorization = {"token_id_sha256": "c" * 64}
+        baseline = {"baseline_sha256": "d" * 64, "policy_sha256": "e" * 64, "nft_table_handle": 111}
+        deadline = terminal["completed_at"] - 1
+        target = "fence:" + lease
+        operations = ("context-publish", "engine-prepare", "slice-create", "fence-create", "fence-renew",
+                      "fence-disable", "certificate-revoke", "fence-remove")
+        effects = {name: {"operation": name, "target": target, "state": "verified", "at": when}
+                   for when, name in enumerate(operations)}
+        effects["fence-create"].update(host_api=baseline, fence={"host_ifindex": ifindex})
+        effects["fence-renew"].update(target=target + ":" + authorization["token_id_sha256"],
+            host_api_authorization={"baseline_sha256": baseline["baseline_sha256"], "host_ifindex": ifindex,
+            "issued_boot_ns": 1, "allow_expires_at": deadline, "authorization_sha256": ledger.digest(authorization)})
+        effects["fence-disable"]["host_api_withdrawal"] = {"baseline_sha256": baseline["baseline_sha256"]}
+        archive = closed["private_archive"]
+        readback = {"archive_sha256": archive["sha256"]}
+        record = {"state": "closed", "closed_at": retirement["closed_at"], "native_terminal": terminal,
+                  "effects": effects, "authorizations": [authorization], "policy_sha256": "f" * 64,
+                  "cell_sha256": terminal["cell_sha256"], "partial_preparation_custody": {"pre_vm_retirement": readback},
+                  "identity": {"run_id": run, "job_id": job, "check_run_id": job,
+                               "caller_sha": source, "reusable_sha": reusable}}
+        observed = closed | {"native_terminal_sha256": ledger.digest(terminal),
+                             "retirement": retirement | {"closed_record_sha256": ledger.digest(record)}}
+        old_store, new_store = mock.Mock(), mock.Mock()
+        old_store.lease_ids.return_value = (lease,)
+        old_store.read.return_value = record
+        old_store.read_policy.return_value = {"retention_seconds": 0, ledger.G06_NO_WAIT_MARKER: True}
+        new_store.lease_ids.return_value = new_store.host_api_claimants.return_value = ()
+        registry, config, admin, cleanup = mock.Mock(), mock.Mock(), mock.Mock(), mock.Mock()
+        registry.select.return_value.ledger_path = bank["path"]
+        owner = SimpleNamespace(incus={"project": "test-original", "network": "bridge", "pool": "pool"},
+                                creator_targets={"certificate-create": "certificate:test"},
+                                engine_descriptor_path="/original/engine.json",
+                                engine_descriptor_bytes=ledger.canonical({"engine": {
+                                    "storage_root": "/original/storage", "runroot": "/original/run"},
+                                    "context_path": "/original/context", "output_path": "/original/output"}))
+        cleanup.certificates_absent.return_value = True
+        cleanup.certificate_inventory.return_value = SimpleNamespace(fingerprints=(), scope_sha256="scope",
+                                                                     original_fingerprint="fingerprint")
+        new_bank = "/new/ledger"
+        selector = "application_acceptance/keycloak-application-acceptance/ubuntu-24.04"
+        successor = _descriptor()["successor"]
+        with ExitStack() as stack:
+            for patch in (
+                mock.patch.object(pins, "C60_ACCEPTANCE_PRE_ENGINE_PROOF", ledger.digest(observed)),
+                mock.patch.object(pins, "C60_ACCEPTANCE_PRE_ENGINE_TERMINAL", ledger.digest(terminal)),
+                mock.patch.object(run_factory.time, "time", return_value=retirement["closed_at"] + 1),
+                mock.patch.object(run_factory, "load_bootstrap", return_value=old),
+                mock.patch.object(run_factory, "_continuation_receipt", return_value=(descriptor, previous, {}, None)),
+                mock.patch.object(run_factory, "_retired_original_entries",
+                                  return_value=(retirement["entries"], config, {"invocation": {"selector": selector}})),
+                mock.patch.object(policy_registry, "load_registry", return_value=registry),
+                mock.patch.object(run_factory.preparation, "_config", return_value=(config, None, None)),
+                mock.patch.object(ledger, "_observe_historical_bank", return_value=nullcontext()),
+                mock.patch.object(ledger, "Ledger", side_effect=lambda path, **_:
+                                  nullcontext(old_store if path == bank["path"] else new_store)),
+                mock.patch.object(run_factory.installation, "_open_directory", return_value=42),
+                mock.patch.object(run_factory.os, "close"),
+                mock.patch.object(run_factory.cell_contract, "partial_preparation_owner", return_value=owner),
+                mock.patch.object(startup_retirement, "private_archive_locator",
+                                  return_value=(archive["path"], archive["sha256"])),
+                mock.patch.object(startup_retirement, "archived_original"),
+                mock.patch.object(incus_admin, "RootIncusAdmin", return_value=admin),
+                mock.patch.object(incus_mutation, "RootPartialPreparationCleanup", return_value=cleanup),
+                mock.patch.object(network_fence, "_bound_policy"),
+                mock.patch.object(network_fence, "_removed_observed", return_value={"host_ifindex": ifindex}),
+                mock.patch.object(cleanup_storage, "_absent"),
+                mock.patch.object(engine_executor, "_slice_inactive"),
+                mock.patch.object(host_api_fence, "_bound", return_value=SimpleNamespace(sha256=baseline["policy_sha256"])),
+                mock.patch.object(host_api_fence, "_baseline", return_value=baseline),
+                mock.patch.object(host_api_fence, "_host", return_value=nullcontext()),
+            ):
+                stack.enter_context(patch)
+            for fault, error in (
+                (None, None), ("bank-alias", "continuation-c60-acceptance-pre-engine-bank-alias"),
+                ("bank-drift", "continuation-c60-acceptance-pre-engine-bank"),
+                ("archive", "continuation-c60-acceptance-pre-engine-archive"),
+                ("incus-presence", "continuation-fifth-native-resource-returned"),
+                ("volume-presence", "continuation-c60-acceptance-pre-engine-volumes"),
+                ("gate-drift", "continuation-twelfth-host-fence-withdrawn"),
+            ):
+                with self.subTest(fault=fault):
+                    stamp = (bank["state_file_device"], bank["state_file_inode"])
+                    state = SimpleNamespace(sha256="0" * 64 if fault == "bank-drift" else bank["state_file_sha256"])
+                    inode = bank["inode"] + (fault != "bank-alias")
+                    cleanup.readback.return_value = {
+                        "state": "required_fields_match" if fault == "incus-presence" else "absent_observed"}
+                    admin.pool_volumes.return_value = [{"project": owner.incus["project"]}] if fault == "volume-presence" else []
+                    expected = nullcontext() if error is None else self.assertRaisesRegex(Denied, error)
+                    with (
+                        mock.patch.object(run_factory.os, "fstat", return_value=SimpleNamespace(
+                            st_dev=bank["device"], st_ino=inode)),
+                        mock.patch.object(run_factory.installation, "_file", return_value=(state, b"", stamp)),
+                        mock.patch.object(startup_retirement, "readback_confirmed", return_value=fault != "archive") as check,
+                        mock.patch.object(host_api_fence, "_readback",
+                                          return_value=(111, 3, 0, deadline + (fault == "gate-drift"))),
+                        expected,
+                    ):
+                        bound = run_factory._revalidate_closed_acceptance_pre_engine(observed, previous, new_bank, successor)
+                        self.assertEqual(bound.retained_host_gate.canonical_record, ledger.canonical(record))
+                        self.assertEqual(bound.retained_host_gate.source_identity, (run, source, reusable))
+                        check.assert_called_once_with(archive["path"], lease, record, readback)
+
+    def test_pre_engine_retained_gate_is_passed_through_older_origins(self):
+        class ReachedOlderHistory(Exception):
+            pass
+
+        raw = _descriptor()["successor"]
+        bank = "/new/ledger"
+        boot = SimpleNamespace(value={"ledger_path": bank})
+        previous = {"schema": 56}
+        receipt = {"previous_qualification": previous}
+        descriptor = {"schema": 57, "successor": raw, "closed_acceptance_pre_engine": {},
+                      "closed_acceptance_renewal": {}, "closed_acceptance": {}}
+        bound = run_factory._BoundSuccessor(ledger.canonical(raw), mock.sentinel.latest_gate)
+        retired = {"retirement": {"original_bank": mock.sentinel.historical_bank}}
+        with (
+            mock.patch.object(run_factory, "_revalidate_fifty_seventh_prelease"),
+            mock.patch.object(run_factory, "_c60_closed_vm_receipt", return_value=(retired, None)),
+            mock.patch.object(run_factory, "_revalidate_closed_acceptance_pre_engine", return_value=bound) as latest,
+            mock.patch.object(run_factory, "_revalidate_closed_vm", return_value=bound) as older,
+            mock.patch.object(run_factory, "_fifty_seventh_retired_catalogues"),
+            mock.patch.object(run_factory, "_revalidate_fifty_sixth_prelease", side_effect=ReachedOlderHistory) as sixth,
+            self.assertRaises(ReachedOlderHistory),
+        ):
+            run_factory._continuation_origin_observations(boot, (descriptor, receipt, {}, None))
+        latest.assert_called_once_with(retired, receipt, bank, raw)
+        self.assertEqual(older.call_args_list, [mock.call(retired["retirement"], receipt, bank, bound,
+            native_cleanup=True, latest_closed=retired)] * 2)
+        sixth.assert_called_once_with(previous, bank, raw, current_successor=bound)
+
     def _validate(self, value, native, previous):
         identities = {"runtime_lease_count": 0}
         with (
