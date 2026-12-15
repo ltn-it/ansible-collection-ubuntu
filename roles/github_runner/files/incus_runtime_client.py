@@ -56,6 +56,9 @@ DERIVED_PRE_CHALLENGE_SECONDS = 90
 RECORD_UPLOAD_PRE_CHALLENGE_SECONDS = 180
 RECORD_UPLOAD_RESULT_SECONDS = 900
 FINAL_OBSERVATION_IDLE_SECONDS = 240
+# The profile observer can still be checking its original native proof after
+# 240 seconds. Keep the passive receipt wait separate from Root authorization.
+PROFILE_FINAL_OBSERVATION_IDLE_SECONDS = 300
 INITIAL_AUTH_CAPABILITY = "initial-auth-idle-v1"
 # Keep the derived runtime's preparation reserve in sync with this lead.
 DERIVED_HEARTBEAT_LEAD_SECONDS = 90
@@ -1106,7 +1109,7 @@ def observe_profile(profile, scenario, target):
     try:
         connection = _authenticate(selector, "observe-profile")
         # Root still requires the original live observer proof before it replies.
-        outcome = _authenticated_reply(connection[0], idle_seconds=FINAL_OBSERVATION_IDLE_SECONDS)
+        outcome = _authenticated_reply(connection[0], idle_seconds=PROFILE_FINAL_OBSERVATION_IDLE_SECONDS)
         _failure(outcome, "observe-profile")
         require(set(outcome) == {"schema", "type", "operation", "cell", "receipt"}
                 and type(outcome["schema"]) is int and outcome["schema"] == 2 and outcome["type"] == "final-receipt"
