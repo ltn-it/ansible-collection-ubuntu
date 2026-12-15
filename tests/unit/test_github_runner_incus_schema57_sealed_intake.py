@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+import tempfile
 import unittest
 from contextlib import ExitStack, nullcontext
 from copy import deepcopy
@@ -125,17 +126,41 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
                 run, inventory, [checks[0], checks[1] | {"conclusion": "failure"}])
 
     def test_signed_closed_lease_requires_verified_upload_and_independent_absence(self):
+        self._closed_uploaded_lease(final_observer_failed=False)
+
+    @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0 and Path("/run/proof").is_dir(),
+                         "requires private Root Linux proof directory")
+    def test_closed_acceptance_with_verified_upload_and_failed_observer_uses_original_ledger(self):
+        self._closed_uploaded_lease(final_observer_failed=True)
+
+    def _closed_uploaded_lease(self, *, final_observer_failed):
         pins = operating_cells
-        job = pins.C60_HEAVY_SUCCESS_CHECKS[0]
-        lease = pins.C60_HEAVY_SUCCESS_LEASE
-        native_identity = {"run_id": pins.C60_HEAVY_SUCCESS_RUN, "caller_sha": pins.C60_HEAVY_SUCCESS_MAIN,
+        original = json.loads((Path(__file__).with_name("fixtures") / "g06-c60-acceptance-final-observer.json").read_bytes())
+        if final_observer_failed:
+            job, lease = pins.C60_ACCEPTANCE_FINAL_OBSERVER_CHECKS[0], original["lease_id"]
+            run, source = pins.C60_ACCEPTANCE_FINAL_OBSERVER_RUN, pins.C60_ACCEPTANCE_FINAL_OBSERVER_MAIN
+            bootstrap_sha = pins.C60_ACCEPTANCE_FINAL_OBSERVER_BOOTSTRAP
+            profile, scenario = "application_acceptance", "keycloak-application-acceptance"
+        else:
+            job, lease = pins.C60_HEAVY_SUCCESS_CHECKS[0], pins.C60_HEAVY_SUCCESS_LEASE
+            run, source = pins.C60_HEAVY_SUCCESS_RUN, pins.C60_HEAVY_SUCCESS_MAIN
+            bootstrap_sha = pins.C60_HEAVY_SUCCESS_BOOTSTRAP
+            profile, scenario = "heavy", "keycloak-heavy"
+        bank_path = "/previous/ledger"
+        if final_observer_failed:
+            storage = tempfile.TemporaryDirectory(dir="/run/proof", prefix="closed-acceptance-original-")
+            self.addCleanup(storage.cleanup)
+            bank_path = storage.name + "/ledger"
+            Path(bank_path).mkdir(mode=0o700)
+            ledger.Ledger.initialize(bank_path)
+        native_identity = {"run_id": run, "caller_sha": source,
                            "reusable_sha": pins.FIFTY_SEVENTH_SUCCESSOR_REUSABLE}
         terminal = {"run_id": native_identity["run_id"], "job_id": job, "check_run_id": job,
                     "source_sha": native_identity["caller_sha"], "controller_sha": native_identity["reusable_sha"],
                     "run_attempt": 1, "conclusion": "success", "completed_at": 100}
-        bank = {"path": "/previous/ledger", "device": 1, "inode": 2, "state_file_device": 1,
+        bank = {"path": bank_path, "device": 1, "inode": 2, "state_file_device": 1,
                 "state_file_inode": 3, "state_file_sha256": "a" * 64}
-        bootstrap = {"path": "/previous/bootstrap.json", "sha256": pins.C60_HEAVY_SUCCESS_BOOTSTRAP,
+        bootstrap = {"path": "/previous/bootstrap.json", "sha256": bootstrap_sha,
                      "device": 1, "inode": 4}
         loaded = SimpleNamespace(sha256=bootstrap["sha256"], file_stamp=(1, 4), value={"ledger_path": bank["path"]})
         qualified = {"schema": 57}
@@ -154,7 +179,7 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
                                                   "stdout_state": "complete", "stderr_state": "complete"}
         capture = "c" * 64
         record = {"state": "closed", "closed_at": 102, "identity": native_identity, "native_terminal": terminal,
-                  "owned_instance": {"project": "project", "name": "vm"}, "effects": effects,
+                  "owned_instance": {"project": "project", "name": "vm", "uuid": original["instance_uuid"]}, "effects": effects,
                   "policy_sha256": "d" * 64, "cell_sha256": "e" * 64, "capture_receipt_sha256": capture,
                   "upload_verification": {"state": "verified"}, "upload_transport": {"state": "verified"},
                   "uploaded_evidence": {"id": 4001, "name": "quality-result", "digest_sha256": "f" * 64,
@@ -166,13 +191,13 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
             incus={"project": "project", "network": "bridge", "pool": "pool", "instance": "vm"},
             creator_targets={"certificate-create": "certificate:previous"},
             engine_descriptor_bytes=ledger.canonical({
-                "environment": {"QUALITY_INPUT_PROFILE": "heavy", "QUALITY_INPUT_SCENARIO": "keycloak-heavy",
+                "environment": {"QUALITY_INPUT_PROFILE": profile, "QUALITY_INPUT_SCENARIO": scenario,
                                 "QUALITY_INPUT_TARGET": "ubuntu-24.04"},
                 "engine": {"storage_root": "/previous/storage", "runroot": "/previous/run"},
                 "output_path": "/previous/output", "context_path": "/previous/context",
             }),
         )
-        selector = "heavy.keycloak-heavy.ubuntu-24.04"
+        selector = f"{profile}.{scenario}.ubuntu-24.04"
         registry = policy_registry.Registry("/previous/registry", "0" * 64, {
             selector: SimpleNamespace(identity=SimpleNamespace(
                 repository="ltn-it/ansible-collection-supplementary", repository_id=1103407173)),
@@ -217,7 +242,6 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
         state_file = SimpleNamespace(sha256=bank["state_file_sha256"])
         outside = (
             mock.patch.object(os, "geteuid", return_value=0),
-            mock.patch.object(ledger, "Ledger", FixtureLedger),
             mock.patch.object(ledger, "_observe_historical_bank", return_value=nullcontext()),
             mock.patch.object(pins, "C60_HEAVY_SUCCESS_TERMINAL", ledger.digest(terminal)),
             mock.patch.object(run_factory, "load_bootstrap", return_value=loaded),
@@ -239,6 +263,14 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
         with ExitStack() as stack:
             for patch in outside:
                 stack.enter_context(patch)
+            if final_observer_failed:
+                # The bank format and file transactions are real. This fixture
+                # supplies a completed resource journal without recreating the VM.
+                stack.enter_context(mock.patch.object(ledger.Ledger, "_validate_state"))
+                self._acceptance_observer_original_ledger(
+                    bank_path, lease, record, policy, retirement, native_identity, qualified, cleanup)
+                return
+            stack.enter_context(mock.patch.object(ledger, "Ledger", FixtureLedger))
             # Use the product signer and verifier. Only the key-file read is supplied by the fixture.
             with mock.patch.object(signed_context.RootSigner, "_load", return_value=private_key):
                 signer = signed_context.RootSigner("/previous/key.pem", public_key)
@@ -282,6 +314,43 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
                             native_cleanup=True, latest_closed=proof, successful=True)
                         self.assertEqual(bound.retained_host_gate.canonical_record, ledger.canonical(record))
                         self.assertEqual(cleanup.readback.call_count, 6)
+
+    def _acceptance_observer_original_ledger(self, bank, lease, record, policy, retirement, identity,
+                                             qualification, cleanup):
+        pins = operating_cells
+        artifact = {key: record["uploaded_evidence"][key] for key in ("id", "name", "digest_sha256", "size_in_bytes")}
+        proof = {
+            "schema": 1, "state": pins.C60_ACCEPTANCE_FINAL_OBSERVER_REASON, "native": {"run": identity},
+            "previous_qualification_sha256": pins.FIFTY_SEVENTH_QUALIFICATION,
+            "previous_acceptance_sealed_intake_sha256": pins.C60_ACCEPTANCE_SEALED_PROOF,
+            "retirement": retirement, "catalogues": {}, "lease_id": lease, "host_ifindex": 31,
+            "native_terminal_sha256": ledger.digest(record["native_terminal"]),
+            "uploaded_artifact": artifact, "instance_uuid": record["owned_instance"]["uuid"],
+        }
+        with ledger.Ledger(bank) as store, store._transaction() as state:
+            state["leases"][lease] = record
+            state["policies"][record["policy_sha256"]] = policy
+        with ledger.Ledger(bank) as store:
+            self.assertEqual(store.read(lease), record)
+        bank_bytes = (Path(bank) / "state.json").read_bytes()
+        cleanup.readback.return_value = {"state": "absent_observed"}
+        for label, changed in (
+            ("same closed ledger", {}),
+            ("artifact substitution", {"uploaded_artifact": artifact | {"id": artifact["id"] + 1}}),
+            ("instance substitution", {"instance_uuid": "00000000-0000-0000-0000-000000000000"}),
+        ):
+            candidate = proof | changed
+            result = (self.assertRaisesRegex(Denied, "continuation-c60-acceptance-final-observer-binding")
+                      if changed else nullcontext())
+            with (self.subTest(label=label), result,
+                  mock.patch.object(pins, "C60_ACCEPTANCE_FINAL_OBSERVER_PROOF", ledger.digest(candidate)),
+                  mock.patch.object(pins, "C60_ACCEPTANCE_FINAL_OBSERVER_GRAPH", ledger.digest(proof["native"]))):
+                bound = run_factory._revalidate_closed_vm(
+                    retirement, qualification, "/successor/ledger", _descriptor()["successor"],
+                    native_cleanup=True, latest_closed=candidate, final_observer_failed=True)
+                self.assertEqual(bound.retained_host_gate.canonical_record, ledger.canonical(record))
+                self.assertEqual(cleanup.readback.call_count, 6)
+        self.assertEqual((Path(bank) / "state.json").read_bytes(), bank_bytes)
 
     def test_descriptor_binds_successful_heavy_to_the_next_original_push(self):
         pins = operating_cells

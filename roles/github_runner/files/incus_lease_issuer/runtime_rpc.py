@@ -272,6 +272,18 @@ def _stream(connected, lease_id, exported):
             "runtime-export-stream")
 
 
+def _wait_for_observer_ledger(call, end):
+    """Retry only the exact failure before the ledger acquired its lock."""
+    while True:
+        require(time.monotonic() < end, "runtime-observer-wait-held")
+        try:
+            return call()
+        except Denied as error:
+            if type(error) is not Denied or error.args != ("ledger-busy",):
+                raise
+            time.sleep(min(0.05, max(0, end - time.monotonic())))
+
+
 def _open_runtime_challenge(selected, worker, operation, ttl):
     """Wait only for pre-authentication heartbeat ledger acquisition."""
     store = None
@@ -858,7 +870,16 @@ class BootstrapRuntimeRPC:
     @identity._diagnostic_step("observer")
     def _observe(self, connected, bootstrap, selector, operation, *, allow_closure_handoff=False, closure_lease_id=None):
         from . import operating_custody, run_factory
-        challenge = run_factory.challenge_bootstrap(connected, bootstrap, selector)
+        profile_observer = operation == "observe-profile"
+        if profile_observer:
+            # The exact lock refusal precedes issuance. Never retry a nonce
+            # after it was stored or sent, and keep the original nonce TTL.
+            challenge = _wait_for_observer_ledger(
+                lambda: run_factory.challenge_bootstrap(connected, bootstrap, selector),
+                time.monotonic() + IO_SECONDS,
+            )
+        else:
+            challenge = run_factory.challenge_bootstrap(connected, bootstrap, selector)
         _write(connected, {"schema": 2, "type": "challenge", "operation": operation,
                           "phase": "observer", **challenge})
         request = _authentication(connected, operation, challenge["nonce"],
@@ -874,7 +895,6 @@ class BootstrapRuntimeRPC:
         require_reader = (run_factory.require_bootstrap_observer_reader if continuation.get("schema") in {26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57}
                           else run_factory.require_bootstrap_native)
         _, who, remaining = require_reader(proof, connected, proof.policy, request["token"], request["api_token"])
-        profile_observer = operation == "observe-profile"
         end = time.monotonic() + min(120, remaining)
         origin = run_factory.read_configuration_origin(configuration)
         require((who.run_id, who.caller_sha, who.reusable_sha) ==
@@ -887,14 +907,7 @@ class BootstrapRuntimeRPC:
         def read_ledger(read):
             if not profile_observer:
                 return read()
-            while True:
-                require(time.monotonic() < end, "runtime-observer-wait-held")
-                try:
-                    return read()
-                except Denied as error:
-                    if type(error) is not Denied or error.args != ("ledger-busy",):
-                        raise
-                    time.sleep(min(0.05, max(0, end - time.monotonic())))
+            return _wait_for_observer_ledger(read, end)
 
         with read_ledger(lambda: ledger.Ledger(selected.ledger_path, clock=time.time)) as store:
             matches = []
@@ -907,12 +920,24 @@ class BootstrapRuntimeRPC:
             lease_id = matches[0]
             if closure_lease_id is not None:
                 require(closure_lease_id == lease_id, "runtime-observer-original-lease")
-            elif "native_terminal" not in read_ledger(lambda: store.read(lease_id)):
-                terminal = operating_custody.observe_native_terminal(runtime._registry, selector, store, lease_id,
-                                                                      api_token=request["api_token"])
-                if profile_observer:
-                    require(time.monotonic() < end, "runtime-observer-wait-held")
-                store.bind_native_terminal(lease_id, terminal)
+            else:
+                while "native_terminal" not in read_ledger(lambda: store.read(lease_id)):
+                    terminal = read_ledger(lambda: operating_custody.observe_native_terminal(
+                        runtime._registry, selector, store, lease_id, api_token=request["api_token"]))
+                    if profile_observer:
+                        require(time.monotonic() < end, "runtime-observer-wait-held")
+                    try:
+                        store.bind_native_terminal(lease_id, terminal)
+                    except Denied as error:
+                        # Both denials happen before the transaction changes
+                        # anything. Re-read the lease and obtain a fresh proof
+                        # if the watchdog did not bind its terminal meanwhile.
+                        if (not profile_observer or type(error) is not Denied
+                                or error.args not in {("ledger-busy",), ("custody-native-proof-drift",)}):
+                            raise
+                        time.sleep(min(0.05, max(0, end - time.monotonic())))
+                    else:
+                        break
             if not profile_observer:
                 end = time.monotonic() + min(120, remaining)
             while True:
@@ -955,12 +980,19 @@ class BootstrapRuntimeRPC:
                 time.sleep(min(1, max(0, end - time.monotonic())))
             # No new authority or renewal: original observer JWT, same socket,
             # same native job and Root controls are freshly rechecked at return.
-            run_factory.require_bootstrap_native(proof, connected, proof.policy, request["token"], request["api_token"])
+            _, _, final_remaining = run_factory.require_bootstrap_native(
+                proof, connected, proof.policy, request["token"], request["api_token"])
             del request["token"], request["api_token"]
             if kind == "final-receipt":
+                sign_until = time.monotonic() + min(IO_SECONDS, final_remaining)
                 config = runtime._check()
-                receipt = signed_context.RootSigner(config.signing_key_path, config.signing_public_key).issue_final_receipt(
-                    runtime._registry, selector, store, lease_id)
+                signer = signed_context.RootSigner(config.signing_key_path, config.signing_public_key)
+                # The signer reads and re-reads the closed ledger before its
+                # only signing operation. A lock refusal cannot follow signing.
+                receipt = _wait_for_observer_ledger(
+                    lambda: signer.issue_final_receipt(runtime._registry, selector, store, lease_id),
+                    sign_until,
+                )
             outcome = {"schema": 2, "type": kind, "operation": operation, "cell": selector, "receipt": receipt}
             _write(connected, outcome)
             return outcome

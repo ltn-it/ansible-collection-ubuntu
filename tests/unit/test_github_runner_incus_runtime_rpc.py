@@ -3,7 +3,7 @@
 Private fixtures model GitHub and unavailable kernel/network observations only;
 no operating acceptance, native job, Podman or evidence-export qualification.
 """
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 import errno
 import fcntl
 import hashlib
@@ -136,6 +136,7 @@ class RootRuntimeTests(unittest.TestCase):
 
         read = self.store.read
         open_ledger = ledger.Ledger
+        challenge_wrapped = run_factory.challenge_bootstrap
         record = read(self.lease)
         original = record["identity"]
         origin = {key: original[key] for key in ("run_id", "job_id", "check_run_id")}
@@ -179,12 +180,12 @@ class RootRuntimeTests(unittest.TestCase):
             mock.patch.object(run_factory, "find_existing_configuration", return_value=config) as locate,
             mock.patch.object(run_factory, "read_configuration_origin", return_value=origin),
             mock.patch.object(run_factory, "require_bootstrap_observer_reader", return_value=(None, who, 60)) as reader,
-            mock.patch.object(run_factory, "require_bootstrap_native") as final_native,
+            mock.patch.object(run_factory, "require_bootstrap_native", return_value=(None, who, 30)) as final_native,
             mock.patch.object(runtime_rpc, "RuntimeRPC", return_value=runtime),
             mock.patch.object(ledger, "Ledger", return_value=nullcontext(self.store)),
             mock.patch.object(self.store, "read", side_effect=read_during_close) as read_store,
-            mock.patch.object(operating_custody, "observe_native_terminal", return_value=object()),
-            mock.patch.object(self.store, "bind_native_terminal", side_effect=lock_for_watchdog),
+            mock.patch.object(operating_custody, "observe_native_terminal", return_value=object()) as observe_terminal,
+            mock.patch.object(self.store, "bind_native_terminal", side_effect=lock_for_watchdog) as bind_terminal,
             mock.patch.object(signed_context, "RootSigner", return_value=signer),
             mock.patch.object(runtime_rpc.time, "sleep", side_effect=release_after_collision),
         ):
@@ -254,6 +255,74 @@ class RootRuntimeTests(unittest.TestCase):
                 self.assertEqual(result["type"], "final-receipt")
                 self.assertEqual(len(waits), 1)
                 bind.assert_not_called()
+            # A competing watchdog can acquire the exclusive lock between
+            # the original-terminal check, its native read, and the bind.
+            waits.clear()
+            read_store.side_effect = read_during_close
+            bind_terminal.reset_mock()
+            observe_terminal.reset_mock()
+
+            def native_after_contention(*_args, **_kwargs):
+                if not waits:
+                    lock_for_watchdog()
+                read(self.lease)
+                return object()
+
+            def bind_after_contention(*_args):
+                if len(waits) == 1:
+                    lock_for_watchdog()
+                    return bind_backend(self.lease, object())
+
+            bind_backend = open_ledger.bind_native_terminal.__get__(self.store)
+            observe_terminal.side_effect = native_after_contention
+            bind_terminal.side_effect = bind_after_contention
+            result = rpc._observe(object(), bootstrap, "approved", "observe-profile")
+            self.assertEqual(result["type"], "final-receipt")
+            self.assertEqual(len(waits), 2)
+            self.assertEqual((observe_terminal.call_count, bind_terminal.call_count), (3, 2))
+
+            waits.clear()
+            def read_closed_for_handoff(_):
+                return {**record, "state": "closed", "native_terminal": {"conclusion": "success"},
+                        "upload_verification": {"state": "verified"}, "upload_transport": {"state": "verified"}}
+
+            read_store.side_effect = read_closed_for_handoff
+            before_nonces = len(self.store._load()["challenges"])
+            # Recover the unwrapped factory via a scoped patch, using its
+            # real boot challenge, Ledger and separately held filesystem lock.
+            bootstrap.value.update(ledger_path=str(self.store.path), cells={"approved": {}})
+            with ExitStack() as challenge_stack:
+                challenge_stack.enter_context(mock.patch.object(ledger, "Ledger", side_effect=open_ledger))
+                challenge_stack.enter_context(mock.patch.object(open_ledger, "read", autospec=True,
+                    side_effect=lambda _store, identifier: read_closed_for_handoff(identifier)))
+                challenge_stack.enter_context(mock.patch.object(run_factory, "_controls"))
+                challenge_stack.enter_context(mock.patch.object(run_factory, "_worker", return_value=self.fixture.worker))
+                challenge_stack.enter_context(mock.patch.object(run_factory, "challenge_bootstrap", new=challenge_wrapped))
+                frames = challenge_stack.enter_context(mock.patch.object(runtime_rpc, "_write"))
+                lock_for_watchdog()
+                result = rpc._observe(object(), bootstrap, "approved", "observe-profile", closure_lease_id=self.lease)
+                self.assertEqual(result["type"], "final-receipt")
+                self.assertEqual((len(waits), len(self.store._load()["challenges"]) - before_nonces), (1, 1))
+
+                waits.clear()
+                lock_for_watchdog()
+                nonce = frames.call_args_list[0].args[1]["nonce"]
+                proof = run_factory._challenge(SimpleNamespace(purpose="observer", ledger_path=str(self.store.path)),
+                                               nonce, self.fixture.worker)
+                self.assertEqual(proof["nonce"], nonce)
+                self.assertEqual((len(waits), len(self.store._load()["challenges"]) - before_nonces), (1, 1))
+            waits.clear()
+            signer.issue_final_receipt.reset_mock()
+
+            def read_before_signing(*_args):
+                if not waits:
+                    lock_for_watchdog()
+                return read(self.lease)
+
+            signer.issue_final_receipt.side_effect = read_before_signing
+            result = rpc._observe(object(), bootstrap, "approved", "observe-profile", closure_lease_id=self.lease)
+            self.assertEqual(result["type"], "final-receipt")
+            self.assertEqual((len(waits), signer.issue_final_receipt.call_count), (1, 2))
         self.assertEqual(handoff, {"schema": 2, "type": "observer-pending", "operation": "observe-profile",
                                    "cell": "approved", "lease_id": self.lease})
 

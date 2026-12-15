@@ -317,12 +317,21 @@ def _challenge(selection, nonce, worker, snapshot_receipt_sha256=None):
     require(type(nonce) is str and ledger.HEX.fullmatch(nonce), "bootstrap-nonce")
     scope = None if snapshot_receipt_sha256 is None else _configuration_scope(
         selection.bootstrap, selection.selector, snapshot_receipt_sha256)
-    with ledger.Ledger(selection.ledger_path, clock=time.time) as store:
-        with store._transaction() as state:
-            value = state["challenges"].get(ledger.digest(nonce))
-            require(type(value) is dict and value["state"] == "issued" and value["worker"] == asdict(worker)
-                    and value.get("runtime") == scope, "bootstrap-challenge")
-            return dict(value)
+    observer = selection.purpose == "observer"
+
+    def read_challenge():
+        with ledger.Ledger(selection.ledger_path, clock=time.time) as store:
+            with store._transaction(read_only=observer) as state:
+                value = state["challenges"].get(ledger.digest(nonce))
+                require(type(value) is dict and value["state"] == "issued" and value["worker"] == asdict(worker)
+                        and value.get("runtime") == scope, "bootstrap-challenge")
+                return dict(value)
+
+    if observer:
+        from . import runtime_rpc
+
+        return runtime_rpc._wait_for_observer_ledger(read_challenge, time.monotonic() + runtime_rpc.IO_SECONDS)
+    return read_challenge()
 
 
 def _continuation_receipt(value):
