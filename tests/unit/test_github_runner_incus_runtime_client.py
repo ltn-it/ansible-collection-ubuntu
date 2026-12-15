@@ -5,7 +5,7 @@ API runs. Synthetic full-policy fixtures exercise consumer decisions; transport
 success alone never constitutes evidence completeness or a passing cell.
 """
 import base64
-from contextlib import redirect_stdout, redirect_stderr
+from contextlib import ExitStack, redirect_stdout, redirect_stderr
 import hashlib
 import io
 import json
@@ -276,13 +276,19 @@ class RootRuntimeClientTests(unittest.TestCase):
             nonce = "b" * 64 if configuring else "a" * 64 if intake else NONCE
             connected.sendall(frame({"schema": 2, "type": "challenge", "operation": operation, "nonce": nonce,
                 "audience": self.auth.AUDIENCE + nonce, "expires_at": int(time.time()) + 60,
-                **({"phase": "intake"} if intake else {})}))
+                **({"phase": "intake"} if intake else
+                   {"phase": "observer"} if self.mode == "fixed-observer" else {})}))
             auth = receive(connected)
             self.requests.append((selector, auth))
             self.assertEqual(connected.recv(1), b"")
             self.assertEqual(auth["token"], TOKEN)
             self.assertEqual(auth["api_token"], API)
             self.assertEqual(auth["nonce"], nonce)
+            if self.mode == "fixed-observer":
+                self.assertEqual(selector, {"schema": 2, "cell": self.fixed_observer_reply["cell"],
+                                            "operation": "observe-profile", "admission_run_id": 931})
+                connected.sendall(frame(self.fixed_observer_reply))
+                return
             if staging:
                 if self.mode == "split-hold":
                     connected.sendall(frame({"schema": 2, "type": "failure", "operation": operation,
@@ -418,6 +424,45 @@ class RootRuntimeClientTests(unittest.TestCase):
                 ):
                     result = client.observe_profile("heavy", "fixture_heavy", "ubuntu24.04")
                 self.assertEqual(json.loads(Path(result["final_quality_receipt"]).read_bytes()), envelope)
+            self.mode = "fixed-observer"
+            self.fixed_observer_reply = {"schema": 2, "type": "final-receipt", "operation": "observe-profile",
+                                         "cell": selector, "receipt": envelope}
+            with mock.patch.dict(os.environ, {"G06_MANAGEMENT_ADMISSION_RUN_ID": "931"}):
+                result = client.observe_profile("heavy", "fixture_heavy", "ubuntu24.04")
+                self.assertEqual(json.loads(Path(result["final_quality_receipt"]).read_bytes()), envelope)
+                with self.assertRaises(client.ClientDenied):
+                    client._authenticate(selector, "observe-profile", closure_handoff=True)
+            self.assertEqual(len(self.requests), 1)
+            self.assertFalse(self.errors)
+            self.mode = "normal"
+            for pending_lease in (LEASE, "2" * 32):
+                with self.subTest(pending_lease=pending_lease), ExitStack() as stack:
+                    connections = []
+                    for response in (
+                        {"schema": 2, "type": "observer-pending", "operation": "observe-profile",
+                         "cell": selector, "lease_id": pending_lease},
+                        {"schema": 2, "type": "final-receipt", "operation": "observe-profile",
+                         "cell": selector, "receipt": envelope},
+                    ):
+                        receiver, sender = socket.socketpair()
+                        stack.enter_context(receiver)
+                        stack.enter_context(sender)
+                        sender.sendall(frame(response))
+                        sender.shutdown(socket.SHUT_WR)
+                        descriptor = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+                        connections.append((receiver, None, descriptor, None, None))
+                    authenticate = stack.enter_context(mock.patch.object(client, "_authenticate", side_effect=connections))
+                    stack.enter_context(mock.patch.object(client, "_stable"))
+                    if pending_lease == LEASE:
+                        result = client.observe_profile("heavy", "fixture_heavy", "ubuntu24.04")
+                        self.assertEqual(json.loads(Path(result["final_quality_receipt"]).read_bytes()), envelope)
+                    else:
+                        with self.assertRaises(client.ClientDenied):
+                            client.observe_profile("heavy", "fixture_heavy", "ubuntu24.04")
+                    self.assertEqual(authenticate.call_args_list, [
+                        mock.call(selector, "observe-profile", closure_handoff=True),
+                        mock.call(selector, "observe-profile", closure_lease_id=pending_lease),
+                    ])
             for change in ({"run_id": 502}, {"run_attempt": True}, {"signer_public_key_hex": "0" * 64},
                            {"cleanup": {**payload["cleanup"], "closed_at": now - 20}}):
                 with self.subTest(change=change), self.assertRaises(client.ClientDenied):

@@ -286,7 +286,7 @@ def _controls(bootstrap):
                 acceptance_sealed_intake_file_stamp=list(sealed_stamp))
         for field in ("closed_vm", "closed_renewal", "closed_heartbeat", "successful_heavy", "closed_acceptance",
                       "closed_acceptance_renewal", "closed_acceptance_pre_engine", "closed_acceptance_capture",
-                      "closed_acceptance_upload"):
+                      "closed_acceptance_upload", "closed_acceptance_observer"):
             if field in qualified[0]:
                 closed, closed_stamp = _c60_closed_vm_receipt(qualified[0], field)
                 controls["operating_continuation"].update({f"{field}_sha256": ledger.digest(closed),
@@ -317,12 +317,21 @@ def _challenge(selection, nonce, worker, snapshot_receipt_sha256=None):
     require(type(nonce) is str and ledger.HEX.fullmatch(nonce), "bootstrap-nonce")
     scope = None if snapshot_receipt_sha256 is None else _configuration_scope(
         selection.bootstrap, selection.selector, snapshot_receipt_sha256)
-    with ledger.Ledger(selection.ledger_path, clock=time.time) as store:
-        with store._transaction() as state:
-            value = state["challenges"].get(ledger.digest(nonce))
-            require(type(value) is dict and value["state"] == "issued" and value["worker"] == asdict(worker)
-                    and value.get("runtime") == scope, "bootstrap-challenge")
-            return dict(value)
+    observer = selection.purpose == "observer"
+
+    def read_challenge():
+        with ledger.Ledger(selection.ledger_path, clock=time.time) as store:
+            with store._transaction(read_only=observer) as state:
+                value = state["challenges"].get(ledger.digest(nonce))
+                require(type(value) is dict and value["state"] == "issued" and value["worker"] == asdict(worker)
+                        and value.get("runtime") == scope, "bootstrap-challenge")
+                return dict(value)
+
+    if observer:
+        from . import runtime_rpc
+
+        return runtime_rpc._wait_for_observer_ledger(read_challenge, time.monotonic() + runtime_rpc.IO_SECONDS)
+    return read_challenge()
 
 
 def _continuation_receipt(value):
@@ -347,7 +356,7 @@ def _continuation_receipt(value):
             _c60_before_intake_receipt(descriptor)
         for field in ("closed_vm", "closed_renewal", "closed_heartbeat", "successful_heavy", "closed_acceptance",
                       "closed_acceptance_renewal", "closed_acceptance_pre_engine", "closed_acceptance_capture",
-                      "closed_acceptance_upload"):
+                      "closed_acceptance_upload", "closed_acceptance_observer"):
             if field in descriptor:
                 _c60_closed_vm_receipt(descriptor, field)
         if "unsealed_intake" in descriptor:
@@ -510,6 +519,8 @@ def _c60_closed_vm_receipt(descriptor, field="closed_vm"):
     require(raw == ledger.canonical(value), "continuation-c60-closed-vm-canonical")
     if field == "successful_heavy":
         return operating_cells.validate_c60_successful_heavy(value), stamp
+    if field == "closed_acceptance_observer":
+        return operating_cells.validate_c60_acceptance_final_observer(value), stamp
     if field == "closed_acceptance_pre_engine":
         return operating_cells.validate_c60_closed_acceptance_pre_engine(value), stamp
     return operating_cells.validate_c60_closed_vm(
@@ -644,6 +655,13 @@ def _fifty_seventh_retired_catalogues(descriptor, receipt):
         require(entry["name"] not in intake, "continuation-c60-acceptance-sealed-entry-replay")
         intake[entry["name"]] = entry["inventory_sha256"]
         require(extended == sealed["catalogues"], "continuation-c60-acceptance-sealed-catalogues")
+    if "closed_acceptance_observer" in descriptor:
+        closed, _ = _c60_closed_vm_receipt(descriptor, "closed_acceptance_observer")
+        for kind, role in (("native_intake_catalogue", "intake"), ("native_run_configuration_catalogue", "configuration")):
+            entry = closed["retirement"]["entries"][role]
+            require(entry["name"] not in extended[kind], "continuation-c60-closed-vm-entry-replay")
+            extended[kind][entry["name"]] = entry["inventory_sha256"]
+        require(extended == closed["catalogues"], "continuation-c60-closed-vm-catalogues")
     return extended
 
 
@@ -1250,6 +1268,12 @@ def _continuation_origin_observations(bootstrap, qualified):
             )
         # The newest withdrawal owns the retained common host gate. Each
         # older lease still has its original archive and absence verified.
+        if "closed_acceptance_observer" in descriptor:
+            closed, _ = _c60_closed_vm_receipt(descriptor, "closed_acceptance_observer")
+            current_successor = _revalidate_closed_vm(
+                closed["retirement"], receipt, bootstrap.value["ledger_path"], raw_successor,
+                native_cleanup=True, latest_closed=closed, final_observer_failed=True,
+            )
         for field in ("closed_acceptance_upload", "closed_acceptance_capture"):
             if field not in descriptor:
                 continue
@@ -1647,12 +1671,23 @@ def _require_continuation_bank(path, successor):
 
 
 def _revalidate_closed_vm(retirement, previous, successor_bank, successor, *,
-                          native_cleanup, latest_closed=None, successful=False):
+                          native_cleanup, latest_closed=None, successful=False, final_observer_failed=False):
     """Authenticate the exact original terminal record and continuing scope absence."""
     from . import cleanup_storage, engine_executor, incus_admin, incus_mutation, network_fence, startup_retirement
 
     constants = operating_cells
-    if successful:
+    execution_succeeded = successful or final_observer_failed
+    if final_observer_failed:
+        operating_cells.validate_c60_acceptance_final_observer(latest_closed)
+        require(native_cleanup and previous["schema"] == 57 and retirement == latest_closed["retirement"],
+                "continuation-c60-acceptance-final-observer-history")
+        generation, reusable = 57, constants.FIFTY_SEVENTH_SUCCESSOR_REUSABLE
+        bootstrap_sha = constants.C60_ACCEPTANCE_FINAL_OBSERVER_BOOTSTRAP
+        source, run_id, job = (constants.C60_ACCEPTANCE_FINAL_OBSERVER_MAIN,
+                               constants.C60_ACCEPTANCE_FINAL_OBSERVER_RUN,
+                               constants.C60_ACCEPTANCE_FINAL_OBSERVER_CHECKS[0])
+        lease_id, native_terminal_sha = latest_closed["lease_id"], latest_closed["native_terminal_sha256"]
+    elif successful:
         operating_cells.validate_c60_successful_heavy(latest_closed)
         require(native_cleanup and previous["schema"] == 57 and retirement == latest_closed["retirement"],
                 "continuation-c60-successful-heavy-history")
@@ -1826,9 +1861,23 @@ def _revalidate_closed_vm(retirement, previous, successor_bank, successor, *,
         record = store.read(lease_id)
         terminal = record["native_terminal"]
         require(ledger.digest(record) == retirement["closed_record_sha256"] and record["state"] == "closed"
-                and terminal["conclusion"] == ("success" if successful else "failure"),
+                and terminal["conclusion"] == ("success" if execution_succeeded else "failure"),
                 "continuation-closed-vm-record")
-        if successful:
+        if final_observer_failed:
+            from . import operating_custody
+
+            require(record.get("custody") is None
+                    and record["upload_verification"]["state"] == record["upload_transport"]["state"] == "verified",
+                    "continuation-c60-acceptance-final-observer-upload")
+            payload = operating_custody.final_receipt_payload(
+                registry, selector, store, lease_id, config.signing_public_key.hex(),
+                issued_at=record["closed_at"])
+            require((payload["profile"], payload["scenario"], payload["target"])
+                    == ("application_acceptance", "keycloak-application-acceptance", "ubuntu-24.04")
+                    and payload["artifact"] == latest_closed["uploaded_artifact"]
+                    and record["owned_instance"]["uuid"] == latest_closed["instance_uuid"],
+                    "continuation-c60-acceptance-final-observer-binding")
+        elif successful:
             from . import operating_custody, signed_context
 
             envelope = latest_closed["final_receipt"]
@@ -1863,7 +1912,7 @@ def _revalidate_closed_vm(retirement, previous, successor_bank, successor, *,
         if latest_closed is not None:
             require(stamp[:2] == (bank["state_file_device"], bank["state_file_inode"])
                     and terminal["check_run_id"] == job and terminal["controller_sha"] == reusable
-                    and (successful or not {"capture_receipt_sha256", "upload_verification",
+                    and (execution_succeeded or not {"capture_receipt_sha256", "upload_verification",
                                              "uploaded_evidence", "upload_transport"} & record.keys()),
                     "continuation-c60-closed-vm-terminal")
             (creator,) = [row for row in record["effects"].values()
@@ -1875,7 +1924,7 @@ def _revalidate_closed_vm(retirement, previous, successor_bank, successor, *,
                     canonical_record=ledger.canonical(record), source_identity=(run_id, source, reusable),
                     lease_id=lease_id, host_ifindex=ifindex))
         owner = cell_contract.owned_cell_for_cleanup(registry, selector, store, lease_id)
-        if not successful:
+        if not execution_succeeded:
             archive = startup_retirement._post_engine_archive_path(owner)
             if latest_closed is not None:
                 require(str(archive) == latest_closed["private_archive"]["path"], "continuation-c60-closed-vm-archive-path")
@@ -4677,6 +4726,10 @@ def _continuation_native_histories(get, descriptor, receipt, *, allow_resume=Non
             failed, _ = _c60_acceptance_sealed_intake_receipt(descriptor)
             families.append((_continuation_c60_acceptance_sealed_native, {}, failed["native"],
                              "continuation-c60-acceptance-sealed-native-drift"))
+        if "closed_acceptance_observer" in descriptor:
+            failed, _ = _c60_closed_vm_receipt(descriptor, "closed_acceptance_observer")
+            families.append((_continuation_c60_acceptance_final_observer_native, {}, failed["native"],
+                             "continuation-c60-acceptance-final-observer-native-drift"))
     retry_lock = threading.Lock()
     retry_workers = {}
     retry_total = 0
@@ -5156,7 +5209,7 @@ def create_run_configuration(proof, connected, bootstrap, selector, token, api_t
         if root is not None: os.close(root)
 
 
-def _current_configuration_catalogue(bootstrap, root, *, check_origin_before_read=True):
+def _current_configuration_catalogue(bootstrap, root, *, check_origin_before_read=True, check_origin_after_read=True):
     """Read current complete configs, preserving authenticated retired history.
 
     Revalidate retired entries, original resource absence and every successor
@@ -5201,7 +5254,7 @@ def _current_configuration_catalogue(bootstrap, root, *, check_origin_before_rea
     require(len(names) <= 256 and all(re.fullmatch("[0-9a-f]{64}", name) for name in names)
             and set(retired) <= names, "run-config-catalogue-bound")
     rows = [_read_complete(Path(ROOT) / name) for name in sorted(names - set(retired))]
-    if qualified is not None:
+    if qualified is not None and check_origin_after_read:
         _continuation_origin_absent(bootstrap, qualified)
     current = installation._open_directory(ROOT)
     try:
@@ -5212,8 +5265,9 @@ def _current_configuration_catalogue(bootstrap, root, *, check_origin_before_rea
     return rows
 
 
-def find_existing_configuration(bootstrap, selector, observer_proof):
-    return _find_existing_configuration(bootstrap, selector, observer_proof, purpose="observer")
+def find_existing_configuration(bootstrap, selector, observer_proof, *, closure_read_only=False):
+    return _find_existing_configuration(
+        bootstrap, selector, observer_proof, purpose="observer", closure_read_only=closure_read_only)
 
 
 def find_existing_execution_configuration(bootstrap, selector, execution_proof, *, private_locator=False):
@@ -5223,7 +5277,8 @@ def find_existing_execution_configuration(bootstrap, selector, execution_proof, 
 
 
 @identity._diagnostic_step("observer-lookup")
-def _find_existing_configuration(bootstrap, selector, observer_proof, *, purpose, private_execution_locator=False):
+def _find_existing_configuration(bootstrap, selector, observer_proof, *, purpose,
+                                 private_execution_locator=False, closure_read_only=False):
     """Read-only original-execution locator; caller freshly revalidates proof.
 
     This cannot create/renew a lease or reconfigure an execution. Historical
@@ -5247,8 +5302,12 @@ def _find_existing_configuration(bootstrap, selector, observer_proof, *, purpose
         who = observer_proof.identity
         continuation = bootstrap.value.get("operating_continuation") or {}
         private_observation = purpose == "observer" and continuation.get("schema") in {39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57}
+        require(not closure_read_only or private_observation, "run-config-observer")
+        # A closure-only request cannot bind a native terminal or perform any
+        # other mutation. Its one full host check is deferred until signing.
         for result, receipt in _current_configuration_catalogue(bootstrap, root,
-                check_origin_before_read=not (private_observation or private_execution_locator)):
+                check_origin_before_read=not (private_observation or private_execution_locator),
+                check_origin_after_read=not closure_read_only):
             row = receipt["invocation"]
             if ((row["repository"], row["run_id"], row["source_sha"], row["reusable_sha"], row["selector"])
                     == (SOURCE, who.run_id, who.caller_sha, who.reusable_sha, selector)):
@@ -6462,3 +6521,8 @@ def _continuation_c60_acceptance_sealed_native(get):
     return _terminal_family(get, operating_cells.C60_ACCEPTANCE_SEALED_RUN,
                             operating_cells.C60_ACCEPTANCE_SEALED_CHECKS,
                             operating_cells.c60_acceptance_sealed_native_projection)
+
+def _continuation_c60_acceptance_final_observer_native(get):
+    return _terminal_family(get, operating_cells.C60_ACCEPTANCE_FINAL_OBSERVER_RUN,
+                            operating_cells.C60_ACCEPTANCE_FINAL_OBSERVER_CHECKS,
+                            operating_cells.c60_acceptance_final_observer_native_projection)

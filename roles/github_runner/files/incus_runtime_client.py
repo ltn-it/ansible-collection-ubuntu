@@ -274,16 +274,21 @@ def _failure(reply, operation):
     raise _BeforeIntent("incus-runtime-client-denied")
 
 
-def _authenticate(selector, operation, lease_id=None, *, artifact=None, snapshot=None, admission_run_id=None):
+def _authenticate(selector, operation, lease_id=None, *, artifact=None, snapshot=None, admission_run_id=None,
+                  closure_handoff=False, closure_lease_id=None):
     require(sys.platform == "linux" and type(selector) is str and SELECTOR.fullmatch(selector) and operation in OPS)
     require((operation in {"heartbeat", "status", "cancel"} and type(lease_id) is str and LEASE.fullmatch(lease_id))
             or (operation in {"run", "recover", "record-upload"} | OBSERVER_OPS and lease_id is None))
     require(_integer(admission_run_id, 1, 2**63 - 1) if operation == SUITE_CLOSURE else admission_run_id is None)
+    require(type(closure_handoff) is bool and (not closure_handoff or operation == "observe-profile"))
+    require(closure_lease_id is None or (not closure_handoff and operation == "observe-profile"
+            and type(closure_lease_id) is str and LEASE.fullmatch(closure_lease_id)))
     enrolled = os.environ.get("G06_MANAGEMENT_ADMISSION_RUN_ID")
     if enrolled is not None:
         require(re.fullmatch(r"[1-9][0-9]{0,18}", enrolled) is not None and _integer(int(enrolled), 1))
         require(admission_run_id is None or admission_run_id == int(enrolled))
         admission_run_id = int(enrolled)
+    require(admission_run_id is None or (not closure_handoff and closure_lease_id is None))
     authentication, connection, sent = _authentication(), None, False
     try:
         api_token = authentication._secret(os.environ.get("GITHUB_TOKEN"))
@@ -293,6 +298,10 @@ def _authenticate(selector, operation, lease_id=None, *, artifact=None, snapshot
         split_intake = operation == "run" and locator is None and connection[1][3] and admission_run_id is None
         require(snapshot is None or (split_intake and type(snapshot) is str and HEX.fullmatch(snapshot)))
         message = {"schema": 2, "cell": selector, "operation": operation}
+        if closure_handoff:
+            message["closure_handoff"] = True
+        if closure_lease_id is not None:
+            message["closure_lease_id"] = closure_lease_id
         if locator is not None:
             require(type(locator) is str and HEX.fullmatch(locator))
             message["configuration"] = locator
@@ -1106,16 +1115,32 @@ def _public_receipt_file(lease_id, name, value):
 def observe_profile(profile, scenario, target):
     selector = profile_selector(profile, scenario, target)
     connection = None
+    closure_handoff = "G06_MANAGEMENT_ADMISSION_RUN_ID" not in os.environ
     try:
-        connection = _authenticate(selector, "observe-profile")
+        connection = _authenticate(selector, "observe-profile", closure_handoff=closure_handoff)
         # Root still requires the original live observer proof before it replies.
         outcome = _authenticated_reply(connection[0], idle_seconds=PROFILE_FINAL_OBSERVATION_IDLE_SECONDS)
         _failure(outcome, "observe-profile")
+        pending_lease = None
+        if outcome.get("type") == "observer-pending":
+            require(closure_handoff and set(outcome) == {"schema", "type", "operation", "cell", "lease_id"}
+                    and type(outcome["schema"]) is int and outcome["schema"] == 2
+                    and outcome["operation"] == "observe-profile" and outcome["cell"] == selector
+                    and type(outcome["lease_id"]) is str and LEASE.fullmatch(outcome["lease_id"])
+                    and connection[0].recv(1) == b"")
+            pending_lease = outcome["lease_id"]
+            _stable(connection)
+            _close(connection)
+            connection = None
+            connection = _authenticate(selector, "observe-profile", closure_lease_id=pending_lease)
+            outcome = _authenticated_reply(connection[0], idle_seconds=PROFILE_FINAL_OBSERVATION_IDLE_SECONDS)
+            _failure(outcome, "observe-profile")
         require(set(outcome) == {"schema", "type", "operation", "cell", "receipt"}
                 and type(outcome["schema"]) is int and outcome["schema"] == 2 and outcome["type"] == "final-receipt"
                 and outcome["operation"] == "observe-profile" and outcome["cell"] == selector and connection[0].recv(1) == b"")
         _stable(connection)
         payload = _final_receipt(outcome["receipt"], profile, scenario, target)
+        require(pending_lease is None or payload["lease_id"] == pending_lease)
         path = _public_receipt_file(payload["lease_id"], "final-quality-receipt.json", outcome["receipt"])
         artifact = "root-final-quality-" + str(payload["run_id"]) + "-" + selector
         _command_output(("final-quality-artifact=" + artifact + "\nfinal-quality-receipt=" + path + "\n").encode())
