@@ -135,6 +135,7 @@ class RootRuntimeTests(unittest.TestCase):
         from incus_lease_issuer import operating_custody, run_factory, signed_context
 
         read = self.store.read
+        open_ledger = ledger.Ledger
         record = read(self.lease)
         original = record["identity"]
         origin = {key: original[key] for key in ("run_id", "job_id", "check_run_id")}
@@ -222,6 +223,37 @@ class RootRuntimeTests(unittest.TestCase):
                 locate.assert_called_with(bootstrap, "approved", proof, closure_read_only=True)
                 bind.assert_not_called()
             signer.issue_final_receipt.assert_called_once()
+
+            def read_closed(store, lease_id):
+                return {**read_backend(store, lease_id), "state": "closed",
+                        "native_terminal": {"conclusion": "success"}, "upload_verification": {"state": "verified"},
+                        "upload_transport": {"state": "verified"}}
+
+            read_backend = open_ledger.read
+            waits.clear()
+            with (mock.patch.object(ledger, "Ledger", side_effect=open_ledger) as open_store,
+                  mock.patch.object(open_ledger, "read", autospec=True, side_effect=read_closed),
+                  mock.patch.object(open_ledger, "bind_native_terminal") as bind):
+                lock_for_watchdog()
+                result = rpc._observe(object(), bootstrap, "approved", "observe-profile", closure_lease_id=self.lease)
+                self.assertEqual(result["type"], "final-receipt")
+                self.assertEqual((len(waits), open_store.call_count), (1, 2))
+                bind.assert_not_called()
+
+            waits.clear()
+            lease_ids = self.store.lease_ids
+
+            def concurrent_selection():
+                if not waits:
+                    lock_for_watchdog()
+                return lease_ids()
+
+            with (mock.patch.object(self.store, "lease_ids", side_effect=concurrent_selection),
+                  mock.patch.object(self.store, "bind_native_terminal") as bind):
+                result = rpc._observe(object(), bootstrap, "approved", "observe-profile", closure_lease_id=self.lease)
+                self.assertEqual(result["type"], "final-receipt")
+                self.assertEqual(len(waits), 1)
+                bind.assert_not_called()
         self.assertEqual(handoff, {"schema": 2, "type": "observer-pending", "operation": "observe-profile",
                                    "cell": "approved", "lease_id": self.lease})
 

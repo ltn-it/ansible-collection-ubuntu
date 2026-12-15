@@ -288,6 +288,7 @@ def _authenticate(selector, operation, lease_id=None, *, artifact=None, snapshot
         require(re.fullmatch(r"[1-9][0-9]{0,18}", enrolled) is not None and _integer(int(enrolled), 1))
         require(admission_run_id is None or admission_run_id == int(enrolled))
         admission_run_id = int(enrolled)
+    require(admission_run_id is None or (not closure_handoff and closure_lease_id is None))
     authentication, connection, sent = _authentication(), None, False
     try:
         api_token = authentication._secret(os.environ.get("GITHUB_TOKEN"))
@@ -1114,14 +1115,15 @@ def _public_receipt_file(lease_id, name, value):
 def observe_profile(profile, scenario, target):
     selector = profile_selector(profile, scenario, target)
     connection = None
+    closure_handoff = "G06_MANAGEMENT_ADMISSION_RUN_ID" not in os.environ
     try:
-        connection = _authenticate(selector, "observe-profile", closure_handoff=True)
+        connection = _authenticate(selector, "observe-profile", closure_handoff=closure_handoff)
         # Root still requires the original live observer proof before it replies.
         outcome = _authenticated_reply(connection[0], idle_seconds=PROFILE_FINAL_OBSERVATION_IDLE_SECONDS)
         _failure(outcome, "observe-profile")
         pending_lease = None
         if outcome.get("type") == "observer-pending":
-            require(set(outcome) == {"schema", "type", "operation", "cell", "lease_id"}
+            require(closure_handoff and set(outcome) == {"schema", "type", "operation", "cell", "lease_id"}
                     and type(outcome["schema"]) is int and outcome["schema"] == 2
                     and outcome["operation"] == "observe-profile" and outcome["cell"] == selector
                     and type(outcome["lease_id"]) is str and LEASE.fullmatch(outcome["lease_id"])

@@ -874,6 +874,8 @@ class BootstrapRuntimeRPC:
         require_reader = (run_factory.require_bootstrap_observer_reader if continuation.get("schema") in {26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57}
                           else run_factory.require_bootstrap_native)
         _, who, remaining = require_reader(proof, connected, proof.policy, request["token"], request["api_token"])
+        profile_observer = operation == "observe-profile"
+        end = time.monotonic() + min(120, remaining)
         origin = run_factory.read_configuration_origin(configuration)
         require((who.run_id, who.caller_sha, who.reusable_sha) ==
                 (origin["run_id"], origin["source_sha"], origin["reusable_sha"])
@@ -881,28 +883,41 @@ class BootstrapRuntimeRPC:
                 "runtime-observer-original-invocation")
         runtime = RuntimeRPC(configuration.runtime_config_path, configuration.runtime_config_sha256)
         selected = runtime._registry.select(selector)
-        with ledger.Ledger(selected.ledger_path, clock=time.time) as store:
-            matches = [lease_id for lease_id in store.lease_ids()
-                if store.read(lease_id)["cell_sha256"] == selected.cell_sha256
-                and all(store.read(lease_id)["identity"][field] == origin[field] for field in ("run_id", "job_id", "check_run_id"))]
+
+        def read_ledger(read):
+            if not profile_observer:
+                return read()
+            while True:
+                require(time.monotonic() < end, "runtime-observer-wait-held")
+                try:
+                    return read()
+                except Denied as error:
+                    if type(error) is not Denied or error.args != ("ledger-busy",):
+                        raise
+                    time.sleep(min(0.05, max(0, end - time.monotonic())))
+
+        with read_ledger(lambda: ledger.Ledger(selected.ledger_path, clock=time.time)) as store:
+            matches = []
+            for lease_id in read_ledger(store.lease_ids):
+                row = read_ledger(lambda: store.read(lease_id))
+                if (row["cell_sha256"] == selected.cell_sha256
+                        and all(row["identity"][field] == origin[field] for field in ("run_id", "job_id", "check_run_id"))):
+                    matches.append(lease_id)
             require(len(matches) == 1, "runtime-observer-original-lease")
             lease_id = matches[0]
             if closure_lease_id is not None:
                 require(closure_lease_id == lease_id, "runtime-observer-original-lease")
-            elif "native_terminal" not in store.read(lease_id):
+            elif "native_terminal" not in read_ledger(lambda: store.read(lease_id)):
                 terminal = operating_custody.observe_native_terminal(runtime._registry, selector, store, lease_id,
                                                                       api_token=request["api_token"])
+                if profile_observer:
+                    require(time.monotonic() < end, "runtime-observer-wait-held")
                 store.bind_native_terminal(lease_id, terminal)
-            end = time.monotonic() + min(120, remaining)
+            if not profile_observer:
+                end = time.monotonic() + min(120, remaining)
             while True:
                 require(time.monotonic() < end, "runtime-observer-wait-held")
-                try:
-                    record = store.read(lease_id)
-                except Denied as error:
-                    if operation != "observe-profile" or type(error) is not Denied or error.args != ("ledger-busy",):
-                        raise
-                    time.sleep(min(0.05, max(0, end - time.monotonic())))
-                    continue
+                record = read_ledger(lambda: store.read(lease_id))
                 if (operation == "observe-operating" and record["state"] == "retained"
                         and store.read_policy(record["policy_sha256"])["retention_seconds"] != 0):
                     receipt = _operating_retained_receipt(configuration, runtime._registry, selector, store, lease_id)
