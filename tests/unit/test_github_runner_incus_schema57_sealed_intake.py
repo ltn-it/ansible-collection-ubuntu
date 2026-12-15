@@ -423,6 +423,44 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
             with self.assertRaises(Denied):
                 pins.validate_continuation_descriptor(value, workflow, reusable)
 
+        failed_upload = unsealed | {
+            "reason": pins.C60_ACCEPTANCE_UPLOAD_REASON,
+            "closed_acceptance_upload": {"path": "/previous/closed-acceptance-upload.json",
+                                         "sha256": pins.C60_ACCEPTANCE_UPLOAD_PROOF},
+            "successor": unsealed["successor"] | {
+                "run_id": pins.C60_ACCEPTANCE_UPLOAD_RUN + 1,
+                "first_parent": pins.C60_ACCEPTANCE_UPLOAD_MAIN,
+                "source_workflow_sha256": pins.C60_ACCEPTANCE_UPLOAD_WORKFLOW,
+            },
+        }
+        workflow = pins.C60_ACCEPTANCE_UPLOAD_WORKFLOW
+        pins.validate_continuation_descriptor(failed_upload, workflow, reusable)
+        pins.validate_continuation_commit(
+            {"sha": SUCCESSOR, "parents": [{"sha": pins.C60_ACCEPTANCE_UPLOAD_MAIN}]},
+            failed_upload, SUCCESSOR, failed_upload["successor"]["run_id"], reusable)
+        for value in (
+            {key: rule for key, rule in failed_upload.items() if key != "acceptance_unsealed_intake"},
+            failed_upload | {"closed_acceptance_upload": unsealed["closed_acceptance_capture"]},
+            failed_upload | {"successor": failed_upload["successor"] | {"run_id": pins.C60_ACCEPTANCE_UPLOAD_RUN}},
+            failed_upload | {"successor": failed_upload["successor"] | {"first_parent": pins.C60_ACCEPTANCE_UNSEALED_MAIN}},
+            failed_upload | {"successor": failed_upload["successor"] | {"run_attempt": 2}},
+        ):
+            with self.assertRaises(Denied):
+                pins.validate_continuation_descriptor(value, workflow, reusable)
+
+    def test_acceptance_upload_proof_binds_the_original_graph_and_private_archive(self):
+        pins = operating_cells
+        path = Path(__file__).with_name("fixtures") / "g06-c60-closed-acceptance-upload.json"
+        proof = json.loads(path.read_bytes())
+        self.assertIs(pins.validate_c60_closed_vm(proof, after_upload_delivery=True), proof)
+        with self.assertRaises(Denied):
+            pins.validate_c60_closed_vm(proof, after_capture_delivery=True)
+        with self.assertRaises(Denied):
+            pins.validate_c60_closed_vm(
+                proof | {"previous_acceptance_unsealed_intake_sha256": "0" * 64}, after_upload_delivery=True)
+        self._assert_acceptance_native_graph(proof, pins.C60_ACCEPTANCE_UPLOAD_CHECKS,
+            pins.c60_acceptance_upload_native_projection, run_factory._continuation_c60_acceptance_upload_native)
+
     def test_acceptance_renewal_proof_preserves_its_closed_predecessor_and_original_graph(self):
         pins = operating_cells
         path = Path(__file__).with_name("fixtures") / "g06-c60-closed-acceptance-renewal.json"

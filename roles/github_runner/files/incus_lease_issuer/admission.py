@@ -235,7 +235,8 @@ def _observe_runtime_heartbeat(connected_socket, selected, nonce, token, api_tok
                                       heartbeat_until=time.monotonic() + remaining)
 
 
-def _verify_runtime_native(connected_socket, selected, nonce, token, api_token, *, heartbeat_until=None):
+def _verify_runtime_native(connected_socket, selected, nonce, token, api_token, *, heartbeat_until=None,
+                           confirm_intake=False):
     _root()
     try:
         _validate_policy(selected)
@@ -258,6 +259,12 @@ def _verify_runtime_native(connected_socket, selected, nonce, token, api_token, 
         _receiver_run(selected, who)
         require(_worker(connected_socket, selected) == before
                 and _controls(selected)[0] == controls, "runtime-native-provenance-drift")
+        if confirm_intake:
+            # Finish the full intake census before minting the short native
+            # proof. The intake ticket still uses the original JWT deadline.
+            _socket(connected_socket)
+            require(_controls(selected)[0] == controls
+                    and _worker(connected_socket, selected) == before, "runtime-native-provenance-drift")
         if heartbeat_until is not None:
             require(time.monotonic() < heartbeat_until, "runtime-heartbeat-challenge-expired")
             require(int(time.time()) < who.valid_until, "runtime-native-proof-expired")
@@ -350,14 +357,20 @@ class RootIntakeProof:
 _INTAKE_PROOFS = weakref.WeakSet()
 
 
+def _verify_intake_assignment(connected_socket, selected, nonce, token, api_token):
+    proof = _verify_runtime_native(connected_socket, selected, nonce, token, api_token, confirm_intake=True)
+    _require_native_binding(proof, connected_socket, selected)
+    return proof
+
+
 def verify_intake_native(connected_socket, selected, nonce, token, api_token):
     """Mint from genuine socket/OIDC/assignment, not a caller assertion.
 
     Acquisition is bounded by ORIGINAL JWT expiry, never a renewal. No bearer
     is retained in the ticket, written to disk, hashed or returned to a job.
     """
-    proof = verify_runtime_native(connected_socket, selected, nonce, token, api_token)
-    worker, who = _require_native(proof, connected_socket, selected)
+    proof = _verify_intake_assignment(connected_socket, selected, nonce, token, api_token)
+    worker, who = proof.worker, proof.identity
     remaining = min(600, who.valid_until - int(time.time()) - 31)
     require(remaining > 0, "intake-native-budget")
     ticket = RootIntakeProof(worker, who, nonce, selected, proof.controls, proof.connected,
@@ -416,8 +429,8 @@ def require_intake_native(proof, connected_socket, selected, token, api_token):
     remaining = min(600, int(proof.expires_monotonic - time.monotonic()),
                     proof.identity.valid_until - int(time.time()) - 31)
     require(remaining > 0 and _controls(selected)[0] == proof.controls, "intake-native-budget")
-    current = verify_runtime_native(connected_socket, selected, proof.nonce, token, api_token)
-    worker, who = _require_native(current, connected_socket, selected)
+    current = _verify_intake_assignment(connected_socket, selected, proof.nonce, token, api_token)
+    worker, who = current.worker, current.identity
     require(worker == proof.worker and who == proof.identity and current.controls == proof.controls,
             "intake-native-provenance-drift")
     remaining = min(600, int(proof.expires_monotonic - time.monotonic()),

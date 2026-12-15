@@ -5443,6 +5443,17 @@ C60_ACCEPTANCE_UNSEALED_CHECKS = (152196946930, 152204583948)
 C60_ACCEPTANCE_UNSEALED_GRAPH = "bf4f9fef1740590134fa95bcbf69f127531d36548477831cf974254dc176e948"
 C60_ACCEPTANCE_UNSEALED_PROOF = "8d9e666540313f3a4913424e6041591126e3fca7a123d77e34cd44734a87de18"
 C60_ACCEPTANCE_UNSEALED_WORKFLOW = "62d598fc758dd5fd2d1f3749d9deee67f0578c4a8a256a13cff5a0799b8a36b4"
+C60_ACCEPTANCE_UPLOAD_MAIN = "0de9518cf85654e05d4b252f62b67ddd9cbddd51"
+C60_ACCEPTANCE_UPLOAD_RUN = 49461576160
+C60_ACCEPTANCE_UPLOAD_CHECKS = (152263862696, 152285994586)
+C60_ACCEPTANCE_UPLOAD_BOOTSTRAP = "4764cd60c246aed59eb0c3134bf84f32fe23ae01b4768e6373e3ef458f608faf"
+C60_ACCEPTANCE_UPLOAD_LEASE = "72190b35ad23720d755fd25a0c943782"
+C60_ACCEPTANCE_UPLOAD_GRAPH = "6b0c8052d12cd7c49af33a82bc63c3bb6c81e4bd79d8d32d1f26136f3727fc69"
+C60_ACCEPTANCE_UPLOAD_TERMINAL = "cc4a1b4620d1d65e9eef27a03e824f14c821c220a43158ab0010ad7c1d5b3fc8"
+C60_ACCEPTANCE_UPLOAD_ARCHIVE = "2bd8645cd6a21ee481cc939f723be1a93caf773462bc30f22bfa0ced300a9763"
+C60_ACCEPTANCE_UPLOAD_PROOF = "f41886dd5a62dd266598405b4eaf880cc5b41d8e6bae0af45e319bfc2d4b94ee"
+C60_ACCEPTANCE_UPLOAD_WORKFLOW = "698ae1118d655f4da9306e2e464c9276be5501b231e72b608ad01e19dc503e5f"
+C60_ACCEPTANCE_UPLOAD_REASON = "terminal-original-push-after-closed-acceptance-upload-failure"
 
 
 def c60_tiny_failure_native_projection(run, inventory, checks):
@@ -5547,6 +5558,7 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
     closed_acceptance_pre_engine = closed_acceptance_renewal and "closed_acceptance_pre_engine" in value
     closed_acceptance_capture = closed_acceptance_pre_engine and "closed_acceptance_capture" in value
     acceptance_unsealed = closed_acceptance_capture and "acceptance_unsealed_intake" in value
+    closed_acceptance_upload = acceptance_unsealed and "closed_acceptance_upload" in value
     if followup:
         fields.add("failed_delivery")
     if before_intake:
@@ -5571,6 +5583,8 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         fields.add("closed_acceptance_capture")
     if acceptance_unsealed:
         fields.add("acceptance_unsealed_intake")
+    if closed_acceptance_upload:
+        fields.add("closed_acceptance_upload")
     engine_policy._keys(value, fields)
     ref = engine_policy._keys(value["qualification"], {"path", "sha256"})
     engine_policy._path(ref["path"])
@@ -5593,6 +5607,8 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         reason = C60_ACCEPTANCE_CAPTURE_REASON
     if acceptance_unsealed:
         reason = C60_UNSEALED_REASON
+    if closed_acceptance_upload:
+        reason = C60_ACCEPTANCE_UPLOAD_REASON
     require(type(value["schema"]) is int and value["schema"] == 57
             and value["reason"] == reason
             and ref["sha256"] == FIFTY_SEVENTH_QUALIFICATION,
@@ -5645,6 +5661,10 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         failed = engine_policy._keys(value["acceptance_unsealed_intake"], {"path", "sha256"})
         engine_policy._path(failed["path"])
         require(failed["sha256"] == C60_ACCEPTANCE_UNSEALED_PROOF, "continuation-c60-acceptance-unsealed-proof")
+    if closed_acceptance_upload:
+        failed = engine_policy._keys(value["closed_acceptance_upload"], {"path", "sha256"})
+        engine_policy._path(failed["path"])
+        require(failed["sha256"] == C60_ACCEPTANCE_UPLOAD_PROOF, "continuation-c60-acceptance-upload-proof")
     successor = value["successor"]
     first_parent = C60_PRELEASE_MAIN if followup else FIFTY_SEVENTH_DELIVERY_MAIN
     previous_run = C60_PRELEASE_RUN if followup else FIFTY_SEVENTH_RUN
@@ -5685,6 +5705,9 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
     if acceptance_unsealed:
         first_parent, previous_run, expected_workflow = (
             C60_ACCEPTANCE_UNSEALED_MAIN, C60_ACCEPTANCE_UNSEALED_RUN, C60_ACCEPTANCE_UNSEALED_WORKFLOW)
+    if closed_acceptance_upload:
+        first_parent, previous_run, expected_workflow = (
+            C60_ACCEPTANCE_UPLOAD_MAIN, C60_ACCEPTANCE_UPLOAD_RUN, C60_ACCEPTANCE_UPLOAD_WORKFLOW)
     _validate_pinned_operating_successor(
         successor, workflow_sha256, reusable_sha,
         first_parent=first_parent,
@@ -5735,10 +5758,16 @@ def c60_before_intake_native_projection(run, inventory, checks):
 
 
 def validate_c60_closed_vm(value, *, renewed=False, after_unsealed=False, after_heavy_success=False,
-                           after_closed_acceptance=False, after_capture_delivery=False):
+                           after_closed_acceptance=False, after_capture_delivery=False,
+                           after_upload_delivery=False):
     """Bind a failed run's closed VM and original private archive."""
     reason = C60_CLOSED_REASON
-    if after_capture_delivery:
+    if after_upload_delivery:
+        previous = {"previous_acceptance_unsealed_intake_sha256": C60_ACCEPTANCE_UNSEALED_PROOF}
+        lease, terminal, proof, graph = (C60_ACCEPTANCE_UPLOAD_LEASE, C60_ACCEPTANCE_UPLOAD_TERMINAL,
+                                        C60_ACCEPTANCE_UPLOAD_PROOF, C60_ACCEPTANCE_UPLOAD_GRAPH)
+        reason = C60_ACCEPTANCE_UPLOAD_REASON
+    elif after_capture_delivery:
         previous = {"previous_closed_acceptance_pre_engine_sha256": C60_ACCEPTANCE_PRE_ENGINE_PROOF}
         lease, terminal, proof, graph = (C60_ACCEPTANCE_CAPTURE_LEASE, C60_ACCEPTANCE_CAPTURE_TERMINAL,
                                         C60_ACCEPTANCE_CAPTURE_PROOF, C60_ACCEPTANCE_CAPTURE_GRAPH)
@@ -5795,6 +5824,13 @@ def c60_acceptance_pre_engine_native_projection(run, inventory, checks):
     return _terminal_native_projection(
         run, inventory, checks, FIFTY_SEVENTH_SUCCESSOR_REUSABLE,
         C60_ACCEPTANCE_PRE_ENGINE_GRAPH, C60_ACCEPTANCE_PRE_ENGINE_CHECKS, C60_ACCEPTANCE_PRE_ENGINE_MAIN,
+    )
+
+
+def c60_acceptance_upload_native_projection(run, inventory, checks):
+    return _terminal_native_projection(
+        run, inventory, checks, FIFTY_SEVENTH_SUCCESSOR_REUSABLE,
+        C60_ACCEPTANCE_UPLOAD_GRAPH, C60_ACCEPTANCE_UPLOAD_CHECKS, C60_ACCEPTANCE_UPLOAD_MAIN,
     )
 
 
