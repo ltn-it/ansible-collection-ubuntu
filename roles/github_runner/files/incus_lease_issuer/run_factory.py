@@ -172,7 +172,11 @@ def load_bootstrap(path, expected_sha256, *, heartbeat=False):
     runtime_rpc._capacity_policy(value["capacity"])
     cells = value["cells"]
     require(type(cells) is dict and 0 < len(cells) <= 256, "bootstrap-cells")
-    if type(continuation) is dict and "successful_heavy" in continuation:
+    if type(continuation) is dict and "successful_acceptance" in continuation:
+        require(set(cells) == {operating_cells.selector(case) for case in operating_cells.CASES}
+                and startup_retirement.G06_NO_WAIT_POLICY_FIELD in value,
+                "bootstrap-c60-operating-selectors")
+    elif type(continuation) is dict and "successful_heavy" in continuation:
         require(set(cells) == {policy_registry.profile_selector(
             "application_acceptance", "keycloak-application-acceptance", "ubuntu-24.04")},
             "bootstrap-c60-application-acceptance-selector")
@@ -286,7 +290,7 @@ def _controls(bootstrap):
                 acceptance_sealed_intake_file_stamp=list(sealed_stamp))
         for field in ("closed_vm", "closed_renewal", "closed_heartbeat", "successful_heavy", "closed_acceptance",
                       "closed_acceptance_renewal", "closed_acceptance_pre_engine", "closed_acceptance_capture",
-                      "closed_acceptance_upload", "closed_acceptance_observer"):
+                      "closed_acceptance_upload", "closed_acceptance_observer", "successful_acceptance"):
             if field in qualified[0]:
                 closed, closed_stamp = _c60_closed_vm_receipt(qualified[0], field)
                 controls["operating_continuation"].update({f"{field}_sha256": ledger.digest(closed),
@@ -356,7 +360,7 @@ def _continuation_receipt(value):
             _c60_before_intake_receipt(descriptor)
         for field in ("closed_vm", "closed_renewal", "closed_heartbeat", "successful_heavy", "closed_acceptance",
                       "closed_acceptance_renewal", "closed_acceptance_pre_engine", "closed_acceptance_capture",
-                      "closed_acceptance_upload", "closed_acceptance_observer"):
+                      "closed_acceptance_upload", "closed_acceptance_observer", "successful_acceptance"):
             if field in descriptor:
                 _c60_closed_vm_receipt(descriptor, field)
         if "unsealed_intake" in descriptor:
@@ -519,6 +523,8 @@ def _c60_closed_vm_receipt(descriptor, field="closed_vm"):
     require(raw == ledger.canonical(value), "continuation-c60-closed-vm-canonical")
     if field == "successful_heavy":
         return operating_cells.validate_c60_successful_heavy(value), stamp
+    if field == "successful_acceptance":
+        return operating_cells.validate_c60_successful_acceptance(value), stamp
     if field == "closed_acceptance_observer":
         return operating_cells.validate_c60_acceptance_final_observer(value), stamp
     if field == "closed_acceptance_pre_engine":
@@ -655,8 +661,10 @@ def _fifty_seventh_retired_catalogues(descriptor, receipt):
         require(entry["name"] not in intake, "continuation-c60-acceptance-sealed-entry-replay")
         intake[entry["name"]] = entry["inventory_sha256"]
         require(extended == sealed["catalogues"], "continuation-c60-acceptance-sealed-catalogues")
-    if "closed_acceptance_observer" in descriptor:
-        closed, _ = _c60_closed_vm_receipt(descriptor, "closed_acceptance_observer")
+    for field in ("closed_acceptance_observer", "successful_acceptance"):
+        if field not in descriptor:
+            continue
+        closed, _ = _c60_closed_vm_receipt(descriptor, field)
         for kind, role in (("native_intake_catalogue", "intake"), ("native_run_configuration_catalogue", "configuration")):
             entry = closed["retirement"]["entries"][role]
             require(entry["name"] not in extended[kind], "continuation-c60-closed-vm-entry-replay")
@@ -1268,10 +1276,16 @@ def _continuation_origin_observations(bootstrap, qualified):
             )
         # The newest withdrawal owns the retained common host gate. Each
         # older lease still has its original archive and absence verified.
+        if "successful_acceptance" in descriptor:
+            closed, _ = _c60_closed_vm_receipt(descriptor, "successful_acceptance")
+            current_successor = _revalidate_closed_vm(
+                closed["retirement"], receipt, bootstrap.value["ledger_path"], raw_successor,
+                native_cleanup=True, latest_closed=closed, successful_acceptance=True,
+            )
         if "closed_acceptance_observer" in descriptor:
             closed, _ = _c60_closed_vm_receipt(descriptor, "closed_acceptance_observer")
             current_successor = _revalidate_closed_vm(
-                closed["retirement"], receipt, bootstrap.value["ledger_path"], raw_successor,
+                closed["retirement"], receipt, bootstrap.value["ledger_path"], current_successor or raw_successor,
                 native_cleanup=True, latest_closed=closed, final_observer_failed=True,
             )
         for field in ("closed_acceptance_upload", "closed_acceptance_capture"):
@@ -1671,12 +1685,13 @@ def _require_continuation_bank(path, successor):
 
 
 def _revalidate_closed_vm(retirement, previous, successor_bank, successor, *,
-                          native_cleanup, latest_closed=None, successful=False, final_observer_failed=False):
+                          native_cleanup, latest_closed=None, successful=False, final_observer_failed=False,
+                          successful_acceptance=False):
     """Authenticate the exact original terminal record and continuing scope absence."""
     from . import cleanup_storage, engine_executor, incus_admin, incus_mutation, network_fence, startup_retirement
 
     constants = operating_cells
-    execution_succeeded = successful or final_observer_failed
+    execution_succeeded = successful or final_observer_failed or successful_acceptance
     if final_observer_failed:
         operating_cells.validate_c60_acceptance_final_observer(latest_closed)
         require(native_cleanup and previous["schema"] == 57 and retirement == latest_closed["retirement"],
@@ -1687,6 +1702,15 @@ def _revalidate_closed_vm(retirement, previous, successor_bank, successor, *,
                                constants.C60_ACCEPTANCE_FINAL_OBSERVER_RUN,
                                constants.C60_ACCEPTANCE_FINAL_OBSERVER_CHECKS[0])
         lease_id, native_terminal_sha = latest_closed["lease_id"], latest_closed["native_terminal_sha256"]
+    elif successful_acceptance:
+        operating_cells.validate_c60_successful_acceptance(latest_closed)
+        require(native_cleanup and previous["schema"] == 57 and retirement == latest_closed["retirement"],
+                "continuation-c60-successful-acceptance-history")
+        generation, reusable = 57, constants.FIFTY_SEVENTH_SUCCESSOR_REUSABLE
+        bootstrap_sha = constants.C60_ACCEPTANCE_SUCCESS_BOOTSTRAP
+        source, run_id, job = (constants.C60_ACCEPTANCE_SUCCESS_MAIN, constants.C60_ACCEPTANCE_SUCCESS_RUN,
+                               constants.C60_ACCEPTANCE_SUCCESS_CHECKS[0])
+        lease_id, native_terminal_sha = constants.C60_ACCEPTANCE_SUCCESS_LEASE, constants.C60_ACCEPTANCE_SUCCESS_TERMINAL
     elif successful:
         operating_cells.validate_c60_successful_heavy(latest_closed)
         require(native_cleanup and previous["schema"] == 57 and retirement == latest_closed["retirement"],
@@ -1877,20 +1901,24 @@ def _revalidate_closed_vm(retirement, previous, successor_bank, successor, *,
                     and payload["artifact"] == latest_closed["uploaded_artifact"]
                     and record["owned_instance"]["uuid"] == latest_closed["instance_uuid"],
                     "continuation-c60-acceptance-final-observer-binding")
-        elif successful:
+        elif successful or successful_acceptance:
             from . import operating_custody, signed_context
 
+            if successful_acceptance:
+                reason, profile, scenario = ("continuation-c60-successful-acceptance", "application_acceptance",
+                                             "keycloak-application-acceptance")
+            else:
+                reason, profile, scenario = "continuation-c60-successful-heavy", "heavy", "keycloak-heavy"
             envelope = latest_closed["final_receipt"]
             require(record.get("custody") is None
                     and record["upload_verification"]["state"] == record["upload_transport"]["state"] == "verified",
-                    "continuation-c60-successful-heavy-upload")
+                    reason + "-upload")
             payload = operating_custody.final_receipt_payload(
                 registry, selector, store, lease_id, config.signing_public_key.hex(),
                 issued_at=envelope["receipt"]["issued_at"])
             signed_context.verify_final_receipt(envelope, payload, config.signing_public_key)
             require((payload["profile"], payload["scenario"], payload["target"])
-                    == ("heavy", "keycloak-heavy", "ubuntu-24.04"),
-                    "continuation-c60-successful-heavy-profile")
+                    == (profile, scenario, "ubuntu-24.04"), reason + "-profile")
         else:
             require(record["owned_instance"]["uuid"] == record["custody"]["instance_uuid"],
                     "continuation-closed-vm-record")
@@ -4730,6 +4758,10 @@ def _continuation_native_histories(get, descriptor, receipt, *, allow_resume=Non
             failed, _ = _c60_closed_vm_receipt(descriptor, "closed_acceptance_observer")
             families.append((_continuation_c60_acceptance_final_observer_native, {}, failed["native"],
                              "continuation-c60-acceptance-final-observer-native-drift"))
+        if "successful_acceptance" in descriptor:
+            success, _ = _c60_closed_vm_receipt(descriptor, "successful_acceptance")
+            families.append((_continuation_c60_successful_acceptance_native, {}, success["native"],
+                             "continuation-c60-successful-acceptance-native-drift"))
     retry_lock = threading.Lock()
     retry_workers = {}
     retry_total = 0
@@ -6526,3 +6558,9 @@ def _continuation_c60_acceptance_final_observer_native(get):
     return _terminal_family(get, operating_cells.C60_ACCEPTANCE_FINAL_OBSERVER_RUN,
                             operating_cells.C60_ACCEPTANCE_FINAL_OBSERVER_CHECKS,
                             operating_cells.c60_acceptance_final_observer_native_projection)
+
+
+def _continuation_c60_successful_acceptance_native(get):
+    return _terminal_family(get, operating_cells.C60_ACCEPTANCE_SUCCESS_RUN,
+                            operating_cells.C60_ACCEPTANCE_SUCCESS_CHECKS,
+                            operating_cells.c60_successful_acceptance_native_projection)

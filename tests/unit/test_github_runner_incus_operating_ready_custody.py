@@ -6,11 +6,15 @@ copy, custody window or operating acceptance is proved by this suite.
 """
 from contextlib import contextmanager
 from copy import deepcopy
+import errno
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import sys
+import threading
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -21,7 +25,7 @@ import test_github_runner_incus_mutation as mutation_fixtures
 import test_github_runner_incus_preparation as preparation_fixtures
 from incus_lease_issuer import (cell_contract, engine_policy, engine_executor,
     identity, incus_admin, incus_mutation, ledger, network_fence, operating_cells, operating_custody as custody,
-    policy_registry, preparation)
+    policy_registry, preparation, root_session)
 from incus_lease_issuer.identity import Denied
 
 CASE = "failure"
@@ -238,6 +242,59 @@ class RootOperatingReadyCustodyTests(unittest.TestCase):
             self.assertEqual(self.server.requests, requests)
             self.assertEqual(self.store.read(self.lease), before)
 
+    def test_ready_defers_only_when_the_preparation_lock_is_busy(self):
+        before = self.store.read(self.lease)
+        ack = self.control / "root-operating-ready.json"
+        def tick():
+            return custody.operating_ready_tick(str(self.io.config), self.io.sha, self.registry,
+                SELECTOR, self.store, self.lease, self.engine.receipt)
+
+        with self.io.lock.open("rb") as held_lock, \
+             mock.patch.object(engine_executor, "_retained") as retained:
+            fcntl.flock(held_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertIsNone(tick())
+            retained.assert_not_called()
+            self.assertEqual(self.store.read(self.lease), before)
+            self.assertFalse(ack.exists())
+        with mock.patch.object(engine_executor, "_retained",
+                               side_effect=BlockingIOError(errno.EAGAIN, "after lock acquisition")):
+            with self.assertRaises(BlockingIOError):
+                tick()
+
+    def test_ready_defers_a_held_incus_operation_without_acknowledging_the_vm(self):
+        before = self.store.read(self.lease)
+        certificate = next(row["target"] for row in before["effects"].values()
+                           if row["operation"] == "certificate-create")
+        owner = SimpleNamespace(incus=self.target, engine_descriptor_bytes=ledger.canonical(self.descriptor),
+                                creator_targets={"certificate-create": certificate})
+        observer = mock.Mock()
+        observer.stop_inventory.side_effect = [Denied("mutation-instance-operation-held"),
+                                                Denied("mutation-instance-owner")]
+        with mock.patch.object(engine_executor, "_retained", return_value=(self.engine.manifest, None, None)), \
+             mock.patch.object(cell_contract, "owned_cell_for_observation", return_value=owner), \
+             mock.patch.object(incus_mutation, "RootIncusCleanup", return_value=observer):
+            self.assertIsNone(custody.operating_ready_tick(str(self.io.config), self.io.sha, self.registry,
+                SELECTOR, self.store, self.lease, self.engine.receipt))
+            with self.assertRaisesRegex(Denied, "mutation-instance-owner"):
+                custody.operating_ready_tick(str(self.io.config), self.io.sha, self.registry,
+                    SELECTOR, self.store, self.lease, self.engine.receipt)
+        self.assertEqual(self.store.read(self.lease), before)
+        self.assertFalse((self.control / "root-operating-ready.json").exists())
+
+    def test_completion_waits_only_for_a_bounded_preparation_lock_entry(self):
+        path, digest = str(self.io.config), self.io.sha
+        with self.io.lock.open("rb") as held_lock:
+            fcntl.flock(held_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaises(BlockingIOError), preparation.preparation_lock(path, digest, wait_seconds=0.01):
+                self.fail("the held file lock must prevent entry")
+            release = threading.Timer(0.1, fcntl.flock, args=(held_lock, fcntl.LOCK_UN))
+            release.start()
+            try:
+                with root_session._session(path, digest, wait_seconds=2) as session:
+                    self.assertEqual(root_session._require_session(session).sha256, digest)
+            finally:
+                release.join()
+
     def test_root_ack_precedes_actual_exit23_and_exact_stopped_outcome(self):
         self.launch()
         self.assertIsNone(self.owned.proc.poll())
@@ -293,6 +350,14 @@ class RootOperatingReadyCustodyTests(unittest.TestCase):
         self.stopped_and_withdrawn()
         with self.assertRaisesRegex(Denied, "operating-outcome-ready-not-bound"):
             self.outcome()
+
+    def test_operating_engine_uses_private_shared_memory(self):
+        (self.control / "operating-created.json").unlink()
+        self.control.rmdir()
+        with mock.patch.object(engine_policy, "ENGINE", self.engine.original):
+            manifest = engine_policy.compile_engine_policy(self.engine.prepared.engine_descriptor_path,
+                                                           self.engine.prepared.engine_descriptor_sha256)
+        self.assertIn(engine_policy.BUSINESS_SHM_TMPFS, manifest.argv)
 
     def test_operating_pre_vm_cleanup_binds_staged_image(self):
         (self.control / "operating-created.json").unlink()

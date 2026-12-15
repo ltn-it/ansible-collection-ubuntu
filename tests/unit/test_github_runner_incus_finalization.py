@@ -32,6 +32,62 @@ class GuardTests(unittest.TestCase):
 
 
 @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0, "private Root Linux EE only")
+class OperatingFailureDiagnosticTests(unittest.TestCase):
+    def test_unexpected_terminal_failure_keeps_diagnostics_without_an_acceptance_receipt(self):
+        from contextlib import nullcontext
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+
+        from incus_lease_issuer import engine_graph_prune, evidence_export, operating_cells, operating_custody
+        from incus_lease_issuer import startup_retirement
+
+        uuid = "12345678-1234-4234-8234-123456789abc"
+        digest = "a" * 64
+        empty = hashlib.sha256(b"").hexdigest()
+        actual = {"pid": 33, "start_ticks": 44, "boot_id": uuid, "container_id": "b" * 64,
+                  "manifest_sha256": digest, "exit_code": 2, "signal": None, "observed_at": 10,
+                  "stdout_bytes": 0, "stdout_sha256": empty, "stdout_state": "complete",
+                  "stderr_bytes": 0, "stderr_sha256": empty, "stderr_state": "complete"}
+        store = mock.Mock()
+        store.read_policy.return_value = {"retention_seconds": 0}
+        record = {"state": "retained", "policy_sha256": digest, "native_terminal": {"conclusion": "failure"},
+                  "identity": {"run_id": 105, "caller_sha": "1" * 40, "reusable_sha": "2" * 40},
+                  "custody": {}, "owned_instance": {"uuid": uuid}, "cell_sha256": digest,
+                  "effects": {"start": {"engine_exit": actual}}}
+        with TemporaryDirectory(dir="/run/proof") as tmp:
+            runroot = Path(tmp) / "run"
+            output = Path(tmp) / "out"
+            runroot.mkdir(mode=0o700)
+            output.mkdir(mode=0o700)
+            owner = SimpleNamespace(lease_id="3" * 32, engine_descriptor_sha256=digest, engine_policy_sha256=digest,
+                                    creators={"engine-start": {"id": "start"}},
+                                    incus={"instance": operating_cells.instance_name("failure", 105)},
+                                    engine_descriptor_bytes=ledger.canonical({"engine": {"runroot": str(runroot)},
+                                        "output_path": str(output), "environment": {
+                                            "QUALITY_INPUT_PROFILE": "operating", "QUALITY_OPERATING_CASE": "failure"}}))
+            runtime = SimpleNamespace(path="runtime.json", sha256=digest)
+            with mock.patch.object(operating_custody, "require_cleanup_allowed", return_value=False), \
+                 mock.patch.object(operating_custody, "_custody_record"), \
+                 mock.patch.object(operating_custody, "validate_instance_record"), \
+                 mock.patch.object(ledger, "_validate_engine_exit"), \
+                 mock.patch.object(operating_custody, "operating_outcome",
+                                   side_effect=Denied("operating-outcome-not-expected-failure")), \
+                 mock.patch.object(startup_retirement, "preserve_custody_failure", return_value=("private", digest)), \
+                 mock.patch.object(engine_graph_prune, "_diagnostics", return_value=digest), \
+                 mock.patch.object(evidence_export, "_quota", side_effect=lambda *_: nullcontext()):
+                inputs = (runtime, None, "operating-failure", store, owner)
+                receipt = finalization._operating_evidence(*inputs, record, session=object(), released=False)
+                path = Path(evidence_export._spool_directory(str(runroot))) / "operating-finalization.json"
+                evidence = identity.decode_json(path.read_bytes())
+                self.assertEqual(receipt, ledger.digest(evidence))
+                self.assertFalse(evidence["quality_pass"])
+                self.assertNotIn("stopped_receipt", evidence)
+                with self.assertRaisesRegex(Denied, "finalization-operating-stopped-receipt-missing"):
+                    finalization._operating_evidence(*inputs, dict(record, state="closed"), session=object(),
+                                                   released=True, observation=True)
+
+
+@unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0, "private Root Linux EE only")
 class RootFinalizationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

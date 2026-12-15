@@ -349,7 +349,8 @@ class _BankReadObservation:
 class _ShortLockWait:
     """One brief wait for acquiring a runtime lock before doing any work."""
 
-    def __init__(self):
+    def __init__(self, *, seconds=0.25):
+        self.seconds = seconds
         self.deadline = None
 
     def retry(self, error):
@@ -357,7 +358,7 @@ class _ShortLockWait:
             return False
         now = time.monotonic()
         if self.deadline is None:
-            self.deadline = now + 0.25
+            self.deadline = now + self.seconds
         remaining = self.deadline - now
         if remaining <= 0:
             return False
@@ -1771,7 +1772,7 @@ class Ledger:
                  "observed_at": observed_at, "stdout_bytes": stdout_bytes, "stdout_sha256": stdout_sha256,
                  "stdout_state": stdout_state, "stderr_bytes": stderr_bytes, "stderr_sha256": stderr_sha256,
                  "stderr_state": stderr_state}
-        with self._transaction() as state:
+        with self._transaction(lock_wait=_ShortLockWait(seconds=5)) as state:
             _, effect = self._engine_observation(state, identifier, effect_id)
             _validate_engine_exit(value, effect)
             if "engine_exit" in effect:
