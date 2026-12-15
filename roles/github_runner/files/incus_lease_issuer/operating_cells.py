@@ -5461,6 +5461,14 @@ C60_ACCEPTANCE_SEALED_GRAPH = "6b1d7a0764a4f4d0a6a0fa17b29b95b24780907e62ec0626a
 C60_ACCEPTANCE_SEALED_PROOF = "9a96b65df109ea429a04e122219f8e5a8da1deca7f25223f9e129c327f2b5549"
 C60_ACCEPTANCE_SEALED_WORKFLOW = "d006e6f7644b81495b781b524e1d3a7f567d384d5ba67e348f4485e457bd8000"
 C60_ACCEPTANCE_SEALED_REASON = "terminal-original-push-after-sealed-intake-without-configuration"
+C60_ACCEPTANCE_FINAL_OBSERVER_MAIN = "dd4cf755a3b95cba68c44fee2b8b5228a00bb53e"
+C60_ACCEPTANCE_FINAL_OBSERVER_RUN = 49505005636
+C60_ACCEPTANCE_FINAL_OBSERVER_CHECKS = (152411724881, 152440126233)
+C60_ACCEPTANCE_FINAL_OBSERVER_GRAPH = "fdad620ca959b97e6ac85858f603c9283e1033be9efd530d422404a2d8eab13f"
+C60_ACCEPTANCE_FINAL_OBSERVER_PROOF = "c06a87baf32b4a08de41b50e27809bed8c2fc5001c799e508639b8fac6cbd931"
+C60_ACCEPTANCE_FINAL_OBSERVER_WORKFLOW = "a543912d79c68a0d721d4144972a9bb8183bb765fea10cd5ece6aa517696e29b"
+C60_ACCEPTANCE_FINAL_OBSERVER_BOOTSTRAP = "08cfee7eced4cbde0db134c1a641daf13b53d011b01d64b84cf80af61a566317"
+C60_ACCEPTANCE_FINAL_OBSERVER_REASON = "terminal-original-push-after-closed-acceptance-observer-failure"
 
 
 def c60_tiny_failure_native_projection(run, inventory, checks):
@@ -5564,6 +5572,41 @@ def validate_c60_acceptance_sealed_intake(value):
     return value
 
 
+def c60_acceptance_final_observer_native_projection(run, inventory, checks):
+    graph = _terminal_native_projection(
+        run, inventory, checks, FIFTY_SEVENTH_SUCCESSOR_REUSABLE,
+        C60_ACCEPTANCE_FINAL_OBSERVER_GRAPH, C60_ACCEPTANCE_FINAL_OBSERVER_CHECKS,
+        C60_ACCEPTANCE_FINAL_OBSERVER_MAIN)
+    terminal = graph["run"]
+    jobs = {row["id"]: row for row in graph["jobs"] if row["runner_id"] == 78 or row["runner_group_id"] == 8}
+    execution, observer = C60_ACCEPTANCE_FINAL_OBSERVER_CHECKS
+    require((terminal["id"], terminal["run_attempt"], terminal["head_sha"], terminal["event"],
+             terminal["head_branch"], terminal["status"], terminal["conclusion"])
+            == (C60_ACCEPTANCE_FINAL_OBSERVER_RUN, 1, C60_ACCEPTANCE_FINAL_OBSERVER_MAIN,
+                "push", "main", "completed", "failure")
+            and set(jobs) == {execution, observer}
+            and all((row["runner_id"], row["runner_group_id"], row["status"]) == (78, 8, "completed")
+                    for row in jobs.values())
+            and jobs[execution]["conclusion"] == "success" and jobs[observer]["conclusion"] == "failure",
+            "continuation-c60-acceptance-final-observer-native")
+    return graph
+
+
+def validate_c60_acceptance_final_observer(value):
+    engine_policy._keys(value, {"schema", "state", "native", "previous_qualification_sha256",
+                                "previous_acceptance_sealed_intake_sha256", "retirement", "catalogues",
+                                "lease_id", "native_terminal_sha256", "host_ifindex",
+                                "uploaded_artifact", "instance_uuid"})
+    require(type(value["schema"]) is int and value["schema"] == 1
+            and value["state"] == C60_ACCEPTANCE_FINAL_OBSERVER_REASON
+            and value["previous_qualification_sha256"] == FIFTY_SEVENTH_QUALIFICATION
+            and value["previous_acceptance_sealed_intake_sha256"] == C60_ACCEPTANCE_SEALED_PROOF
+            and ledger.digest(value) == C60_ACCEPTANCE_FINAL_OBSERVER_PROOF
+            and ledger.digest(value["native"]) == C60_ACCEPTANCE_FINAL_OBSERVER_GRAPH,
+            "continuation-c60-acceptance-final-observer-evidence")
+    return value
+
+
 def fifty_seventh_native_projection(run, inventory, checks):
     return _terminal_native_projection(
         run, inventory, checks, FIFTY_SEVENTH_REUSABLE,
@@ -5593,6 +5636,7 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
     acceptance_unsealed = closed_acceptance_capture and "acceptance_unsealed_intake" in value
     closed_acceptance_upload = acceptance_unsealed and "closed_acceptance_upload" in value
     acceptance_sealed = closed_acceptance_upload and "acceptance_sealed_intake" in value
+    final_observer_failed = acceptance_sealed and "closed_acceptance_observer" in value
     if followup:
         fields.add("failed_delivery")
     if before_intake:
@@ -5621,6 +5665,8 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         fields.add("closed_acceptance_upload")
     if acceptance_sealed:
         fields.add("acceptance_sealed_intake")
+    if final_observer_failed:
+        fields.add("closed_acceptance_observer")
     engine_policy._keys(value, fields)
     ref = engine_policy._keys(value["qualification"], {"path", "sha256"})
     engine_policy._path(ref["path"])
@@ -5647,6 +5693,8 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         reason = C60_ACCEPTANCE_UPLOAD_REASON
     if acceptance_sealed:
         reason = C60_ACCEPTANCE_SEALED_REASON
+    if final_observer_failed:
+        reason = C60_ACCEPTANCE_FINAL_OBSERVER_REASON
     require(type(value["schema"]) is int and value["schema"] == 57
             and value["reason"] == reason
             and ref["sha256"] == FIFTY_SEVENTH_QUALIFICATION,
@@ -5707,6 +5755,11 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         failed = engine_policy._keys(value["acceptance_sealed_intake"], {"path", "sha256"})
         engine_policy._path(failed["path"])
         require(failed["sha256"] == C60_ACCEPTANCE_SEALED_PROOF, "continuation-c60-acceptance-sealed-proof")
+    if final_observer_failed:
+        failed = engine_policy._keys(value["closed_acceptance_observer"], {"path", "sha256"})
+        engine_policy._path(failed["path"])
+        require(failed["sha256"] == C60_ACCEPTANCE_FINAL_OBSERVER_PROOF,
+                "continuation-c60-acceptance-final-observer-proof")
     successor = value["successor"]
     first_parent = C60_PRELEASE_MAIN if followup else FIFTY_SEVENTH_DELIVERY_MAIN
     previous_run = C60_PRELEASE_RUN if followup else FIFTY_SEVENTH_RUN
@@ -5753,6 +5806,10 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
     if acceptance_sealed:
         first_parent, previous_run, expected_workflow = (
             C60_ACCEPTANCE_SEALED_MAIN, C60_ACCEPTANCE_SEALED_RUN, C60_ACCEPTANCE_SEALED_WORKFLOW)
+    if final_observer_failed:
+        first_parent, previous_run, expected_workflow = (
+            C60_ACCEPTANCE_FINAL_OBSERVER_MAIN, C60_ACCEPTANCE_FINAL_OBSERVER_RUN,
+            C60_ACCEPTANCE_FINAL_OBSERVER_WORKFLOW)
     _validate_pinned_operating_successor(
         successor, workflow_sha256, reusable_sha,
         first_parent=first_parent,
