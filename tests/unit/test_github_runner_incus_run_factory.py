@@ -507,6 +507,29 @@ class RootBootstrapTests(unittest.TestCase):
         with self.assertRaisesRegex(Denied, "^intake-snapshot-offer-proof$"):
             factory.require_bootstrap_snapshot_discovery(proof, self.server, proof.policy)
 
+    def test_snapshot_configuration_reader_rechecks_exact_queued_parent_within_proof(self):
+        snapshot = "a" * 64
+        challenge = factory.challenge_bootstrap(self.server, self.bootstrap, self.selector,
+                                                snapshot_receipt_sha256=snapshot)
+        self.native.claims["aud"] = challenge["audience"]
+        token = self.native.token()
+        proof = factory.verify_bootstrap_native(self.server, self.bootstrap, self.selector,
+            challenge["nonce"], token, "synthetic-job-token", snapshot_receipt_sha256=snapshot)
+        arguments = (proof, self.server, proof.policy, token, "synthetic-job-token")
+        self.native.run["status"] = "queued"
+        with mock.patch.object(identity.time, "sleep",
+                               side_effect=lambda _: self.native.run.update(status="in_progress")) as wait:
+            worker, who, _ = factory.require_bootstrap_intake_reader(*arguments)
+        self.assertEqual((worker, who), (proof.worker, proof.identity))
+        wait.assert_called_once_with(1)
+
+        self.native.run["status"] = "queued"
+        with (mock.patch.object(identity.time, "time", return_value=proof.identity.valid_until - 31),
+              mock.patch.object(identity.time, "sleep") as wait,
+              self.assertRaisesRegex(Denied, "^bootstrap-native-denied$")):
+            factory.require_bootstrap_intake_reader(*arguments)
+        wait.assert_not_called()
+
     def test_snapshot_discovery_requires_same_socket_and_remaining_original_authority(self):
         proof, _ = self.mint()
         with mock.patch.object(factory, "_native", side_effect=AssertionError("duplicate native discovery")):

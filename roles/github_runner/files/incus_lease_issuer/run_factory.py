@@ -279,6 +279,11 @@ def _controls(bootstrap):
                 unsealed, unsealed_stamp = _c60_unsealed_intake_receipt(qualified[0], field)
                 controls["operating_continuation"].update({
                     f"{field}_sha256": ledger.digest(unsealed), f"{field}_file_stamp": list(unsealed_stamp)})
+        if "acceptance_sealed_intake" in qualified[0]:
+            sealed, sealed_stamp = _c60_acceptance_sealed_intake_receipt(qualified[0])
+            controls["operating_continuation"].update(
+                acceptance_sealed_intake_sha256=ledger.digest(sealed),
+                acceptance_sealed_intake_file_stamp=list(sealed_stamp))
         for field in ("closed_vm", "closed_renewal", "closed_heartbeat", "successful_heavy", "closed_acceptance",
                       "closed_acceptance_renewal", "closed_acceptance_pre_engine", "closed_acceptance_capture",
                       "closed_acceptance_upload"):
@@ -347,6 +352,8 @@ def _continuation_receipt(value):
                 _c60_closed_vm_receipt(descriptor, field)
         if "unsealed_intake" in descriptor:
             _c60_unsealed_intake_receipt(descriptor)
+        if "acceptance_sealed_intake" in descriptor:
+            _c60_acceptance_sealed_intake_receipt(descriptor)
     elif descriptor["schema"] == 56 or receipt.get("schema") == 56:
         require(descriptor["schema"] == receipt.get("schema") == 56,
                 "continuation-fifty-sixth-receipt-kind")
@@ -486,6 +493,15 @@ def _c60_unsealed_intake_receipt(descriptor, field="unsealed_intake"):
     return validate(value), stamp
 
 
+def _c60_acceptance_sealed_intake_receipt(descriptor):
+    reference = descriptor["acceptance_sealed_intake"]
+    proof, raw, stamp = installation._file(reference["path"], MAX_POLICY, private=True, keep=True)
+    require(proof.sha256 == reference["sha256"], "continuation-c60-acceptance-sealed-drift")
+    value = identity.decode_json(raw)
+    require(raw == ledger.canonical(value), "continuation-c60-acceptance-sealed-canonical")
+    return operating_cells.validate_c60_acceptance_sealed_intake(value), stamp
+
+
 def _c60_closed_vm_receipt(descriptor, field="closed_vm"):
     reference = descriptor[field]
     proof, raw, stamp = installation._file(reference["path"], MAX_POLICY, private=True, keep=True)
@@ -621,6 +637,13 @@ def _fifty_seventh_retired_catalogues(descriptor, receipt):
             require(entry["name"] not in extended[kind], "continuation-c60-closed-vm-entry-replay")
             extended[kind][entry["name"]] = entry["inventory_sha256"]
         require(extended == closed["catalogues"], "continuation-c60-closed-vm-catalogues")
+    if "acceptance_sealed_intake" in descriptor:
+        sealed, _ = _c60_acceptance_sealed_intake_receipt(descriptor)
+        entry = sealed["sealed_intake"]
+        intake = extended["native_intake_catalogue"]
+        require(entry["name"] not in intake, "continuation-c60-acceptance-sealed-entry-replay")
+        intake[entry["name"]] = entry["inventory_sha256"]
+        require(extended == sealed["catalogues"], "continuation-c60-acceptance-sealed-catalogues")
     return extended
 
 
@@ -1266,6 +1289,13 @@ def _continuation_origin_observations(bootstrap, qualified):
             _revalidate_unsealed_intake_prefix(unsealed["intake_prefix"], operating_cells.C60_ACCEPTANCE_UNSEALED_RUN,
                 operating_cells.C60_ACCEPTANCE_UNSEALED_MAIN, operating_cells.FIFTY_SEVENTH_SUCCESSOR_REUSABLE,
                 operating_cells.C60_ACCEPTANCE_UNSEALED_CHECKS[0], reason="continuation-c60-acceptance-unsealed")
+        if "acceptance_sealed_intake" in descriptor:
+            sealed, _ = _c60_acceptance_sealed_intake_receipt(descriptor)
+            _revalidate_sealed_intake_only_prelease(
+                {**sealed, "previous_qualification": receipt}, bootstrap.value["ledger_path"], 57,
+                operating_cells.C60_ACCEPTANCE_SEALED_RUN, operating_cells.C60_ACCEPTANCE_SEALED_MAIN,
+                operating_cells.FIFTY_SEVENTH_SUCCESSOR_REUSABLE, operating_cells.C60_ACCEPTANCE_SEALED_CHECKS[0],
+                "continuation-c60-acceptance-sealed")
         fifty_seventh_catalogues = _fifty_seventh_retired_catalogues(descriptor, receipt)
         receipt = receipt["previous_qualification"]
         schema = 56
@@ -4117,6 +4147,9 @@ def _revalidate_sealed_intake_only_prelease(receipt, successor_bank, original_sc
             proof, _, _ = installation._file(str(Path(bank["path"]) / "state.json"), MAX_POLICY, private=True)
             require(proof.sha256 == bank["state_file_sha256"] and not state["leases"] and not state["tokens"],
                     reason + "-original-prelease-state")
+            if "state_file_inode" in bank:
+                require((proof.device, proof.inode) == (bank["state_file_device"], bank["state_file_inode"]),
+                        reason + "-original-state-file-identity")
     archive = receipt["sealed_intake"]
     directory = Path(run_intake.ROOT) / archive["name"]
     fd = installation._open_directory(str(directory))
@@ -4640,6 +4673,10 @@ def _continuation_native_histories(get, descriptor, receipt, *, allow_resume=Non
             failed, _ = _c60_closed_vm_receipt(descriptor, "closed_acceptance_upload")
             families.append((_continuation_c60_acceptance_upload_native, {}, failed["native"],
                              "continuation-c60-acceptance-upload-native-drift"))
+        if "acceptance_sealed_intake" in descriptor:
+            failed, _ = _c60_acceptance_sealed_intake_receipt(descriptor)
+            families.append((_continuation_c60_acceptance_sealed_native, {}, failed["native"],
+                             "continuation-c60-acceptance-sealed-native-drift"))
     retry_lock = threading.Lock()
     retry_workers = {}
     retry_total = 0
@@ -4683,7 +4720,8 @@ def _continuation_native_histories(get, descriptor, receipt, *, allow_resume=Non
 
 @identity._diagnostic_step("native-current")
 def _native(connected, selected, nonce, token, api_token, *, check_origin=True, check_host_resources=True,
-            history_resume_until=None, maps_retry_until=None, finish_maps_retry_until=None):
+            history_resume_until=None, assignment_retry_until=None,
+            maps_retry_until=None, finish_maps_retry_until=None):
     admission._secret(token); admission._secret(api_token)
     resumed = False
     controls = _controls(selected.bootstrap)
@@ -4703,7 +4741,11 @@ def _native(connected, selected, nonce, token, api_token, *, check_origin=True, 
         base = selected.bootstrap.value["source_identity"]
         require(worker.runner_id == base["runner_id"] and worker.uid == base["service_uid"], "bootstrap-native-worker")
         continuation = selected.bootstrap.value.get("operating_continuation") or {}
-        queue_deadline = history_resume_until if continuation.get("schema") in {35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57} else None
+        queue_deadline = assignment_retry_until
+        if queue_deadline is None and continuation.get("schema") in {
+            35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57,
+        }:
+            queue_deadline = history_resume_until
         who, workflow = identity.verify_github_workflow_assignment(token, selected.identity, audience=ledger.AUDIENCE + nonce,
             peer_uid=worker.uid, access_token=api_token, clock=time.time, queued_parent_retry_until=queue_deadline)
         reader = identity.HTTPSReader()
@@ -4895,8 +4937,15 @@ def _require_bootstrap_native(proof, connected, selected, token, api_token, *, c
                 and (not (resample_maps or resample_finish_maps)
                      or selected.purpose == "execution"),
                 "bootstrap-configuration-purpose")
+        assignment_retry_until = None
+        if proof.snapshot_receipt_sha256 is not None:
+            # A sealed snapshot can be reopened while unrelated jobs are being
+            # scheduled. Retry only the existing current-assignment read within
+            # the already authenticated configuration proof's remaining time.
+            assignment_retry_until = int(time.time()) + _bootstrap_remaining(proof)
         worker, who, controls, started = _native(connected, selected, proof.nonce, token, api_token,
             check_origin=False, check_host_resources=check_host_resources,
+            assignment_retry_until=assignment_retry_until,
             maps_retry_until=proof.expires_monotonic if resample_maps else None,
             finish_maps_retry_until=proof.expires_monotonic if resample_finish_maps else None)
         require((worker, who, controls, started) == (proof.worker, proof.identity, proof.controls_sha256, proof.job_started_at),
@@ -6407,3 +6456,9 @@ def _continuation_c60_acceptance_unsealed_native(get):
     return _terminal_family(get, operating_cells.C60_ACCEPTANCE_UNSEALED_RUN,
                             operating_cells.C60_ACCEPTANCE_UNSEALED_CHECKS,
                             operating_cells.c60_acceptance_unsealed_native_projection)
+
+
+def _continuation_c60_acceptance_sealed_native(get):
+    return _terminal_family(get, operating_cells.C60_ACCEPTANCE_SEALED_RUN,
+                            operating_cells.C60_ACCEPTANCE_SEALED_CHECKS,
+                            operating_cells.c60_acceptance_sealed_native_projection)

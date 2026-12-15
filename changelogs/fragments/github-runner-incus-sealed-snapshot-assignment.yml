@@ -1,0 +1,5 @@
+---
+bugfixes:
+  - Keep the protected Incus configuration readback within its original
+    authorization when GitHub briefly shows the assigned job's parent run as
+    queued while other jobs are scheduled.
