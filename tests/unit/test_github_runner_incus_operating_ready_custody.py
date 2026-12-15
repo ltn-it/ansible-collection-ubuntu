@@ -294,6 +294,22 @@ class RootOperatingReadyCustodyTests(unittest.TestCase):
         with self.assertRaisesRegex(Denied, "operating-outcome-ready-not-bound"):
             self.outcome()
 
+    def test_operating_pre_vm_cleanup_binds_staged_image(self):
+        (self.control / "operating-created.json").unlink()
+        self.control.rmdir()
+        self.supervisor.program("import sys; sys.exit(2)")
+        self.owned = self.supervisor.launch()
+        self.assertEqual(self.supervisor.finish(self.owned).exit_code, 2)
+        self.assertNotIn("owned_instance", self.store.read(self.lease))
+
+        with mock.patch.object(engine_policy, "ENGINE", self.engine.original):
+            owner = cell_contract.owned_cell_for_cleanup(self.registry, SELECTOR, self.store, self.lease)
+        staged = owner.creators["image-copy"]
+        effect = self.store.read(self.lease)["effects"][staged["id"]]
+        self.assertEqual(staged["target"], "image:" + self.target["project"] + ":" + operating_cells.IMAGE)
+        self.assertEqual(staged["sha256"], ledger.digest(effect))
+        self.assertEqual(effect["state"], "verified")
+
     def test_no_hint_is_readonly_and_stopped_vm_cannot_ack(self):
         self.launch()
         (self.control / "operating-created.json").unlink()

@@ -540,7 +540,10 @@ def _owned_cell(registry, selector, store, lease_id, *, live):
         "fence-create": "fence:" + lease_id,
         "engine-start": "engine:lit-lease-" + lease_id}
     from . import operating_cells
-    if env.get("QUALITY_INPUT_PROFILE") != "operating" and operating_cells.uses_cached_vm_image(env):
+    # Older Operating records can predate the private copy. When a copy was
+    # staged, authenticate its exact project and fingerprint for cleanup.
+    copied_image = any(effect["operation"] == "image-copy" for effect in record["effects"].values())
+    if operating_cells.uses_cached_vm_image(env) and (env["QUALITY_INPUT_PROFILE"] != "operating" or copied_image):
         expected["image-copy"] = "image:" + incus["project"] + ":" + operating_cells.IMAGE
     creators = {}
     for operation in (*expected, "certificate-create"):
