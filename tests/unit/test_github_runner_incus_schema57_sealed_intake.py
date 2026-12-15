@@ -634,6 +634,42 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
                     commit | {"parents": [{"sha": pins.C60_ACCEPTANCE_FINAL_OBSERVER_MAIN}]},
                     operating, SUCCESSOR, fresh["run_id"], operating_reusable)
 
+            recovery_workflow, recovery_reusable = "c" * 64, "d" * 40
+            recovery = fresh | {
+                "run_id": pins.C60_OPERATING_SKIPPED_RUN + 1,
+                "first_parent": pins.C60_OPERATING_SKIPPED_MAIN,
+                "source_workflow_sha256": recovery_workflow,
+                "reusable_sha": recovery_reusable,
+            }
+            skipped = operating | {
+                "reason": pins.C60_OPERATING_SKIPPED_REASON,
+                "operating_skipped": {"path": "/previous/operating-skipped.json",
+                                      "sha256": pins.C60_OPERATING_SKIPPED_PROOF},
+                "successor": recovery,
+            }
+            with (
+                mock.patch.object(pins, "C60_OPERATING_RECOVERY_WORKFLOW", recovery_workflow),
+                mock.patch.object(pins, "C60_OPERATING_RECOVERY_REUSABLE", recovery_reusable),
+            ):
+                pins.validate_continuation_descriptor(operating, operating_workflow, operating_reusable)
+                pins.validate_continuation_descriptor(skipped, recovery_workflow, recovery_reusable)
+                recovery_commit = commit | {"parents": [{"sha": pins.C60_OPERATING_SKIPPED_MAIN}]}
+                pins.validate_continuation_commit(recovery_commit, skipped, SUCCESSOR, recovery["run_id"],
+                                                  recovery_reusable)
+                for value in (
+                    {key: rule for key, rule in skipped.items() if key != "successful_acceptance"},
+                    skipped | {"operating_skipped": operating["successful_acceptance"]},
+                    skipped | {"successor": fresh},
+                    skipped | {"successor": recovery | {"run_id": pins.C60_OPERATING_SKIPPED_RUN}},
+                    skipped | {"successor": recovery | {"source_sha": pins.C60_OPERATING_SKIPPED_MAIN}},
+                    skipped | {"successor": recovery | {"run_attempt": 2}},
+                ):
+                    with self.assertRaises(Denied):
+                        pins.validate_continuation_descriptor(value, recovery_workflow, recovery_reusable)
+                with self.assertRaisesRegex(Denied, "continuation-first-parent"):
+                    pins.validate_continuation_commit(commit, skipped, SUCCESSOR, recovery["run_id"],
+                                                      recovery_reusable)
+
     def test_acceptance_upload_proof_binds_the_original_graph_and_private_archive(self):
         pins = operating_cells
         path = Path(__file__).with_name("fixtures") / "g06-c60-closed-acceptance-upload.json"
@@ -811,9 +847,35 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
                 {"successful_acceptance": reference}, "successful_acceptance"), (proof, stamp))
         read.assert_called_once_with(reference["path"], run_factory.MAX_POLICY, private=True, keep=True)
 
-    def _assert_acceptance_native_graph(self, proof, check_ids, projection, fetch):
+    def test_skipped_operating_original_preserves_its_empty_bank_and_native_checks(self):
+        pins = operating_cells
+        path = Path(__file__).with_name("fixtures") / "g06-c60-operating-skipped.json"
+        raw = path.read_bytes()
+        proof = json.loads(raw)
+        self.assertEqual(raw, ledger.canonical(proof))
+        self.assertIs(pins.validate_c60_operating_skipped(proof), proof)
+        self._assert_acceptance_native_graph(
+            proof, pins.C60_OPERATING_SKIPPED_CHECKS, pins.c60_operating_skipped_native_projection,
+            run_factory._continuation_c60_operating_skipped_native, reusable=pins.C60_OPERATING_SUCCESSOR_REUSABLE,
+        )
+        reference = {"path": "/previous/operating-skipped.json", "sha256": pins.C60_OPERATING_SKIPPED_PROOF}
+        stamp = (1, 2, 3)
+        with mock.patch.object(run_factory.installation, "_file", return_value=(
+            SimpleNamespace(sha256=reference["sha256"]), raw, stamp,
+        )):
+            self.assertEqual(run_factory._c60_operating_skipped_receipt({"operating_skipped": reference}), (proof, stamp))
+        for change in (
+            {"previous_successful_acceptance_sha256": "0" * 64},
+            {"previous_bank": proof["previous_bank"] | {"state_file_sha256": "0" * 64}},
+            {"native": proof["native"] | {"jobs": proof["native"]["jobs"][:-1]}},
+        ):
+            with self.assertRaisesRegex(Denied, "continuation-c60-operating-skipped-evidence"):
+                pins.validate_c60_operating_skipped(proof | change)
+
+    def _assert_acceptance_native_graph(self, proof, check_ids, projection, fetch, *, reusable=None):
         graph = proof["native"]
-        reusable = operating_cells.FIFTY_SEVENTH_SUCCESSOR_REUSABLE
+        if reusable is None:
+            reusable = operating_cells.FIFTY_SEVENTH_SUCCESSOR_REUSABLE
         run = graph["run"] | {
             "repository": {"id": 1103407173, "full_name": "ltn-it/ansible-collection-supplementary",
                            "private": False, "owner": {"id": 54334171}},

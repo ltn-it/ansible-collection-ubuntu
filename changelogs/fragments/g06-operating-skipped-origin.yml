@@ -1,0 +1,3 @@
+bugfixes:
+  - Preserve the completed Runner01 acceptance and authenticate the terminal operating
+    push with no assigned operating jobs before admitting the reviewed continuation.

@@ -5481,6 +5481,15 @@ C60_ACCEPTANCE_SUCCESS_REASON = "terminal-original-push-after-verified-applicati
 # Bind the three-case successor only after the actual protected revisions exist.
 C60_OPERATING_SUCCESSOR_REUSABLE = '59bc5b4f89c326fd8f0c7813d86b6d271adcd34b'
 C60_OPERATING_SUCCESSOR_WORKFLOW = 'ff1baf8601de5cf34457b4a8a22ede1a2f558418500b5e5f38a5b06fceae5dc4'
+C60_OPERATING_SKIPPED_MAIN = "eb62b2e340ee25f5ca52965e6cde1b7e0ab30df4"
+C60_OPERATING_SKIPPED_RUN = 49666788984
+C60_OPERATING_SKIPPED_CHECKS = (152984416010, 152984416844, 152984417454)
+C60_OPERATING_SKIPPED_REASON = "terminal-operating-push-skipped-before-native-intake"
+C60_OPERATING_SKIPPED_GRAPH = '4f60b3039db98dcb518b07aa67c283a5bf2993a2c03c5ae5eceef22cf67fb2bb'
+C60_OPERATING_SKIPPED_PROOF = 'f5b091a6b4a35b4ccb707f0c49f87305b2a48226f6e1c5361203fca8f78c5f0d'
+C60_OPERATING_SKIPPED_JOB_COUNT = 20
+C60_OPERATING_RECOVERY_REUSABLE = "15590c7cb52ebf7dc6d68f1419bb76ef0cf06144"
+C60_OPERATING_RECOVERY_WORKFLOW = "5367e185e8922a6c970e4096e65619f033c8ab506e07cde3426ec8f8faec3f9c"
 
 
 def c60_tiny_failure_native_projection(run, inventory, checks):
@@ -5651,6 +5660,36 @@ def c60_successful_acceptance_native_projection(run, inventory, checks):
     return graph
 
 
+def validate_c60_operating_skipped(value):
+    engine_policy._keys(value, {"schema", "state", "native", "previous_successful_acceptance_sha256",
+                                "previous_bootstrap", "previous_bank"})
+    require(type(value["schema"]) is int and value["schema"] == 1
+            and value["state"] == C60_OPERATING_SKIPPED_REASON
+            and value["previous_successful_acceptance_sha256"] == C60_ACCEPTANCE_SUCCESS_PROOF
+            and ledger.digest(value) == C60_OPERATING_SKIPPED_PROOF
+            and ledger.digest(value["native"]) == C60_OPERATING_SKIPPED_GRAPH,
+            "continuation-c60-operating-skipped-evidence")
+    return value
+
+
+def c60_operating_skipped_native_projection(run, inventory, checks):
+    graph = _terminal_native_projection(
+        run, inventory, checks, C60_OPERATING_SUCCESSOR_REUSABLE,
+        C60_OPERATING_SKIPPED_GRAPH, C60_OPERATING_SKIPPED_CHECKS, C60_OPERATING_SKIPPED_MAIN,
+        job_count=C60_OPERATING_SKIPPED_JOB_COUNT)
+    terminal = graph["run"]
+    expected_cases = {"G06 operating failure", "G06 operating broker cancel", "G06 operating expiry"}
+    cases = [row for row in graph["jobs"] if row["id"] in C60_OPERATING_SKIPPED_CHECKS]
+    require((terminal["id"], terminal["run_attempt"], terminal["head_sha"], terminal["event"],
+             terminal["head_branch"], terminal["status"])
+            == (C60_OPERATING_SKIPPED_RUN, 1, C60_OPERATING_SKIPPED_MAIN, "push", "main", "completed")
+            and {row["name"] for row in cases} == expected_cases
+            and all(row["conclusion"] == "skipped" and row["runner_id"] is None for row in cases)
+            and all(row["status"] == "completed" and row["runner_id"] != 78 and row["runner_group_id"] != 8
+                    for row in graph["jobs"]), "continuation-c60-operating-skipped-native")
+    return graph
+
+
 def fifty_seventh_native_projection(run, inventory, checks):
     return _terminal_native_projection(
         run, inventory, checks, FIFTY_SEVENTH_REUSABLE,
@@ -5682,6 +5721,7 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
     acceptance_sealed = closed_acceptance_upload and "acceptance_sealed_intake" in value
     final_observer_failed = acceptance_sealed and "closed_acceptance_observer" in value
     successful_acceptance = final_observer_failed and "successful_acceptance" in value
+    operating_skipped = successful_acceptance and "operating_skipped" in value
     if followup:
         fields.add("failed_delivery")
     if before_intake:
@@ -5714,6 +5754,8 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         fields.add("closed_acceptance_observer")
     if successful_acceptance:
         fields.add("successful_acceptance")
+    if operating_skipped:
+        fields.add("operating_skipped")
     engine_policy._keys(value, fields)
     ref = engine_policy._keys(value["qualification"], {"path", "sha256"})
     engine_policy._path(ref["path"])
@@ -5744,6 +5786,8 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         reason = C60_ACCEPTANCE_FINAL_OBSERVER_REASON
     if successful_acceptance:
         reason = C60_ACCEPTANCE_SUCCESS_REASON
+    if operating_skipped:
+        reason = C60_OPERATING_SKIPPED_REASON
     require(type(value["schema"]) is int and value["schema"] == 57
             and value["reason"] == reason
             and ref["sha256"] == FIFTY_SEVENTH_QUALIFICATION,
@@ -5872,6 +5916,18 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         first_parent, previous_run, expected_workflow = (
             C60_ACCEPTANCE_SUCCESS_MAIN, C60_ACCEPTANCE_SUCCESS_RUN,
             engine_policy._hash(C60_OPERATING_SUCCESSOR_WORKFLOW))
+    if operating_skipped:
+        skipped = engine_policy._keys(value["operating_skipped"], {"path", "sha256"})
+        engine_policy._path(skipped["path"])
+        require(type(C60_OPERATING_SKIPPED_PROOF) is str and skipped["sha256"] == C60_OPERATING_SKIPPED_PROOF
+                and type(C60_OPERATING_RECOVERY_REUSABLE) is str and type(C60_OPERATING_RECOVERY_WORKFLOW) is str,
+                "continuation-c60-operating-recovery-proof")
+        expected_reusable = cell_contract._commit(C60_OPERATING_RECOVERY_REUSABLE)
+        require(expected_reusable not in {FIFTY_SEVENTH_SUCCESSOR_REUSABLE, C60_OPERATING_SUCCESSOR_REUSABLE, "0" * 40},
+                "continuation-c60-operating-recovery-reusable")
+        first_parent, previous_run, expected_workflow = (
+            C60_OPERATING_SKIPPED_MAIN, C60_OPERATING_SKIPPED_RUN,
+            engine_policy._hash(C60_OPERATING_RECOVERY_WORKFLOW))
     _validate_pinned_operating_successor(
         successor, workflow_sha256, reusable_sha,
         first_parent=first_parent,
