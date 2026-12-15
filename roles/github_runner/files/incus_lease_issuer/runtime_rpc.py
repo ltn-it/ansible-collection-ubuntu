@@ -856,7 +856,7 @@ class BootstrapRuntimeRPC:
             os.close(directory)
 
     @identity._diagnostic_step("observer")
-    def _observe(self, connected, bootstrap, selector, operation):
+    def _observe(self, connected, bootstrap, selector, operation, *, allow_closure_handoff=False, closure_lease_id=None):
         from . import operating_custody, run_factory
         challenge = run_factory.challenge_bootstrap(connected, bootstrap, selector)
         _write(connected, {"schema": 2, "type": "challenge", "operation": operation,
@@ -865,10 +865,11 @@ class BootstrapRuntimeRPC:
                                   bootstrap.value["runtime"]["authentication_timeout_seconds"])
         proof = run_factory.verify_bootstrap_native(connected, bootstrap, selector, request["nonce"],
             request["token"], request["api_token"], purpose="observer")
-        configuration = run_factory.find_existing_configuration(bootstrap, selector, proof)
-        # The catalogue has passed a full host check. Recheck the observer
-        # identity before acting on the original lease. The reply still
-        # requires full fresh host verification on the same socket.
+        configuration = run_factory.find_existing_configuration(
+            bootstrap, selector, proof, closure_read_only=closure_lease_id is not None)
+        # Recheck the observer identity before reading the original lease.
+        # Only the normal path can bind a terminal; it checks the host before
+        # touching the ledger. Both paths check the full host before signing.
         continuation = bootstrap.value.get("operating_continuation", {})
         require_reader = (run_factory.require_bootstrap_observer_reader if continuation.get("schema") in {26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57}
                           else run_factory.require_bootstrap_native)
@@ -886,14 +887,22 @@ class BootstrapRuntimeRPC:
                 and all(store.read(lease_id)["identity"][field] == origin[field] for field in ("run_id", "job_id", "check_run_id"))]
             require(len(matches) == 1, "runtime-observer-original-lease")
             lease_id = matches[0]
-            if "native_terminal" not in store.read(lease_id):
+            if closure_lease_id is not None:
+                require(closure_lease_id == lease_id, "runtime-observer-original-lease")
+            elif "native_terminal" not in store.read(lease_id):
                 terminal = operating_custody.observe_native_terminal(runtime._registry, selector, store, lease_id,
                                                                       api_token=request["api_token"])
                 store.bind_native_terminal(lease_id, terminal)
             end = time.monotonic() + min(120, remaining)
             while True:
                 require(time.monotonic() < end, "runtime-observer-wait-held")
-                record = store.read(lease_id)
+                try:
+                    record = store.read(lease_id)
+                except Denied as error:
+                    if operation != "observe-profile" or type(error) is not Denied or error.args != ("ledger-busy",):
+                        raise
+                    time.sleep(min(0.05, max(0, end - time.monotonic())))
+                    continue
                 if (operation == "observe-operating" and record["state"] == "retained"
                         and store.read_policy(record["policy_sha256"])["retention_seconds"] != 0):
                     receipt = _operating_retained_receipt(configuration, runtime._registry, selector, store, lease_id)
@@ -907,20 +916,36 @@ class BootstrapRuntimeRPC:
                         require(time.monotonic() < end, "runtime-observer-wait-held")
                         kind = "operating-receipt"
                         break
-                if operation == "observe-profile" and record["state"] == "closed":
-                    require_reader(proof, connected, proof.policy, request["token"], request["api_token"])
-                    config = runtime._check()
-                    receipt = signed_context.RootSigner(config.signing_key_path, config.signing_public_key).issue_final_receipt(
-                        runtime._registry, selector, store, lease_id)
-                    kind = "final-receipt"
-                    break
                 require(not any(row["state"] == "unknown" for row in record["effects"].values()),
                         "runtime-observer-cleanup-unknown")
+                uploaded_success = (record.get("native_terminal", {}).get("conclusion") == "success"
+                    and record.get("upload_verification", {}).get("state") == "verified"
+                    and record.get("upload_transport", {}).get("state") == "verified")
+                if closure_lease_id is not None:
+                    require(uploaded_success, "runtime-observer-closure-binding")
+                if (allow_closure_handoff and operation == "observe-profile" and uploaded_success
+                        and continuation.get("schema") in {39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57}):
+                    # The verified original result is durable. A fresh observer
+                    # can spend its own authorization on the final host check
+                    # instead of using the first observer's remaining budget.
+                    require_reader(proof, connected, proof.policy, request["token"], request["api_token"])
+                    del request["token"], request["api_token"]
+                    outcome = {"schema": 2, "type": "observer-pending", "operation": operation,
+                               "cell": selector, "lease_id": lease_id}
+                    _write(connected, outcome)
+                    return outcome
+                if operation == "observe-profile" and record["state"] == "closed":
+                    kind = "final-receipt"
+                    break
                 time.sleep(min(1, max(0, end - time.monotonic())))
             # No new authority or renewal: original observer JWT, same socket,
             # same native job and Root controls are freshly rechecked at return.
             run_factory.require_bootstrap_native(proof, connected, proof.policy, request["token"], request["api_token"])
             del request["token"], request["api_token"]
+            if kind == "final-receipt":
+                config = runtime._check()
+                receipt = signed_context.RootSigner(config.signing_key_path, config.signing_public_key).issue_final_receipt(
+                    runtime._registry, selector, store, lease_id)
             outcome = {"schema": 2, "type": kind, "operation": operation, "cell": selector, "receipt": receipt}
             _write(connected, outcome)
             return outcome
@@ -937,8 +962,14 @@ class BootstrapRuntimeRPC:
                 if self._check_anchor is not None:
                     self._check_anchor()
                 return self._observe_fixed_suite(connected, message)
-            require(set(message) in ({"schema", "cell", "operation"}, {"schema", "cell", "operation", "configuration"},
-                                     {"schema", "cell", "operation", "snapshot"})
+            closure_handoff = set(message) == {"schema", "cell", "operation", "closure_handoff"}
+            closure_after_handoff = set(message) == {"schema", "cell", "operation", "closure_lease_id"}
+            require((set(message) in ({"schema", "cell", "operation"}, {"schema", "cell", "operation", "configuration"},
+                                      {"schema", "cell", "operation", "snapshot"})
+                     or (closure_handoff and message["operation"] == "observe-profile"
+                         and message["closure_handoff"] is True)
+                     or (closure_after_handoff and message["operation"] == "observe-profile"
+                         and type(message["closure_lease_id"]) is str and ledger.ID.fullmatch(message["closure_lease_id"])))
                     and type(message.get("schema")) is int and message["schema"] == 2
                     and type(message.get("cell")) is str and SELECTOR.fullmatch(message["cell"])
                     and message.get("operation") in OPERATIONS | OBSERVER_OPERATIONS, "runtime-bootstrap-selector")
@@ -958,7 +989,8 @@ class BootstrapRuntimeRPC:
             if operation in OBSERVER_OPERATIONS:
                 require("configuration" not in message, "runtime-observer-no-admission-locator")
                 staging = True  # Native terminal readback may be durably recorded.
-                return self._observe(connected, bootstrap, selector, operation)
+                return self._observe(connected, bootstrap, selector, operation, allow_closure_handoff=closure_handoff,
+                                     closure_lease_id=message.get("closure_lease_id"))
             if "configuration" in message:
                 from . import startup_retirement
 

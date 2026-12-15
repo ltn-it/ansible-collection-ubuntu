@@ -18,6 +18,7 @@ import struct
 import sys
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -129,6 +130,100 @@ class RootRuntimeTests(unittest.TestCase):
         self.config.chmod(0o600)
         self.sha = hashlib.sha256(raw).hexdigest()
         self.rpc = runtime_rpc.RuntimeRPC(str(self.config), self.sha)
+
+    def test_profile_observer_waits_for_watchdog_ledger_close(self):
+        from incus_lease_issuer import operating_custody, run_factory, signed_context
+
+        read = self.store.read
+        record = read(self.lease)
+        original = record["identity"]
+        origin = {key: original[key] for key in ("run_id", "job_id", "check_run_id")}
+        origin.update(source_sha=original["caller_sha"], reusable_sha=original["reusable_sha"])
+        who = SimpleNamespace(run_id=origin["run_id"], job_id=origin["job_id"] + 1,
+                              check_run_id=origin["check_run_id"] + 1, caller_sha=origin["source_sha"],
+                              reusable_sha=origin["reusable_sha"])
+        bootstrap = SimpleNamespace(value={"runtime": {"authentication_timeout_seconds": 5},
+                                           "operating_continuation": {"schema": 57}})
+        proof = SimpleNamespace(policy=object())
+        config = SimpleNamespace(runtime_config_path=str(self.config), runtime_config_sha256=self.sha)
+        selected = SimpleNamespace(ledger_path=str(self.store.path), cell_sha256=record["cell_sha256"])
+        key = SimpleNamespace(signing_key_path="key", signing_public_key=b"key")
+        runtime = SimpleNamespace(_registry=SimpleNamespace(select=lambda _: selected), _check=lambda: key)
+        owner = os.open(self.store.path / "lock", os.O_RDONLY)
+        self.addCleanup(os.close, owner)
+        closed = False
+        waits = []
+
+        def lock_for_watchdog(*_):
+            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        def release_after_collision(seconds):
+            nonlocal closed
+            self.assertGreater(seconds, 0)
+            waits.append(seconds)
+            fcntl.flock(owner, fcntl.LOCK_UN)
+            closed = True
+
+        def read_during_close(lease_id):
+            current = read(lease_id)
+            return {**current, "state": "closed"} if closed else current
+
+        signer = mock.Mock()
+        auth = {"nonce": "4" * 64, "token": "token", "api_token": "api-token"}
+        with (
+            mock.patch.object(run_factory, "challenge_bootstrap", return_value={"nonce": auth["nonce"]}),
+            mock.patch.object(runtime_rpc, "_authentication", side_effect=lambda *args: auth.copy()),
+            mock.patch.object(runtime_rpc, "_write"),
+            mock.patch.object(run_factory, "verify_bootstrap_native", return_value=proof),
+            mock.patch.object(run_factory, "find_existing_configuration", return_value=config) as locate,
+            mock.patch.object(run_factory, "read_configuration_origin", return_value=origin),
+            mock.patch.object(run_factory, "require_bootstrap_observer_reader", return_value=(None, who, 60)) as reader,
+            mock.patch.object(run_factory, "require_bootstrap_native") as final_native,
+            mock.patch.object(runtime_rpc, "RuntimeRPC", return_value=runtime),
+            mock.patch.object(ledger, "Ledger", return_value=nullcontext(self.store)),
+            mock.patch.object(self.store, "read", side_effect=read_during_close) as read_store,
+            mock.patch.object(operating_custody, "observe_native_terminal", return_value=object()),
+            mock.patch.object(self.store, "bind_native_terminal", side_effect=lock_for_watchdog),
+            mock.patch.object(signed_context, "RootSigner", return_value=signer),
+            mock.patch.object(runtime_rpc.time, "sleep", side_effect=release_after_collision),
+        ):
+            outcome = runtime_rpc.BootstrapRuntimeRPC("/private/bootstrap", "5" * 64)._observe(
+                object(), bootstrap, "approved", "observe-profile")
+            self.assertEqual(len(waits), 1)
+            self.assertEqual(outcome["type"], "final-receipt")
+            final_native.assert_called_once()
+            signer.issue_final_receipt.assert_called_once_with(runtime._registry, "approved", self.store, self.lease)
+
+            for check in (reader, final_native, signer.issue_final_receipt):
+                check.reset_mock()
+            read_store.side_effect = lambda _: {**record, "native_terminal": {"conclusion": "success"},
+                "upload_verification": {"state": "verified"}, "upload_transport": {"state": "verified"}}
+            handoff = runtime_rpc.BootstrapRuntimeRPC("/private/bootstrap", "5" * 64)._observe(
+                object(), bootstrap, "approved", "observe-profile", allow_closure_handoff=True)
+            self.assertEqual(reader.call_count, 2)
+            final_native.assert_not_called()
+            signer.issue_final_receipt.assert_not_called()
+            read_store.side_effect = lambda _: {**record, "state": "closed",
+                "native_terminal": {"conclusion": "success"}, "upload_verification": {"state": "verified"},
+                "upload_transport": {"state": "verified"}}
+            with mock.patch.object(self.store, "bind_native_terminal") as bind:
+                rpc = runtime_rpc.BootstrapRuntimeRPC("/private/bootstrap", "5" * 64)
+                with self.assertRaisesRegex(identity.Denied, "runtime-observer-original-lease"):
+                    rpc._observe(object(), bootstrap, "approved", "observe-profile", closure_lease_id="a" * 32)
+                final_native.assert_not_called()
+                signer.issue_final_receipt.assert_not_called()
+                final_native.side_effect = identity.Denied("bootstrap-native-proof")
+                with self.assertRaisesRegex(identity.Denied, "bootstrap-native-proof"):
+                    rpc._observe(object(), bootstrap, "approved", "observe-profile", closure_lease_id=self.lease)
+                signer.issue_final_receipt.assert_not_called()
+                final_native.side_effect = None
+                finished = rpc._observe(object(), bootstrap, "approved", "observe-profile", closure_lease_id=self.lease)
+                self.assertEqual(finished["type"], "final-receipt")
+                locate.assert_called_with(bootstrap, "approved", proof, closure_read_only=True)
+                bind.assert_not_called()
+            signer.issue_final_receipt.assert_called_once()
+        self.assertEqual(handoff, {"schema": 2, "type": "observer-pending", "operation": "observe-profile",
+                                   "cell": "approved", "lease_id": self.lease})
 
     def invoke(self, operation, *, wrong_nonce=False, wrong_operation=False, selector="approved", token_changes=None):
         replies, errors = [], []

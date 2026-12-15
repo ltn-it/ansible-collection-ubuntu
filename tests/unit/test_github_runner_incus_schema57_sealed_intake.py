@@ -473,6 +473,33 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
             with self.assertRaises(Denied):
                 pins.validate_continuation_descriptor(value, workflow, reusable)
 
+        observer_failed = sealed | {
+            "reason": pins.C60_ACCEPTANCE_FINAL_OBSERVER_REASON,
+            "closed_acceptance_observer": {"path": "/previous/closed-acceptance-observer.json",
+                                           "sha256": pins.C60_ACCEPTANCE_FINAL_OBSERVER_PROOF},
+            "successor": sealed["successor"] | {
+                "run_id": pins.C60_ACCEPTANCE_FINAL_OBSERVER_RUN + 1,
+                "first_parent": pins.C60_ACCEPTANCE_FINAL_OBSERVER_MAIN,
+                "source_workflow_sha256": pins.C60_ACCEPTANCE_FINAL_OBSERVER_WORKFLOW,
+            },
+        }
+        workflow = pins.C60_ACCEPTANCE_FINAL_OBSERVER_WORKFLOW
+        pins.validate_continuation_descriptor(observer_failed, workflow, reusable)
+        pins.validate_continuation_commit(
+            {"sha": SUCCESSOR, "parents": [{"sha": pins.C60_ACCEPTANCE_FINAL_OBSERVER_MAIN}]},
+            observer_failed, SUCCESSOR, observer_failed["successor"]["run_id"], reusable)
+        for value in (
+            {key: rule for key, rule in observer_failed.items() if key != "acceptance_sealed_intake"},
+            observer_failed | {"closed_acceptance_observer": sealed["closed_acceptance_upload"]},
+            observer_failed | {"successor": observer_failed["successor"] | {
+                "run_id": pins.C60_ACCEPTANCE_FINAL_OBSERVER_RUN}},
+            observer_failed | {"successor": observer_failed["successor"] | {
+                "first_parent": pins.C60_ACCEPTANCE_SEALED_MAIN}},
+            observer_failed | {"successor": observer_failed["successor"] | {"run_attempt": 2}},
+        ):
+            with self.assertRaises(Denied):
+                pins.validate_continuation_descriptor(value, workflow, reusable)
+
     def test_acceptance_upload_proof_binds_the_original_graph_and_private_archive(self):
         pins = operating_cells
         path = Path(__file__).with_name("fixtures") / "g06-c60-closed-acceptance-upload.json"
@@ -575,6 +602,36 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
                 pins.validate_c60_acceptance_sealed_intake(proof | changed)
         self._assert_acceptance_native_graph(proof, pins.C60_ACCEPTANCE_SEALED_CHECKS,
             pins.c60_acceptance_sealed_native_projection, run_factory._continuation_c60_acceptance_sealed_native)
+
+    def test_closed_acceptance_keeps_successful_execution_and_failed_final_original(self):
+        pins = operating_cells
+        fixtures = Path(__file__).with_name("fixtures")
+        proof = json.loads((fixtures / "g06-c60-acceptance-final-observer.json").read_bytes())
+        previous = json.loads((fixtures / "g06-c60-acceptance-sealed-intake.json").read_bytes())
+        self.assertIs(pins.validate_c60_acceptance_final_observer(proof), proof)
+        execution, final = pins.C60_ACCEPTANCE_FINAL_OBSERVER_CHECKS
+        jobs = {row["id"]: row for row in proof["native"]["jobs"]}
+        self.assertEqual((jobs[execution]["conclusion"], jobs[final]["conclusion"]), ("success", "failure"))
+        self.assertNotIn("final_receipt", proof)
+        entries = proof["retirement"]["entries"]
+        for catalogue, name in (("native_intake_catalogue", "intake"),
+                                ("native_run_configuration_catalogue", "configuration")):
+            entry = entries[name]
+            self.assertNotIn(entry["name"], previous["catalogues"][catalogue])
+            self.assertEqual(proof["catalogues"][catalogue], previous["catalogues"][catalogue] | {
+                entry["name"]: entry["inventory_sha256"],
+            })
+        for changed in (
+            {"uploaded_artifact": proof["uploaded_artifact"] | {"id": 1}},
+            {"instance_uuid": "00000000-0000-0000-0000-000000000000"},
+            {"retirement": proof["retirement"] | {"closed_record_sha256": "0" * 64}},
+            {"previous_acceptance_sealed_intake_sha256": pins.C60_ACCEPTANCE_UPLOAD_PROOF},
+        ):
+            with self.assertRaises(Denied):
+                pins.validate_c60_acceptance_final_observer(proof | changed)
+        self._assert_acceptance_native_graph(
+            proof, pins.C60_ACCEPTANCE_FINAL_OBSERVER_CHECKS, pins.c60_acceptance_final_observer_native_projection,
+            run_factory._continuation_c60_acceptance_final_observer_native)
 
     def _assert_acceptance_native_graph(self, proof, check_ids, projection, fetch):
         graph = proof["native"]
