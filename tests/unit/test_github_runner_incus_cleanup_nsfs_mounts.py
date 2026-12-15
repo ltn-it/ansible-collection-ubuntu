@@ -127,6 +127,60 @@ class NamespaceMountConsumerWalk(unittest.TestCase):
             os.close(writefd)
             os.waitpid(child, 0)
 
+    def test_retained_alias_requires_direct_propagation_from_the_mount_and_parent(self):
+        readfd, writefd = os.pipe()
+        child = os.fork()
+        if child == 0:
+            os.close(writefd)
+            os.read(readfd, 1)
+            os._exit(0)
+        os.close(readfd)
+        actual_read, actual_stat = subject._consumer_read, Path.stat
+        task = Path(f"/proc/{child}/task/{child}")
+        alias = "/run/netns/lit-lease-fixture-unowned"
+        coordinates = (4, 4026532529)
+        child_parent = b"shared:41 master:5"
+        child_mount = b"shared:45 master:49"
+        child_point = alias
+
+        def stat(path, *args, **kwargs):
+            observed = actual_stat(path, *args, **kwargs)
+            if path == task / "ns/mnt":
+                return SimpleNamespace(st_dev=observed.st_dev, st_ino=observed.st_ino + 10000000)
+            return observed
+
+        def read(path, limit, end):
+            raw = actual_read(path, limit, end)
+            if path.name != "mountinfo":
+                return raw
+            parent_id = max(int(row.split()[0]) for row in raw.splitlines()) + 1
+            foreign = path == task / "mountinfo"
+            parent = child_parent if foreign else b"shared:5"
+            mount = child_mount if foreign else b"shared:49"
+            point = child_point if foreign else alias
+            return (raw + f"{parent_id} 1 0:27 / /lease-fixture-parent rw ".encode() + parent
+                    + b" - tmpfs tmpfs rw\n"
+                    + f"{parent_id + 1} {parent_id} 0:4 net:[4026532529] {point} rw ".encode() + mount
+                    + b" - nsfs nsfs rw\n")
+
+        try:
+            with mock.patch.object(subject, "_consumer_read", side_effect=read), \
+                 mock.patch.object(Path, "stat", stat):
+                self.observe(coordinates, retained_alias=True)
+                with self.assertRaisesRegex(Denied, "namespace-mount-reference"):
+                    self.observe(coordinates)
+                for child_parent, child_mount, child_point in (
+                    (b"shared:41 master:999", b"shared:45 master:49", alias),
+                    (b"shared:41 master:5", b"shared:45 master:999", alias),
+                    (b"shared:41 master:5", b"shared:45 master:49", "/unrelated/ns-alias"),
+                ):
+                    with self.subTest(parent=child_parent, mount=child_mount, point=child_point), \
+                         self.assertRaisesRegex(Denied, "namespace-mount-reference"):
+                        self.observe(coordinates, retained_alias=True)
+        finally:
+            os.close(writefd)
+            os.waitpid(child, 0)
+
     def test_exact_namespace_identity_holds_despite_unrelated_mountpoint_and_storage_device(self):
         actual = subject._consumer_read
         def read(path, limit, end):

@@ -1,0 +1,6 @@
+---
+bugfixes:
+  - >-
+    github_runner - Recognize direct kernel propagation of the exact lease
+    network namespace mount during failed-engine recovery. The independent
+    check after removal still requires complete absence.
