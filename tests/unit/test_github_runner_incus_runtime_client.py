@@ -399,6 +399,25 @@ class RootRuntimeClientTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"GITHUB_SHA": "e" * 40, "GITHUB_REPOSITORY_ID": "1103407173"}):
             envelope = signed(payload)
             self.assertEqual(client._final_receipt(envelope, "heavy", "fixture_heavy", "ubuntu24.04"), payload)
+            self.output()
+            selector = client.profile_selector("heavy", "fixture_heavy", "ubuntu24.04")
+            receiver, sender = socket.socketpair()
+
+            def available_after_native_read(readers, _writers, _errors, seconds):
+                return (readers if seconds >= 276 else []), [], []
+
+            with receiver, sender:
+                sender.sendall(frame({"schema": 2, "type": "final-receipt", "operation": "observe-profile",
+                                      "cell": selector, "receipt": envelope}))
+                sender.shutdown(socket.SHUT_WR)
+                descriptor = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+                with (
+                    mock.patch.object(client, "_authenticate", return_value=(receiver, None, descriptor, None, None)),
+                    mock.patch.object(client, "_stable"),
+                    mock.patch.object(client.select, "select", side_effect=available_after_native_read),
+                ):
+                    result = client.observe_profile("heavy", "fixture_heavy", "ubuntu24.04")
+                self.assertEqual(json.loads(Path(result["final_quality_receipt"]).read_bytes()), envelope)
             for change in ({"run_id": 502}, {"run_attempt": True}, {"signer_public_key_hex": "0" * 64},
                            {"cleanup": {**payload["cleanup"], "closed_at": now - 20}}):
                 with self.subTest(change=change), self.assertRaises(client.ClientDenied):

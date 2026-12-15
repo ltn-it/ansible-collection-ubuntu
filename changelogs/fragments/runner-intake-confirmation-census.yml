@@ -1,0 +1,11 @@
+---
+bugfixes:
+  - >-
+    Complete the final native worker census before minting the short proof used
+    by intake and upload verification, while retaining the original token
+    expiry and worker binding. Give the profile client time to receive a signed
+    final receipt without changing the Root authorization deadline.
+  - >-
+    Finish journaling a verified access withdrawal when a concurrent reader
+    briefly holds the lease ledger. Keep the failed Acceptance attempt and its
+    independently confirmed closure in the protected successor history.

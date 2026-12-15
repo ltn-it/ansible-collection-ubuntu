@@ -794,6 +794,32 @@ class RootFenceComponentTests(unittest.TestCase):
                 self.call(fence.disable)
             nft.assert_not_called()
 
+    def test_disable_waits_for_reader_only_after_proving_both_cuts(self):
+        self.create_fixture()
+        with open(self.store.path / "lock", "rb") as reader:
+            def read_private_gate(policy, prepared, store, **options):
+                if "maximum_ms" not in options:
+                    fcntl.flock(reader, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                return ({}, 0, 4, 0)
+
+            def release_reader(_):
+                fcntl.flock(reader, fcntl.LOCK_UN)
+
+            with (
+                mock.patch.object(fence, "_owned", side_effect=read_private_gate),
+                mock.patch.object(host_fence, "withdraw") as withdraw,
+                mock.patch.object(fence, "_nft") as nft,
+                mock.patch.object(fence.time, "sleep", side_effect=release_reader) as wait,
+            ):
+                receipt = self.call(fence.disable)
+
+        self.assertEqual(receipt.operation, "fence-disable")
+        wait.assert_called_once()
+        withdraw.assert_called_once()
+        nft.assert_called_once()
+        [effect] = [row for row in self.effects() if row["operation"] == "fence-disable"]
+        self.assertEqual(effect["state"], "verified")
+
     def test_restart_cleanup_uses_distinct_derived_fence_owner_not_prepared_grant(self):
         self.create_fixture()
         self.store.cancel(self.lease, "cancelled")

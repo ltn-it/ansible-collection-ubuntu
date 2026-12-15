@@ -546,9 +546,9 @@ def _transaction(store, prepared, operation, target, action):
     try:
         observed = action(effect)
         digest = ledger.digest(observed)
-        if operation in {"fence-create", "fence-renew"}:
-            # The original engine can be reading the lease during renewal.
-            # Retry only the verified journal write after kernel readback.
+        if operation in {"fence-create", "fence-renew", "fence-disable"}:
+            # A concurrent reader can hold the ledger after kernel readback.
+            # Retry only the verified checkpoint, without repeating the effect.
             _commit_ledger_checkpoint(lambda: store.record(
                 prepared.lease_id, effect, "verified", evidence_sha256=digest))
         else:

@@ -550,6 +550,67 @@ class RootAdmissionBridgeTests(unittest.TestCase):
             with self.assertRaises(Denied):
                 admission.require_intake_native(ticket, server, self.policy, body["token"], body["api_token"])
 
+    def test_intake_ticket_keeps_the_full_final_census_within_the_original_jwt_budget(self):
+        body = self.admit_body(self.challenge())
+        before = (self.store_path / "state.json").read_bytes()
+        observed = []
+        clock = 100.0
+        delay = admission.FRAME_TIMEOUT_SECONDS + 1
+
+        def collect(*_):
+            nonlocal clock
+            observed.append(self.worker)
+            if len(observed) in (3, 6):
+                clock += delay
+            return self.worker
+
+        with (
+            _pair() as (server, _),
+            mock.patch.object(admission, "_worker", side_effect=collect),
+            mock.patch.object(admission.time, "monotonic", side_effect=lambda: clock),
+        ):
+            ticket = admission.verify_intake_native(server, self.policy, body["nonce"], body["token"], body["api_token"])
+            expiry = ticket.expires_monotonic
+            worker, who, remaining = admission.require_intake_native(
+                ticket, server, self.policy, body["token"], body["api_token"])
+            self.assertEqual(observed, [self.worker] * 6)
+            self.assertEqual(worker, self.worker)
+            self.assertEqual(who, ticket.identity)
+            self.assertEqual(ticket.expires_monotonic, expiry)
+            self.assertEqual(remaining, int(expiry - clock))
+            self.assertLessEqual(remaining, who.valid_until - fixtures.NOW - 31)
+        self.assertEqual((self.store_path / "state.json").read_bytes(), before)
+
+    def test_intake_ticket_denies_worker_drift_and_original_token_expiry_at_final_census(self):
+        body = self.admit_body(self.challenge())
+        before = (self.store_path / "state.json").read_bytes()
+        other = replace(self.worker, start_ticks=self.worker.start_ticks + 1)
+        with (
+            _pair() as (server, _),
+            mock.patch.object(admission, "_worker", side_effect=[self.worker, self.worker, other]),
+        ):
+            with self.assertRaisesRegex(Denied, "runtime-native-denied"):
+                admission.verify_intake_native(server, self.policy, body["nonce"], body["token"], body["api_token"])
+
+        calls = 0
+        now = fixtures.NOW
+
+        def collect(*_):
+            nonlocal calls, now
+            calls += 1
+            if calls == 3:
+                now = self.fixture.claims["exp"]
+            return self.worker
+
+        with (
+            _pair() as (server, _),
+            mock.patch.object(admission, "_worker", side_effect=collect),
+            mock.patch.object(admission.time, "time", side_effect=lambda: now),
+        ):
+            with self.assertRaisesRegex(Denied, "runtime-native-proof-expired"):
+                admission.verify_intake_native(server, self.policy, body["nonce"], body["token"], body["api_token"])
+        self.assertEqual((self.store_path / "state.json").read_bytes(), before)
+
 
 class _pair:
     def __init__(self, kind=socket.SOCK_STREAM):
