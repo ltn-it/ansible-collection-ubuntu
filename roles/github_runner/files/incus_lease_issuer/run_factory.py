@@ -279,7 +279,7 @@ def _controls(bootstrap):
             controls["operating_continuation"].update(
                 unsealed_intake_sha256=ledger.digest(unsealed), unsealed_intake_file_stamp=list(unsealed_stamp))
         for field in ("closed_vm", "closed_renewal", "closed_heartbeat", "successful_heavy", "closed_acceptance",
-                      "closed_acceptance_renewal", "closed_acceptance_pre_engine"):
+                      "closed_acceptance_renewal", "closed_acceptance_pre_engine", "closed_acceptance_capture"):
             if field in qualified[0]:
                 closed, closed_stamp = _c60_closed_vm_receipt(qualified[0], field)
                 controls["operating_continuation"].update({f"{field}_sha256": ledger.digest(closed),
@@ -339,7 +339,7 @@ def _continuation_receipt(value):
         if "pre_intake" in descriptor:
             _c60_before_intake_receipt(descriptor)
         for field in ("closed_vm", "closed_renewal", "closed_heartbeat", "successful_heavy", "closed_acceptance",
-                      "closed_acceptance_renewal", "closed_acceptance_pre_engine"):
+                      "closed_acceptance_renewal", "closed_acceptance_pre_engine", "closed_acceptance_capture"):
             if field in descriptor:
                 _c60_closed_vm_receipt(descriptor, field)
         if "unsealed_intake" in descriptor:
@@ -493,7 +493,8 @@ def _c60_closed_vm_receipt(descriptor, field="closed_vm"):
     return operating_cells.validate_c60_closed_vm(
         value, renewed=field == "closed_renewal", after_unsealed=field == "closed_heartbeat",
         after_heavy_success=field == "closed_acceptance",
-        after_closed_acceptance=field == "closed_acceptance_renewal"), stamp
+        after_closed_acceptance=field == "closed_acceptance_renewal",
+        after_capture_delivery=field == "closed_acceptance_capture"), stamp
 
 
 def _failed_delivery_receipt(descriptor):
@@ -596,7 +597,7 @@ def _fifty_seventh_retired_catalogues(descriptor, receipt):
             extended[kind][entry["name"]] = entry["inventory_sha256"]
         require(extended == retirement["catalogues"], "continuation-c60-terminal-catalogues")
     for field in ("closed_vm", "closed_renewal", "unsealed_intake", "closed_heartbeat", "successful_heavy",
-                  "closed_acceptance", "closed_acceptance_renewal", "closed_acceptance_pre_engine"):
+                  "closed_acceptance", "closed_acceptance_renewal", "closed_acceptance_pre_engine", "closed_acceptance_capture"):
         if field not in descriptor:
             continue
         if field == "unsealed_intake":
@@ -1214,10 +1215,14 @@ def _continuation_origin_observations(bootstrap, qualified):
             )
         # The newest withdrawal owns the retained common host gate. Each
         # older lease still has its original archive and absence verified.
+        if "closed_acceptance_capture" in descriptor:
+            closed, _ = _c60_closed_vm_receipt(descriptor, "closed_acceptance_capture")
+            current_successor = _revalidate_closed_vm(closed["retirement"], receipt, bootstrap.value["ledger_path"],
+                                                       raw_successor, native_cleanup=True, latest_closed=closed)
         if "closed_acceptance_pre_engine" in descriptor:
             closed, _ = _c60_closed_vm_receipt(descriptor, "closed_acceptance_pre_engine")
             current_successor = _revalidate_closed_acceptance_pre_engine(
-                closed, receipt, bootstrap.value["ledger_path"], raw_successor)
+                closed, receipt, bootstrap.value["ledger_path"], current_successor or raw_successor)
         for field in ("closed_acceptance_renewal", "closed_acceptance", "successful_heavy", "closed_heartbeat",
                       "closed_renewal", "closed_vm"):
             if field not in descriptor:
@@ -1606,13 +1611,21 @@ def _revalidate_closed_vm(retirement, previous, successor_bank, successor, *,
         after_unsealed = "previous_unsealed_intake_sha256" in latest_closed
         after_heavy_success = "previous_successful_heavy_sha256" in latest_closed
         after_closed_acceptance = "previous_closed_acceptance_sha256" in latest_closed
+        after_capture_delivery = "previous_closed_acceptance_pre_engine_sha256" in latest_closed
         operating_cells.validate_c60_closed_vm(latest_closed, renewed=renewed, after_unsealed=after_unsealed,
                                               after_heavy_success=after_heavy_success,
-                                              after_closed_acceptance=after_closed_acceptance)
+                                              after_closed_acceptance=after_closed_acceptance,
+                                              after_capture_delivery=after_capture_delivery)
         require(native_cleanup and previous["schema"] == 57 and retirement == latest_closed["retirement"],
                 "continuation-c60-closed-vm-history")
         generation, reusable = 57, constants.FIFTY_SEVENTH_SUCCESSOR_REUSABLE
-        if after_closed_acceptance:
+        if after_capture_delivery:
+            bootstrap_sha = constants.C60_ACCEPTANCE_CAPTURE_BOOTSTRAP
+            source, run_id, job = (constants.C60_ACCEPTANCE_CAPTURE_MAIN, constants.C60_ACCEPTANCE_CAPTURE_RUN,
+                                   constants.C60_ACCEPTANCE_CAPTURE_CHECKS[0])
+            lease_id, archive_sha, native_terminal_sha = (constants.C60_ACCEPTANCE_CAPTURE_LEASE,
+                constants.C60_ACCEPTANCE_CAPTURE_ARCHIVE, constants.C60_ACCEPTANCE_CAPTURE_TERMINAL)
+        elif after_closed_acceptance:
             bootstrap_sha = constants.C60_ACCEPTANCE_RENEWAL_BOOTSTRAP
             source, run_id, job = (constants.C60_ACCEPTANCE_RENEWAL_MAIN, constants.C60_ACCEPTANCE_RENEWAL_RUN,
                                    constants.C60_ACCEPTANCE_RENEWAL_CHECKS[0])
@@ -1908,9 +1921,11 @@ def _revalidate_closed_acceptance_pre_engine(closed, previous, successor_bank, s
             target["network"], "default", target["pool"], ()))
         net_policy = network_fence._bound_policy(config.network_fence_policy_path, config.network_fence_policy_sha256, config)
         ifindex = closed["host_ifindex"]
-        current = _BoundSuccessor(ledger.canonical(successor), _RetainedHostGate(
-            canonical_record=ledger.canonical(record), source_identity=(run, source, reusable),
-            lease_id=lease_id, host_ifindex=ifindex))
+        current = successor
+        if type(current) is not _BoundSuccessor:
+            current = _BoundSuccessor(ledger.canonical(current), _RetainedHostGate(
+                canonical_record=ledger.canonical(record), source_identity=(run, source, reusable),
+                lease_id=lease_id, host_ifindex=ifindex))
         for _ in range(2):
             _closed_preparation_absence(configuration, owner, store)
             _require_pre_engine_volume_absence(admin, target["project"])
@@ -4580,6 +4595,10 @@ def _continuation_native_histories(get, descriptor, receipt, *, allow_resume=Non
             failed, _ = _c60_closed_vm_receipt(descriptor, "closed_acceptance_pre_engine")
             families.append((_continuation_c60_acceptance_pre_engine_native, {}, failed["native"],
                              "continuation-c60-acceptance-pre-engine-native-drift"))
+        if "closed_acceptance_capture" in descriptor:
+            failed, _ = _c60_closed_vm_receipt(descriptor, "closed_acceptance_capture")
+            families.append((_continuation_c60_acceptance_capture_native, {}, failed["native"],
+                             "continuation-c60-acceptance-capture-native-drift"))
     retry_lock = threading.Lock()
     retry_workers = {}
     retry_total = 0
@@ -6311,3 +6330,9 @@ def _continuation_c60_acceptance_pre_engine_native(get):
     return _terminal_family(get, operating_cells.C60_ACCEPTANCE_PRE_ENGINE_RUN,
                             operating_cells.C60_ACCEPTANCE_PRE_ENGINE_CHECKS,
                             operating_cells.c60_acceptance_pre_engine_native_projection)
+
+
+def _continuation_c60_acceptance_capture_native(get):
+    return _terminal_family(get, operating_cells.C60_ACCEPTANCE_CAPTURE_RUN,
+                            operating_cells.C60_ACCEPTANCE_CAPTURE_CHECKS,
+                            operating_cells.c60_acceptance_capture_native_projection)

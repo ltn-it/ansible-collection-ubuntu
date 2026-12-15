@@ -376,6 +376,28 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
             with self.assertRaises(Denied):
                 pins.validate_continuation_descriptor(value, workflow, reusable)
 
+        capture = pre_engine | {
+            "reason": pins.C60_ACCEPTANCE_CAPTURE_REASON,
+            "closed_acceptance_capture": {"path": "/previous/closed-acceptance-capture.json",
+                                          "sha256": pins.C60_ACCEPTANCE_CAPTURE_PROOF},
+            "successor": pre_engine["successor"] | {
+                "run_id": pins.C60_ACCEPTANCE_CAPTURE_RUN + 1,
+                "first_parent": pins.C60_ACCEPTANCE_CAPTURE_MAIN,
+                "source_workflow_sha256": pins.C60_ACCEPTANCE_CAPTURE_WORKFLOW,
+            },
+        }
+        workflow = pins.C60_ACCEPTANCE_CAPTURE_WORKFLOW
+        pins.validate_continuation_descriptor(capture, workflow, reusable)
+        for value in (
+            {key: rule for key, rule in capture.items() if key != "closed_acceptance_pre_engine"},
+            capture | {"closed_acceptance_capture": pre_engine["closed_acceptance_pre_engine"]},
+            capture | {"successor": capture["successor"] | {"run_id": pins.C60_ACCEPTANCE_CAPTURE_RUN}},
+            capture | {"successor": capture["successor"] | {"first_parent": pins.C60_ACCEPTANCE_PRE_ENGINE_MAIN}},
+            capture | {"successor": capture["successor"] | {"run_attempt": 2}},
+        ):
+            with self.assertRaises(Denied):
+                pins.validate_continuation_descriptor(value, workflow, reusable)
+
     def test_acceptance_renewal_proof_preserves_its_closed_predecessor_and_original_graph(self):
         pins = operating_cells
         path = Path(__file__).with_name("fixtures") / "g06-c60-closed-acceptance-renewal.json"
@@ -413,6 +435,19 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
                 proof | {"private_archive": proof["private_archive"] | {"sha256": "0" * 64}})
         self._assert_acceptance_native_graph(proof, pins.C60_ACCEPTANCE_PRE_ENGINE_CHECKS,
             pins.c60_acceptance_pre_engine_native_projection, run_factory._continuation_c60_acceptance_pre_engine_native)
+
+    def test_acceptance_capture_proof_binds_the_original_graph_and_private_archive(self):
+        pins = operating_cells
+        path = Path(__file__).with_name("fixtures") / "g06-c60-closed-acceptance-capture-delivery.json"
+        proof = json.loads(path.read_bytes())
+        self.assertIs(pins.validate_c60_closed_vm(proof, after_capture_delivery=True), proof)
+        with self.assertRaises(Denied):
+            pins.validate_c60_closed_vm(proof, after_closed_acceptance=True)
+        with self.assertRaises(Denied):
+            pins.validate_c60_closed_vm(proof | {"previous_closed_acceptance_pre_engine_sha256": "0" * 64},
+                                        after_capture_delivery=True)
+        self._assert_acceptance_native_graph(proof, pins.C60_ACCEPTANCE_CAPTURE_CHECKS,
+            pins.c60_acceptance_capture_native_projection, run_factory._continuation_c60_acceptance_capture_native)
 
     def _assert_acceptance_native_graph(self, proof, check_ids, projection, fetch):
         graph = proof["native"]
@@ -1158,20 +1193,26 @@ class Schema57QualificationTests(unittest.TestCase):
                       "closed_acceptance_renewal": {}, "closed_acceptance": {}}
         bound = run_factory._BoundSuccessor(ledger.canonical(raw), mock.sentinel.latest_gate)
         retired = {"retirement": {"original_bank": mock.sentinel.historical_bank}}
-        with (
-            mock.patch.object(run_factory, "_revalidate_fifty_seventh_prelease"),
-            mock.patch.object(run_factory, "_c60_closed_vm_receipt", return_value=(retired, None)),
-            mock.patch.object(run_factory, "_revalidate_closed_acceptance_pre_engine", return_value=bound) as latest,
-            mock.patch.object(run_factory, "_revalidate_closed_vm", return_value=bound) as older,
-            mock.patch.object(run_factory, "_fifty_seventh_retired_catalogues"),
-            mock.patch.object(run_factory, "_revalidate_fifty_sixth_prelease", side_effect=ReachedOlderHistory) as sixth,
-            self.assertRaises(ReachedOlderHistory),
-        ):
-            run_factory._continuation_origin_observations(boot, (descriptor, receipt, {}, None))
-        latest.assert_called_once_with(retired, receipt, bank, raw)
-        self.assertEqual(older.call_args_list, [mock.call(retired["retirement"], receipt, bank, bound,
-            native_cleanup=True, latest_closed=retired)] * 2)
-        sixth.assert_called_once_with(previous, bank, raw, current_successor=bound)
+        for before in ({}, {"closed_acceptance_capture": {}}):
+            with (
+                self.subTest(before=before),
+                mock.patch.object(run_factory, "_revalidate_fifty_seventh_prelease"),
+                mock.patch.object(run_factory, "_c60_closed_vm_receipt", return_value=(retired, None)),
+                mock.patch.object(run_factory, "_revalidate_closed_acceptance_pre_engine", return_value=bound) as pre_engine,
+                mock.patch.object(run_factory, "_revalidate_closed_vm", return_value=bound) as by_vm,
+                mock.patch.object(run_factory, "_fifty_seventh_retired_catalogues"),
+                mock.patch.object(run_factory, "_revalidate_fifty_sixth_prelease", side_effect=ReachedOlderHistory) as sixth,
+            ):
+                with self.assertRaises(ReachedOlderHistory):
+                    run_factory._continuation_origin_observations(boot, (descriptor | before, receipt, {}, None))
+                pre_engine.assert_called_once_with(retired, receipt, bank, bound if before else raw)
+                expected = [mock.call(retired["retirement"], receipt, bank, bound,
+                    native_cleanup=True, latest_closed=retired)] * 2
+                if before:
+                    expected.insert(0, mock.call(retired["retirement"], receipt, bank, raw,
+                        native_cleanup=True, latest_closed=retired))
+                self.assertEqual(by_vm.call_args_list, expected)
+                sixth.assert_called_once_with(previous, bank, raw, current_successor=bound)
 
     def _validate(self, value, native, previous):
         identities = {"runtime_lease_count": 0}

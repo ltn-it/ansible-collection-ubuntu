@@ -32,6 +32,9 @@ SELECTOR = re.compile(r"[a-z][a-z0-9_.-]{0,127}\Z")
 MAX_AUTH = 40960
 MAX_REPLY = 8192
 IO_SECONDS = 5
+# The client can finish a separate heartbeat before reading an already sealed
+# capture. One transport-only deadline covers that pause without renewing any lease.
+CAPTURE_FLOW_CONTROL_SECONDS = 240
 EARLY_RENEWAL_LEAD_SECONDS = 150
 CONTINUOUS_FENCE_RENEWAL_LEAD_SECONDS = 200
 EARLY_RENEWAL_POLICIES = {(EARLY_RENEWAL_LEAD_SECONDS, 120),
@@ -181,15 +184,19 @@ def _authentication(connected, operation, nonce, seconds):
     return value
 
 
-def _write(connected, value):
+def _write(connected, value, *, capture_deadline=None):
     raw = engine_policy._canonical(value)
     require(len(raw) <= MAX_REPLY, "runtime-reply-size")
     framed = struct.pack("!I", len(raw)) + raw
     deadline = time.monotonic() + IO_SECONDS
+    timeout_reason = "runtime-reply-timeout"
+    if capture_deadline is not None:
+        deadline = max(deadline, capture_deadline)
+        timeout_reason = "runtime-capture-backpressure"
     offset = 0
     while offset < len(framed):
         require(deadline > time.monotonic() and select.select([], [connected], [], max(0, deadline-time.monotonic()))[1],
-                "runtime-reply-timeout")
+                timeout_reason)
         try:
             count = connected.send(framed[offset:], socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL)
         except BlockingIOError:
@@ -245,16 +252,17 @@ def _receipt(registry, selector, store, lease_id):
 def _stream(connected, lease_id, exported):
     from . import evidence_export
     require(type(exported) is evidence_export.ExportReceipt, "runtime-export-receipt")
+    capture_deadline = time.monotonic() + CAPTURE_FLOW_CONTROL_SECONDS
     _write(connected, {"schema": 2, "type": "capture-manifest", "lease_id": lease_id, "sequence": 2,
         "size": exported.size, "sha256": exported.sha256, "chunk_count": exported.chunk_count,
-        "content_type": "application/gzip"})
+        "content_type": "application/gzip"}, capture_deadline=capture_deadline)
     offset, count, digest = 0, 0, hashlib.sha256()
     for raw in evidence_export.read_chunks(exported):
         require(type(raw) is bytes and 0 < len(raw) <= 4096 and offset + len(raw) <= exported.size,
                 "runtime-export-chunk")
         _write(connected, {"schema": 2, "type": "capture-chunk", "lease_id": lease_id,
             "sequence": 3 + count, "offset": offset,
-            "data": base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")})
+            "data": base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")}, capture_deadline=capture_deadline)
         offset += len(raw)
         count += 1
         digest.update(raw)

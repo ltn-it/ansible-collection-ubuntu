@@ -748,10 +748,47 @@ class RootPublicCaptureStreamTests(unittest.TestCase):
         Path(self.exported.path).write_bytes(b"substituted")
         Path(self.exported.path).chmod(0o600)
         attempted = []
-        with mock.patch.object(runtime_rpc, "_write", side_effect=lambda _, row: attempted.append(row)):
+        with mock.patch.object(runtime_rpc, "_write", side_effect=lambda _, row, **_kwargs: attempted.append(row)):
             with self.assertRaises(Denied):
                 runtime_rpc._stream(None, self.fixture.lease, self.exported)
         self.assertEqual([row["type"] for row in attempted], ["capture-manifest"])
+
+    def test_sealed_capture_survives_a_synchronous_heartbeat_pause(self):
+        import base64
+        from incus_lease_issuer import evidence_export
+
+        chunk = b"z" * 4096
+        chunks = [chunk] * 16
+        data = b"".join(chunks)
+        exported = evidence_export.ExportReceipt(self.exported.path, hashlib.sha256(data).hexdigest(),
+            len(data), len(chunks), self.exported.receipt_sha256, True)
+        received, errors = [], []
+        with admission_fixtures._pair() as (server, client):
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+
+            def consume():
+                try:
+                    # Longer than the ordinary frame time in this probe.
+                    time.sleep(0.2)
+                    client.settimeout(4)
+                    for _ in range(1 + len(chunks)):
+                        received.append(receive(client))
+                except BaseException as error:
+                    errors.append(type(error).__name__)
+
+            thread = threading.Thread(target=consume)
+            thread.start()
+            try:
+                with mock.patch.object(runtime_rpc, "IO_SECONDS", 0.05), \
+                        mock.patch.object(evidence_export, "read_chunks", return_value=iter(chunks)):
+                    runtime_rpc._stream(server, self.fixture.lease, exported)
+            finally:
+                thread.join(5)
+        self.assertEqual(errors, [])
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(received[0]["sha256"], exported.sha256)
+        self.assertEqual(b"".join(base64.urlsafe_b64decode(row["data"] + "=" * (-len(row["data"]) % 4))
+                                  for row in received[1:]), data)
 
 
 @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0, "private Root Linux EE only")

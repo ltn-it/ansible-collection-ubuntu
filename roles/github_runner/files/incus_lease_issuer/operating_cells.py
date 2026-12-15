@@ -5426,6 +5426,17 @@ C60_ACCEPTANCE_PRE_ENGINE_TERMINAL = "faca7cd97c08f89953c8ce21bccd017f1f7be59f5d
 C60_ACCEPTANCE_PRE_ENGINE_PROOF = "d4550a1f0c73dfb880189e26a1ba35fc2d1012c9480c0d666b12b47214d61d68"
 C60_ACCEPTANCE_PRE_ENGINE_WORKFLOW = "7b43854f1227d0b9f33e066220afaea93c198155514c177378ead9d15fc7ba98"
 C60_ACCEPTANCE_PRE_ENGINE_REASON = "terminal-original-push-after-closed-acceptance-pre-engine-failure"
+C60_ACCEPTANCE_CAPTURE_MAIN = "6ab686d7452f221e0949d1869ee0b651f02998a0"
+C60_ACCEPTANCE_CAPTURE_RUN = 49418441563
+C60_ACCEPTANCE_CAPTURE_CHECKS = (152117670744, 152137421820)
+C60_ACCEPTANCE_CAPTURE_BOOTSTRAP = "45d6cbeb1eef7928346ac5caa10703e28086f0ba72b2ed2f0a7b55383c79c485"
+C60_ACCEPTANCE_CAPTURE_LEASE = "11b4e7381991cd85a55f9fdf4dedc190"
+C60_ACCEPTANCE_CAPTURE_GRAPH = "7f33ba539c108af90e2cfdfb1c6a8355913ce75940eeef9fc62aa680d7262609"
+C60_ACCEPTANCE_CAPTURE_TERMINAL = "d9dc4fc871f53a2429f119473dd134a5117948fc1812e06376b5a39d18203c91"
+C60_ACCEPTANCE_CAPTURE_ARCHIVE = "21d0d0d24e01e06b72787352c9beb470b2df1514a0362c5279d798bb41c312dd"
+C60_ACCEPTANCE_CAPTURE_PROOF = "d4083322c7d23ba5b016a994e0328f282d4e8076059803a51d6bf5e31bf1e5ed"
+C60_ACCEPTANCE_CAPTURE_WORKFLOW = "c5aafb40ac5d9ba2f171cea47f1d74c3647fc58996c4be160e76f9c29a36480f"
+C60_ACCEPTANCE_CAPTURE_REASON = "terminal-original-push-after-closed-acceptance-capture-delivery-failure"
 
 
 def c60_tiny_failure_native_projection(run, inventory, checks):
@@ -5502,6 +5513,7 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
     closed_acceptance = successful_heavy and "closed_acceptance" in value
     closed_acceptance_renewal = closed_acceptance and "closed_acceptance_renewal" in value
     closed_acceptance_pre_engine = closed_acceptance_renewal and "closed_acceptance_pre_engine" in value
+    closed_acceptance_capture = closed_acceptance_pre_engine and "closed_acceptance_capture" in value
     if followup:
         fields.add("failed_delivery")
     if before_intake:
@@ -5522,6 +5534,8 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         fields.add("closed_acceptance_renewal")
     if closed_acceptance_pre_engine:
         fields.add("closed_acceptance_pre_engine")
+    if closed_acceptance_capture:
+        fields.add("closed_acceptance_capture")
     engine_policy._keys(value, fields)
     ref = engine_policy._keys(value["qualification"], {"path", "sha256"})
     engine_policy._path(ref["path"])
@@ -5540,6 +5554,8 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         reason = C60_ACCEPTANCE_RENEWAL_REASON
     if closed_acceptance_pre_engine:
         reason = C60_ACCEPTANCE_PRE_ENGINE_REASON
+    if closed_acceptance_capture:
+        reason = C60_ACCEPTANCE_CAPTURE_REASON
     require(type(value["schema"]) is int and value["schema"] == 57
             and value["reason"] == reason
             and ref["sha256"] == FIFTY_SEVENTH_QUALIFICATION,
@@ -5584,6 +5600,10 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         failed = engine_policy._keys(value["closed_acceptance_pre_engine"], {"path", "sha256"})
         engine_policy._path(failed["path"])
         require(failed["sha256"] == C60_ACCEPTANCE_PRE_ENGINE_PROOF, "continuation-c60-acceptance-pre-engine-proof")
+    if closed_acceptance_capture:
+        failed = engine_policy._keys(value["closed_acceptance_capture"], {"path", "sha256"})
+        engine_policy._path(failed["path"])
+        require(failed["sha256"] == C60_ACCEPTANCE_CAPTURE_PROOF, "continuation-c60-acceptance-capture-proof")
     successor = value["successor"]
     first_parent = C60_PRELEASE_MAIN if followup else FIFTY_SEVENTH_DELIVERY_MAIN
     previous_run = C60_PRELEASE_RUN if followup else FIFTY_SEVENTH_RUN
@@ -5618,6 +5638,9 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
     if closed_acceptance_pre_engine:
         first_parent, previous_run, expected_workflow = (
             C60_ACCEPTANCE_PRE_ENGINE_MAIN, C60_ACCEPTANCE_PRE_ENGINE_RUN, C60_ACCEPTANCE_PRE_ENGINE_WORKFLOW)
+    if closed_acceptance_capture:
+        first_parent, previous_run, expected_workflow = (
+            C60_ACCEPTANCE_CAPTURE_MAIN, C60_ACCEPTANCE_CAPTURE_RUN, C60_ACCEPTANCE_CAPTURE_WORKFLOW)
     _validate_pinned_operating_successor(
         successor, workflow_sha256, reusable_sha,
         first_parent=first_parent,
@@ -5668,10 +5691,15 @@ def c60_before_intake_native_projection(run, inventory, checks):
 
 
 def validate_c60_closed_vm(value, *, renewed=False, after_unsealed=False, after_heavy_success=False,
-                           after_closed_acceptance=False):
+                           after_closed_acceptance=False, after_capture_delivery=False):
     """Bind a failed run's closed VM and original private archive."""
     reason = C60_CLOSED_REASON
-    if after_closed_acceptance:
+    if after_capture_delivery:
+        previous = {"previous_closed_acceptance_pre_engine_sha256": C60_ACCEPTANCE_PRE_ENGINE_PROOF}
+        lease, terminal, proof, graph = (C60_ACCEPTANCE_CAPTURE_LEASE, C60_ACCEPTANCE_CAPTURE_TERMINAL,
+                                        C60_ACCEPTANCE_CAPTURE_PROOF, C60_ACCEPTANCE_CAPTURE_GRAPH)
+        reason = C60_ACCEPTANCE_CAPTURE_REASON
+    elif after_closed_acceptance:
         previous = {"previous_closed_acceptance_sha256": C60_ACCEPTANCE_CLOSED_PROOF}
         lease, terminal, proof, graph = (
             C60_ACCEPTANCE_RENEWAL_LEASE, C60_ACCEPTANCE_RENEWAL_TERMINAL,
@@ -5723,6 +5751,13 @@ def c60_acceptance_pre_engine_native_projection(run, inventory, checks):
     return _terminal_native_projection(
         run, inventory, checks, FIFTY_SEVENTH_SUCCESSOR_REUSABLE,
         C60_ACCEPTANCE_PRE_ENGINE_GRAPH, C60_ACCEPTANCE_PRE_ENGINE_CHECKS, C60_ACCEPTANCE_PRE_ENGINE_MAIN,
+    )
+
+
+def c60_acceptance_capture_native_projection(run, inventory, checks):
+    return _terminal_native_projection(
+        run, inventory, checks, FIFTY_SEVENTH_SUCCESSOR_REUSABLE,
+        C60_ACCEPTANCE_CAPTURE_GRAPH, C60_ACCEPTANCE_CAPTURE_CHECKS, C60_ACCEPTANCE_CAPTURE_MAIN,
     )
 
 
