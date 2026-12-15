@@ -504,6 +504,21 @@ class RootBootstrapTests(unittest.TestCase):
         self.assertEqual(proof.snapshot_receipt_sha256, snapshot)
         self.assertEqual(factory.require_bootstrap_native(proof, self.server, proof.policy, token,
             "synthetic-job-token")[1], proof.identity)
+        with self.assertRaisesRegex(Denied, "^intake-snapshot-offer-proof$"):
+            factory.require_bootstrap_snapshot_discovery(proof, self.server, proof.policy)
+
+    def test_snapshot_discovery_requires_same_socket_and_remaining_original_authority(self):
+        proof, _ = self.mint()
+        with mock.patch.object(factory, "_native", side_effect=AssertionError("duplicate native discovery")):
+            worker, who, remaining = factory.require_bootstrap_snapshot_discovery(proof, self.server, proof.policy)
+            self.assertEqual((worker, who), (proof.worker, proof.identity))
+            self.assertGreater(remaining, 0)
+        foreign, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        with foreign, peer, self.assertRaisesRegex(Denied, "^bootstrap-native-proof$"):
+            factory.require_bootstrap_snapshot_discovery(proof, foreign, proof.policy)
+        with (mock.patch.object(factory.time, "time", return_value=proof.identity.valid_until - 31),
+              self.assertRaisesRegex(Denied, "^bootstrap-native-expired$")):
+            factory.require_bootstrap_snapshot_discovery(proof, self.server, proof.policy)
 
     def test_invalid_workflow_cannot_trigger_final_job_read(self):
         challenge = factory.challenge_bootstrap(self.server, self.bootstrap, self.selector)
@@ -831,7 +846,7 @@ class RootConfigurationTests(unittest.TestCase):
              mock.patch.object(acquisition, "_native", return_value=native) as native_reader:
             snapshot = round_trip(None)
             self.assertEqual(snapshot["type"], "snapshot-ready")
-            self.assertEqual(native_checks, [False, False, True, False, True])
+            self.assertEqual(native_checks, [False, True, False, True])
             self.assertEqual(archive_reader.call_count, 1)
             self.assertEqual(tree_reader.call_count, 0)
             self.assertEqual(native_reader.call_count, 0)

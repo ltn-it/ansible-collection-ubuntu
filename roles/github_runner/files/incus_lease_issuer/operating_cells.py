@@ -5437,6 +5437,12 @@ C60_ACCEPTANCE_CAPTURE_ARCHIVE = "21d0d0d24e01e06b72787352c9beb470b2df1514a0362c
 C60_ACCEPTANCE_CAPTURE_PROOF = "d4083322c7d23ba5b016a994e0328f282d4e8076059803a51d6bf5e31bf1e5ed"
 C60_ACCEPTANCE_CAPTURE_WORKFLOW = "c5aafb40ac5d9ba2f171cea47f1d74c3647fc58996c4be160e76f9c29a36480f"
 C60_ACCEPTANCE_CAPTURE_REASON = "terminal-original-push-after-closed-acceptance-capture-delivery-failure"
+C60_ACCEPTANCE_UNSEALED_MAIN = "dc94b6e4b23d7eacde03e2525515c0d6a0b85f65"
+C60_ACCEPTANCE_UNSEALED_RUN = 49441992719
+C60_ACCEPTANCE_UNSEALED_CHECKS = (152196946930, 152204583948)
+C60_ACCEPTANCE_UNSEALED_GRAPH = "bf4f9fef1740590134fa95bcbf69f127531d36548477831cf974254dc176e948"
+C60_ACCEPTANCE_UNSEALED_PROOF = "8d9e666540313f3a4913424e6041591126e3fca7a123d77e34cd44734a87de18"
+C60_ACCEPTANCE_UNSEALED_WORKFLOW = "62d598fc758dd5fd2d1f3749d9deee67f0578c4a8a256a13cff5a0799b8a36b4"
 
 
 def c60_tiny_failure_native_projection(run, inventory, checks):
@@ -5488,6 +5494,32 @@ def validate_c60_unsealed_intake(value):
     return value
 
 
+def c60_acceptance_unsealed_native_projection(run, inventory, checks):
+    graph = _terminal_native_projection(
+        run, inventory, checks, FIFTY_SEVENTH_SUCCESSOR_REUSABLE,
+        C60_ACCEPTANCE_UNSEALED_GRAPH, C60_ACCEPTANCE_UNSEALED_CHECKS, C60_ACCEPTANCE_UNSEALED_MAIN)
+    terminal = graph["run"]
+    require((terminal["id"], terminal["run_attempt"], terminal["head_sha"], terminal["event"],
+             terminal["head_branch"], terminal["status"], terminal["conclusion"])
+            == (C60_ACCEPTANCE_UNSEALED_RUN, 1, C60_ACCEPTANCE_UNSEALED_MAIN, "push", "main", "completed", "failure")
+            and {row["id"] for row in graph["jobs"] if row["runner_id"] == 78 or row["runner_group_id"] == 8}
+            == set(C60_ACCEPTANCE_UNSEALED_CHECKS), "continuation-c60-acceptance-unsealed-native")
+    return graph
+
+
+def validate_c60_acceptance_unsealed_intake(value):
+    engine_policy._keys(value, {"schema", "state", "native", "previous_qualification_sha256",
+                                "previous_closed_acceptance_capture_sha256", "previous_bootstrap",
+                                "previous_bank", "intake_prefix"})
+    require(type(value["schema"]) is int and value["schema"] == 1 and value["state"] == C60_UNSEALED_REASON
+            and value["previous_qualification_sha256"] == FIFTY_SEVENTH_QUALIFICATION
+            and value["previous_closed_acceptance_capture_sha256"] == C60_ACCEPTANCE_CAPTURE_PROOF
+            and ledger.digest(value) == C60_ACCEPTANCE_UNSEALED_PROOF
+            and ledger.digest(value["native"]) == C60_ACCEPTANCE_UNSEALED_GRAPH,
+            "continuation-c60-acceptance-unsealed-evidence")
+    return value
+
+
 def fifty_seventh_native_projection(run, inventory, checks):
     return _terminal_native_projection(
         run, inventory, checks, FIFTY_SEVENTH_REUSABLE,
@@ -5514,6 +5546,7 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
     closed_acceptance_renewal = closed_acceptance and "closed_acceptance_renewal" in value
     closed_acceptance_pre_engine = closed_acceptance_renewal and "closed_acceptance_pre_engine" in value
     closed_acceptance_capture = closed_acceptance_pre_engine and "closed_acceptance_capture" in value
+    acceptance_unsealed = closed_acceptance_capture and "acceptance_unsealed_intake" in value
     if followup:
         fields.add("failed_delivery")
     if before_intake:
@@ -5536,6 +5569,8 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         fields.add("closed_acceptance_pre_engine")
     if closed_acceptance_capture:
         fields.add("closed_acceptance_capture")
+    if acceptance_unsealed:
+        fields.add("acceptance_unsealed_intake")
     engine_policy._keys(value, fields)
     ref = engine_policy._keys(value["qualification"], {"path", "sha256"})
     engine_policy._path(ref["path"])
@@ -5556,6 +5591,8 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         reason = C60_ACCEPTANCE_PRE_ENGINE_REASON
     if closed_acceptance_capture:
         reason = C60_ACCEPTANCE_CAPTURE_REASON
+    if acceptance_unsealed:
+        reason = C60_UNSEALED_REASON
     require(type(value["schema"]) is int and value["schema"] == 57
             and value["reason"] == reason
             and ref["sha256"] == FIFTY_SEVENTH_QUALIFICATION,
@@ -5604,6 +5641,10 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         failed = engine_policy._keys(value["closed_acceptance_capture"], {"path", "sha256"})
         engine_policy._path(failed["path"])
         require(failed["sha256"] == C60_ACCEPTANCE_CAPTURE_PROOF, "continuation-c60-acceptance-capture-proof")
+    if acceptance_unsealed:
+        failed = engine_policy._keys(value["acceptance_unsealed_intake"], {"path", "sha256"})
+        engine_policy._path(failed["path"])
+        require(failed["sha256"] == C60_ACCEPTANCE_UNSEALED_PROOF, "continuation-c60-acceptance-unsealed-proof")
     successor = value["successor"]
     first_parent = C60_PRELEASE_MAIN if followup else FIFTY_SEVENTH_DELIVERY_MAIN
     previous_run = C60_PRELEASE_RUN if followup else FIFTY_SEVENTH_RUN
@@ -5641,6 +5682,9 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
     if closed_acceptance_capture:
         first_parent, previous_run, expected_workflow = (
             C60_ACCEPTANCE_CAPTURE_MAIN, C60_ACCEPTANCE_CAPTURE_RUN, C60_ACCEPTANCE_CAPTURE_WORKFLOW)
+    if acceptance_unsealed:
+        first_parent, previous_run, expected_workflow = (
+            C60_ACCEPTANCE_UNSEALED_MAIN, C60_ACCEPTANCE_UNSEALED_RUN, C60_ACCEPTANCE_UNSEALED_WORKFLOW)
     _validate_pinned_operating_successor(
         successor, workflow_sha256, reusable_sha,
         first_parent=first_parent,

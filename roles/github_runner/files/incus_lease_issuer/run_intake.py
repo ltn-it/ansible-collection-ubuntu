@@ -592,7 +592,10 @@ def stage_run_snapshot(proof, connected_socket, selected, token, api_token, *, e
     root = stage = None
     fds = []
     try:
-        worker, who, remaining = admission.require_intake_reader(proof, connected_socket, selected, token, api_token)
+        if offer_snapshot:
+            worker, who, remaining = run_factory.require_bootstrap_snapshot_discovery(proof, connected_socket, selected)
+        else:
+            worker, who, remaining = admission.require_intake_reader(proof, connected_socket, selected, token, api_token)
         seconds = min(600, int(remaining))
         require(seconds > 0, "intake-auth-budget")
         deadline = time.monotonic() + seconds

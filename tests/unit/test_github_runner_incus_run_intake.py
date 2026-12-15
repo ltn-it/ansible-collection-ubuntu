@@ -461,7 +461,7 @@ class RootStageTests(unittest.TestCase):
             return self.ticket()
 
         with mock.patch.object(run_factory, "BootstrapNativeProof", OfferProof), \
-             mock.patch.object(intake.admission, "require_intake_reader", side_effect=self.ticket), \
+             mock.patch.object(run_factory, "require_bootstrap_snapshot_discovery", side_effect=self.ticket), \
              mock.patch.object(intake.admission, "require_intake_native", side_effect=self.ticket), \
              mock.patch.object(intake.admission, "require_intake_post_download_reader",
                                side_effect=self.ticket), \
@@ -499,7 +499,7 @@ class RootStageTests(unittest.TestCase):
             return snapshot
 
         with mock.patch.object(run_factory, "BootstrapNativeProof", OfferProof), \
-             mock.patch.object(intake.admission, "require_intake_reader", side_effect=self.ticket), \
+             mock.patch.object(run_factory, "require_bootstrap_snapshot_discovery", side_effect=self.ticket), \
              mock.patch.object(intake.admission, "require_intake_native", side_effect=self.ticket), \
              mock.patch.object(intake.admission, "require_intake_post_download_reader",
                                side_effect=self.ticket), \
