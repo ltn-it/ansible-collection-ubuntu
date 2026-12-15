@@ -279,7 +279,10 @@ def _incus(value, env, lease_id, cell_sha):
 def _check_executable(digest):
     # A process-wide initial-effects alarm interrupts only the main thread.
     # Its handler stays installed until the transition has fully unwound.
-    if signal.getsignal(signal.SIGALRM) != signal.SIG_DFL:
+    # Historical reads also stay on the observing thread so each fresh open
+    # can use that observation's verified executable digest.
+    if (signal.getsignal(signal.SIGALRM) != signal.SIG_DFL
+            or installation._origin_executable_read_bound(engine.ENGINE)):
         engine._file(engine.ENGINE, digest, maximum=128 * 1024 * 1024)
         yield
         return

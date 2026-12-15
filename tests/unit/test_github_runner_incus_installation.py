@@ -18,7 +18,7 @@ from unittest import mock
 
 FILES = Path(__file__).resolve().parents[2] / "roles/github_runner/files"
 sys.path.insert(0, str(FILES))
-from incus_lease_issuer import installation  # noqa: E402
+from incus_lease_issuer import cell_contract, installation  # noqa: E402
 from incus_lease_issuer.identity import Denied  # noqa: E402
 
 
@@ -468,6 +468,52 @@ class RootInstallationFilesystemTests(unittest.TestCase):
             installation.trusted_file(str(path), max_bytes=1)
         with self.assertRaises(Denied):
             installation.trusted_file(str(self.root))
+
+    def test_origin_executable_read_rechecks_identity_without_rehashing_same_bytes(self):
+        executable = self.root / "bin/Runner.Worker"
+        other = self.root / "bin/Runner.Listener"
+        with mock.patch.object(installation, "_hash_file", wraps=installation._hash_file) as hash_file:
+            with installation._origin_executable_reads((str(executable),)):
+                proof = installation.trusted_file(str(executable))
+                self.assertEqual(installation.trusted_file(str(executable)), proof)
+                self.assertEqual(hash_file.call_count, 1)
+                with self.assertRaisesRegex(Denied, "^installation-file-limit$"):
+                    installation.trusted_file(str(executable), max_bytes=1)
+                installation.trusted_file(str(other))
+                installation.trusted_file(str(other))
+                self.assertEqual(hash_file.call_count, 3)
+                before = executable.stat()
+                executable.write_bytes(b"x" * before.st_size)
+                os.utime(executable, ns=(before.st_atime_ns, before.st_mtime_ns))
+                with self.assertRaisesRegex(Denied, "^installation-origin-executable-changed$"):
+                    installation.trusted_file(str(executable))
+            fresh = installation.trusted_file(str(executable))
+            self.assertNotEqual(proof.sha256, fresh.sha256)
+            self.assertEqual(hash_file.call_count, 4)
+
+    def test_origin_executable_read_rejects_byte_equal_inode_replacement(self):
+        executable = self.root / "bin/Runner.Worker"
+        with installation._origin_executable_reads((str(executable),)):
+            proof = installation.trusted_file(str(executable))
+            replaced = self.root / "bin/replacement"
+            replaced.write_bytes(executable.read_bytes())
+            replaced.chmod(0o755)
+            replaced.replace(executable)
+            self.assertNotEqual(executable.stat().st_ino, proof.inode)
+            with self.assertRaisesRegex(Denied, "^installation-origin-executable-changed$"):
+                installation.trusted_file(str(executable))
+
+    def test_cell_checks_keep_the_origin_executable_binding_on_the_observing_thread(self):
+        executable = self.root / "bin/Runner.Worker"
+        digest = hashlib.sha256(executable.read_bytes()).hexdigest()
+        with (mock.patch.object(cell_contract.engine, "ENGINE", str(executable)),
+              mock.patch.object(installation, "_hash_file", wraps=installation._hash_file) as hash_file,
+              installation._origin_executable_reads((str(executable),))):
+            with cell_contract._check_executable(digest):
+                pass
+            with cell_contract._check_executable(digest):
+                pass
+            self.assertEqual(hash_file.call_count, 1)
 
 
 if __name__ == "__main__":

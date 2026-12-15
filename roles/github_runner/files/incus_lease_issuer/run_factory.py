@@ -274,10 +274,11 @@ def _controls(bootstrap):
             pre_intake, pre_intake_stamp = _c60_before_intake_receipt(qualified[0])
             controls["operating_continuation"].update(
                 pre_intake_sha256=ledger.digest(pre_intake), pre_intake_file_stamp=list(pre_intake_stamp))
-        if "unsealed_intake" in qualified[0]:
-            unsealed, unsealed_stamp = _c60_unsealed_intake_receipt(qualified[0])
-            controls["operating_continuation"].update(
-                unsealed_intake_sha256=ledger.digest(unsealed), unsealed_intake_file_stamp=list(unsealed_stamp))
+        for field in ("unsealed_intake", "acceptance_unsealed_intake"):
+            if field in qualified[0]:
+                unsealed, unsealed_stamp = _c60_unsealed_intake_receipt(qualified[0], field)
+                controls["operating_continuation"].update({
+                    f"{field}_sha256": ledger.digest(unsealed), f"{field}_file_stamp": list(unsealed_stamp)})
         for field in ("closed_vm", "closed_renewal", "closed_heartbeat", "successful_heavy", "closed_acceptance",
                       "closed_acceptance_renewal", "closed_acceptance_pre_engine", "closed_acceptance_capture"):
             if field in qualified[0]:
@@ -471,13 +472,16 @@ def _c60_before_intake_receipt(descriptor):
     return operating_cells.validate_c60_before_intake(value), stamp
 
 
-def _c60_unsealed_intake_receipt(descriptor):
-    reference = descriptor["unsealed_intake"]
+def _c60_unsealed_intake_receipt(descriptor, field="unsealed_intake"):
+    require(field in {"unsealed_intake", "acceptance_unsealed_intake"}, "continuation-c60-unsealed-kind")
+    reference = descriptor[field]
     proof, raw, stamp = installation._file(reference["path"], MAX_POLICY, private=True, keep=True)
     require(proof.sha256 == reference["sha256"], "continuation-c60-unsealed-drift")
     value = identity.decode_json(raw)
     require(raw == ledger.canonical(value), "continuation-c60-unsealed-canonical")
-    return operating_cells.validate_c60_unsealed_intake(value), stamp
+    validate = (operating_cells.validate_c60_acceptance_unsealed_intake if field == "acceptance_unsealed_intake"
+                else operating_cells.validate_c60_unsealed_intake)
+    return validate(value), stamp
 
 
 def _c60_closed_vm_receipt(descriptor, field="closed_vm"):
@@ -597,11 +601,12 @@ def _fifty_seventh_retired_catalogues(descriptor, receipt):
             extended[kind][entry["name"]] = entry["inventory_sha256"]
         require(extended == retirement["catalogues"], "continuation-c60-terminal-catalogues")
     for field in ("closed_vm", "closed_renewal", "unsealed_intake", "closed_heartbeat", "successful_heavy",
-                  "closed_acceptance", "closed_acceptance_renewal", "closed_acceptance_pre_engine", "closed_acceptance_capture"):
+                  "closed_acceptance", "closed_acceptance_renewal", "closed_acceptance_pre_engine",
+                  "closed_acceptance_capture", "acceptance_unsealed_intake"):
         if field not in descriptor:
             continue
-        if field == "unsealed_intake":
-            unsealed, _ = _c60_unsealed_intake_receipt(descriptor)
+        if field in {"unsealed_intake", "acceptance_unsealed_intake"}:
+            unsealed, _ = _c60_unsealed_intake_receipt(descriptor, field)
             entry = unsealed["intake_prefix"]
             intake = extended["native_intake_catalogue"]
             require(entry["name"] not in intake, "continuation-c60-unsealed-entry-replay")
@@ -1097,12 +1102,16 @@ def _continuation_catalogue(directory, expected, descriptor, bootstrap_sha, temp
 @identity._diagnostic_step("continuation-origin")
 def _continuation_origin_absent(bootstrap, qualified):
     """Product API reads only; call outside any nested Ledger transaction."""
+    from . import engine_executor, network_fence
+
     path = bootstrap.value["ledger_path"]
     directory = installation._open_directory(path)
     try:
         stamp = os.fstat(directory)
         with (ledger._observe_active_continuation_bank(path, stamp.st_dev, stamp.st_ino),
-              operating_cells._pure_qualification_checks(), engine._historical_tree_digests()):
+              operating_cells._pure_qualification_checks(), engine._historical_tree_digests(),
+              installation._origin_executable_reads(
+                  (engine.ENGINE, engine_executor.SYSTEMCTL, network_fence.IP, network_fence.NFT))):
             _continuation_origin_observations(bootstrap, qualified)
         current = installation._open_directory(path)
         try:
@@ -1241,6 +1250,15 @@ def _continuation_origin_observations(bootstrap, qualified):
             _revalidate_unsealed_intake_prefix(unsealed["intake_prefix"], operating_cells.C60_UNSEALED_RUN,
                 operating_cells.C60_UNSEALED_MAIN, operating_cells.FIFTY_SEVENTH_SUCCESSOR_REUSABLE,
                 operating_cells.C60_UNSEALED_CHECKS[0], reason="continuation-c60-unsealed")
+        if "acceptance_unsealed_intake" in descriptor:
+            unsealed, _ = _c60_unsealed_intake_receipt(descriptor, "acceptance_unsealed_intake")
+            _revalidate_prelease_origin(
+                {**unsealed, "previous_qualification": receipt}, bootstrap.value["ledger_path"], 57,
+                operating_cells.C60_ACCEPTANCE_UNSEALED_RUN, operating_cells.C60_ACCEPTANCE_UNSEALED_MAIN,
+                "continuation-c60-acceptance-unsealed")
+            _revalidate_unsealed_intake_prefix(unsealed["intake_prefix"], operating_cells.C60_ACCEPTANCE_UNSEALED_RUN,
+                operating_cells.C60_ACCEPTANCE_UNSEALED_MAIN, operating_cells.FIFTY_SEVENTH_SUCCESSOR_REUSABLE,
+                operating_cells.C60_ACCEPTANCE_UNSEALED_CHECKS[0], reason="continuation-c60-acceptance-unsealed")
         fifty_seventh_catalogues = _fifty_seventh_retired_catalogues(descriptor, receipt)
         receipt = receipt["previous_qualification"]
         schema = 56
@@ -4599,6 +4617,10 @@ def _continuation_native_histories(get, descriptor, receipt, *, allow_resume=Non
             failed, _ = _c60_closed_vm_receipt(descriptor, "closed_acceptance_capture")
             families.append((_continuation_c60_acceptance_capture_native, {}, failed["native"],
                              "continuation-c60-acceptance-capture-native-drift"))
+        if "acceptance_unsealed_intake" in descriptor:
+            failed, _ = _c60_unsealed_intake_receipt(descriptor, "acceptance_unsealed_intake")
+            families.append((_continuation_c60_acceptance_unsealed_native, {}, failed["native"],
+                             "continuation-c60-acceptance-unsealed-native-drift"))
     retry_lock = threading.Lock()
     retry_workers = {}
     retry_total = 0
@@ -4816,20 +4838,40 @@ def require_bootstrap_observer_reader(proof, connected, selected, token, api_tok
     return _require_bootstrap_native(proof, connected, selected, token, api_token, check_host_resources=False)
 
 
+def _require_bound_bootstrap_proof(proof, connected, selected):
+    require(type(proof) is BootstrapNativeProof, "bootstrap-native-proof")
+    with _GUARD:
+        require(proof in _PROOFS, "bootstrap-native-proof")
+    require(proof.pid == os.getpid() and proof.thread == threading.get_ident()
+            and proof.connected() is connected and proof.fd == connected.fileno()
+            and proof.policy == selected and time.monotonic() < proof.expires_monotonic,
+            "bootstrap-native-proof")
+    require(ledger.digest(_challenge(selected, proof.nonce, proof.worker, proof.snapshot_receipt_sha256))
+            == proof.challenge_sha256, "bootstrap-challenge-drift")
+
+
+def _bootstrap_remaining(proof):
+    remaining = min(600, int(proof.expires_monotonic - time.monotonic()),
+                    proof.identity.valid_until - int(time.time()) - 31)
+    require(remaining > 0, "bootstrap-native-expired")
+    return remaining
+
+
+def require_bootstrap_snapshot_discovery(proof, connected, selected):
+    """Read metadata under the same newly authenticated snapshot-offer socket."""
+    _root()
+    _require_bound_bootstrap_proof(proof, connected, selected)
+    require(proof.policy.purpose == "execution" and proof.snapshot_receipt_sha256 is None,
+            "intake-snapshot-offer-proof")
+    return proof.worker, proof.identity, _bootstrap_remaining(proof)
+
+
 @identity._diagnostic_step("bootstrap-final-native")
 def _require_bootstrap_native(proof, connected, selected, token, api_token, *, check_host_resources,
                               resample_maps=False, resample_finish_maps=False):
     _root()
     try:
-        require(type(proof) is BootstrapNativeProof, "bootstrap-native-proof")
-        with _GUARD: require(proof in _PROOFS, "bootstrap-native-proof")
-        require(proof.pid == os.getpid() and proof.thread == threading.get_ident()
-                and proof.connected() is connected and proof.fd == connected.fileno()
-                and proof.policy == selected and time.monotonic() < proof.expires_monotonic,
-                "bootstrap-native-proof")
-        require(ledger.digest(_challenge(selected, proof.nonce, proof.worker, proof.snapshot_receipt_sha256))
-                == proof.challenge_sha256,
-                "bootstrap-challenge-drift")
+        _require_bound_bootstrap_proof(proof, connected, selected)
         require(not (resample_maps and resample_finish_maps)
                 and (not (resample_maps or resample_finish_maps)
                      or selected.purpose == "execution"),
@@ -4840,9 +4882,7 @@ def _require_bootstrap_native(proof, connected, selected, token, api_token, *, c
             finish_maps_retry_until=proof.expires_monotonic if resample_finish_maps else None)
         require((worker, who, controls, started) == (proof.worker, proof.identity, proof.controls_sha256, proof.job_started_at),
                 "bootstrap-native-drift")
-        remaining = min(600, int(proof.expires_monotonic - time.monotonic()), who.valid_until - int(time.time()) - 31)
-        require(remaining > 0, "bootstrap-native-expired")
-        return worker, who, remaining
+        return worker, who, _bootstrap_remaining(proof)
     except Exception as error:
         identity._diagnostic_failed("bootstrap-final-native", error)
         raise Denied("bootstrap-native-denied") from None
@@ -6336,3 +6376,9 @@ def _continuation_c60_acceptance_capture_native(get):
     return _terminal_family(get, operating_cells.C60_ACCEPTANCE_CAPTURE_RUN,
                             operating_cells.C60_ACCEPTANCE_CAPTURE_CHECKS,
                             operating_cells.c60_acceptance_capture_native_projection)
+
+
+def _continuation_c60_acceptance_unsealed_native(get):
+    return _terminal_family(get, operating_cells.C60_ACCEPTANCE_UNSEALED_RUN,
+                            operating_cells.C60_ACCEPTANCE_UNSEALED_CHECKS,
+                            operating_cells.c60_acceptance_unsealed_native_projection)
