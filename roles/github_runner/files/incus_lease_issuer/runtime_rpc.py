@@ -401,14 +401,14 @@ class RuntimeRPC:
                    and any(row["engine_exit"][name+"_state"] != "complete" for name in ("stdout", "stderr"))
                    for row in record["effects"].values())
 
-    def _stop_remote_after_abort(self, store, lease_id, selector):
+    def _stop_remote_after_abort(self, store, lease_id, selector, *, wait_seconds=0):
         # This helper owns its finite Root session. Call only OUTSIDE the
         # initial session and after original local supervision, before evidence
         # export can hold. Missing real exit/stop/withdrawal/drain stays held.
         from . import emergency_stop
         try:
             return emergency_stop.RootEmergencyStop(self._config.path, self._config.sha256).stop(
-                self._registry, selector, store, lease_id)
+                self._registry, selector, store, lease_id, wait_seconds=wait_seconds)
         except (emergency_stop.EmergencyStopDenied, emergency_stop.EmergencyStopUnknown):
             return None  # Never deletion, close, cleanup PASS or a retry.
 
@@ -632,7 +632,9 @@ class RuntimeRPC:
                         self._config.preparation_config_sha256, self._registry, selector, store, lease_id, receipt, notification_socket=connected)
                 except engine_executor.EngineUnknown:
                     pass  # Retained actual exit may coexist with a cleanup hold.
-                self._stop_remote_after_abort(store, lease_id, selector)
+                wait_seconds = (preparation.OPERATING_COMPLETION_LOCK_WAIT_SECONDS
+                                if details["environment"].get("QUALITY_INPUT_PROFILE") == "operating" else 0)
+                self._stop_remote_after_abort(store, lease_id, selector, wait_seconds=wait_seconds)
                 _, cell_raw, _ = installation._file(selected.cell_config_path, cell_contract.MAX_CELL, private=True, keep=True)
                 if identity.decode_json(cell_raw).get("kind") == "operating":
                     from . import operating_custody

@@ -67,7 +67,7 @@ def _require_session(session):
 
 
 @contextmanager
-def _session(path, sha256):
+def _session(path, sha256, *, wait_seconds=0):
     parent = fd = session = None
     try:
         config, proof, stamp = preparation._config(path, sha256)
@@ -77,7 +77,7 @@ def _session(path, sha256):
         require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
                 and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size == 0,
                 "root-session-lock-file")
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        preparation._acquire_lock(fd, wait_seconds=wait_seconds)
         session = _RootSession(config, fd, parent, installation._stamp(info), proof, stamp,
                                os.getpid(), threading.get_ident())
         with _GUARD:

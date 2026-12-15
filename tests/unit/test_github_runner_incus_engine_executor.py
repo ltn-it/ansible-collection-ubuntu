@@ -5,7 +5,7 @@ kernel PID/start/boot/executable, private CID files, fsync, Ledger and locks are
 used. Public start keeps all actual native acquisition gates; no synthetic grant.
 """
 from dataclasses import replace
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import os
@@ -17,7 +17,7 @@ import sys
 import tempfile
 import threading
 import time
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -44,6 +44,52 @@ class ExecutorGuardTests(unittest.TestCase):
             executor._idmapped_preflight(None, None)
         with self.assertRaises(TypeError):
             executor._idmapped_preflight(None, None, qualified=True)
+
+    def test_operating_stop_reconciles_only_the_original_absent_container(self):
+        from incus_lease_issuer import cell_contract, network_fence, preparation
+
+        lease = "1" * 32
+        target = "engine:lit-lease-" + lease
+        start = {"operation": "engine-start", "state": "verified", "target": target,
+                 "engine_capture": {}, "engine_container_id": "2" * 64,
+                 "engine_exit": {"stdout_state": "complete", "stderr_state": "complete",
+                                 "exit_code": 137, "signal": None}}
+        stop = {"operation": "engine-stop", "state": "unknown", "target": target}
+        original = {"state": "cancelled", "cancel_reason": "cancelled", "worker": {},
+                    "effects": {"start": start, "stop": stop}}
+        owner = SimpleNamespace(creators={"engine-start": {"id": "start"}}, engine_descriptor_bytes=ledger.canonical({
+            "environment": {"QUALITY_INPUT_PROFILE": "operating"}, "engine": {"runroot": "/run/original"}}))
+        manifest = SimpleNamespace(sha256="3" * 64)
+        store = mock.Mock()
+        store.read.return_value = original
+        absent = "absent-observed-not-test-success"
+        with mock.patch.object(preparation, "preparation_lock", return_value=nullcontext(object())), \
+             mock.patch.object(cell_contract, "owned_cell_for_cleanup", return_value=owner), \
+             mock.patch.object(executor, "_retained", return_value=(manifest, "start", start)), \
+             mock.patch.object(executor, "_bound_capture_file", return_value=object()), \
+             mock.patch.object(ledger, "Worker"), mock.patch.object(network_fence, "verify_disabled"), \
+             mock.patch.object(executor, "_drained"), \
+             mock.patch.object(executor, "_observation", side_effect=[absent, "owned-running-not-test-success"]):
+            with self.assertRaisesRegex(Denied, "engine-operating-stop-reconcile-drift"):
+                executor._reconcile_operating_stop("root.json", "4" * 64, None, "operating-broker-cancel", store, lease, None)
+            store.reconcile.assert_not_called()
+            with mock.patch.object(executor, "_observation", return_value=absent):
+                executor._reconcile_operating_stop("root.json", "4" * 64, None, "operating-broker-cancel", store, lease, None)
+            store.reconcile.assert_called_once_with(lease, "stop", "verified", evidence_sha256=ledger.digest({
+                "container_id": start["engine_container_id"], "state": absent, "engine_policy_sha256": manifest.sha256}))
+            store.reconcile.reset_mock()
+            original.update(state="prepared", cancel_reason=None)
+            with mock.patch.object(executor, "_observation", return_value=absent):
+                with self.assertRaisesRegex(Denied, "engine-operating-stop-reconcile-scope"):
+                    executor._reconcile_operating_stop("root.json", "4" * 64, None, "operating-broker-cancel",
+                                                       store, lease, None)
+                with self.assertRaisesRegex(Denied, "engine-operating-stop-reconcile-expected-exit"):
+                    executor._reconcile_operating_stop("root.json", "4" * 64, None, "operating-failure",
+                                                       store, lease, None)
+                store.reconcile.assert_not_called()
+                start["engine_exit"]["exit_code"] = 23
+                executor._reconcile_operating_stop("root.json", "4" * 64, None, "operating-failure", store, lease, None)
+            store.reconcile.assert_called_once()
 
     @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0, "Requires private Root Linux files")
     def test_startup_reads_podman_id_after_its_separate_write(self):

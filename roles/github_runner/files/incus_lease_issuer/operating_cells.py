@@ -5469,6 +5469,18 @@ C60_ACCEPTANCE_FINAL_OBSERVER_PROOF = "c06a87baf32b4a08de41b50e27809bed8c2fc5001
 C60_ACCEPTANCE_FINAL_OBSERVER_WORKFLOW = "a543912d79c68a0d721d4144972a9bb8183bb765fea10cd5ece6aa517696e29b"
 C60_ACCEPTANCE_FINAL_OBSERVER_BOOTSTRAP = "08cfee7eced4cbde0db134c1a641daf13b53d011b01d64b84cf80af61a566317"
 C60_ACCEPTANCE_FINAL_OBSERVER_REASON = "terminal-original-push-after-closed-acceptance-observer-failure"
+C60_ACCEPTANCE_SUCCESS_MAIN = "4d972b3d30dc1d1892d63242a43bc24334f3d3c0"
+C60_ACCEPTANCE_SUCCESS_RUN = 49549460141
+C60_ACCEPTANCE_SUCCESS_CHECKS = (152566632993, 152594965548)
+C60_ACCEPTANCE_SUCCESS_GRAPH = "e329458bbf593fdc86dade73579a78e8dd8b0e851485cd4cab6630c40474bd26"
+C60_ACCEPTANCE_SUCCESS_PROOF = "5dd2bb8d5c67b43332fd7f736b1a47a6fb4f91803e228f232ca032c68aaf22c6"
+C60_ACCEPTANCE_SUCCESS_BOOTSTRAP = "413d58f978902e9056ded908a8c1de25f13f1a1d9e9ac4a6d2654219ac842ad8"
+C60_ACCEPTANCE_SUCCESS_LEASE = "490bb72cdd8d3fd55a9fe2793e827c27"
+C60_ACCEPTANCE_SUCCESS_TERMINAL = "2bae0e09b21b46cfb349babb2a731ad8c908853b5e28fcc6ea0415586aab0a7c"
+C60_ACCEPTANCE_SUCCESS_REASON = "terminal-original-push-after-verified-application-acceptance-success"
+# Bind the three-case successor only after the actual protected revisions exist.
+C60_OPERATING_SUCCESSOR_REUSABLE = '59bc5b4f89c326fd8f0c7813d86b6d271adcd34b'
+C60_OPERATING_SUCCESSOR_WORKFLOW = 'ff1baf8601de5cf34457b4a8a22ede1a2f558418500b5e5f38a5b06fceae5dc4'
 
 
 def c60_tiny_failure_native_projection(run, inventory, checks):
@@ -5607,6 +5619,38 @@ def validate_c60_acceptance_final_observer(value):
     return value
 
 
+def validate_c60_successful_acceptance(value):
+    engine_policy._keys(value, {"schema", "state", "native", "previous_qualification_sha256",
+                               "previous_closed_acceptance_observer_sha256", "retirement", "catalogues",
+                               "final_receipt", "lease_id", "native_terminal_sha256", "host_ifindex"})
+    require(type(value["schema"]) is int and value["schema"] == 1
+            and value["state"] == C60_ACCEPTANCE_SUCCESS_REASON
+            and value["previous_qualification_sha256"] == FIFTY_SEVENTH_QUALIFICATION
+            and value["previous_closed_acceptance_observer_sha256"] == C60_ACCEPTANCE_FINAL_OBSERVER_PROOF
+            and value["lease_id"] == C60_ACCEPTANCE_SUCCESS_LEASE
+            and value["native_terminal_sha256"] == C60_ACCEPTANCE_SUCCESS_TERMINAL
+            and ledger.digest(value) == C60_ACCEPTANCE_SUCCESS_PROOF
+            and ledger.digest(value["native"]) == C60_ACCEPTANCE_SUCCESS_GRAPH,
+            "continuation-c60-successful-acceptance-evidence")
+    return value
+
+
+def c60_successful_acceptance_native_projection(run, inventory, checks):
+    graph = _terminal_native_projection(
+        run, inventory, checks, FIFTY_SEVENTH_SUCCESSOR_REUSABLE,
+        C60_ACCEPTANCE_SUCCESS_GRAPH, C60_ACCEPTANCE_SUCCESS_CHECKS, C60_ACCEPTANCE_SUCCESS_MAIN)
+    terminal = graph["run"]
+    jobs = {row["id"]: row for row in graph["jobs"] if row["runner_id"] == 78 or row["runner_group_id"] == 8}
+    require((terminal["id"], terminal["run_attempt"], terminal["head_sha"], terminal["event"],
+             terminal["head_branch"], terminal["status"], terminal["conclusion"])
+            == (C60_ACCEPTANCE_SUCCESS_RUN, 1, C60_ACCEPTANCE_SUCCESS_MAIN, "push", "main", "completed", "success")
+            and set(jobs) == set(C60_ACCEPTANCE_SUCCESS_CHECKS)
+            and all(row["status"] == "completed" for row in graph["jobs"])
+            and all((row["runner_id"], row["runner_group_id"], row["conclusion"]) == (78, 8, "success")
+                    for row in jobs.values()), "continuation-c60-successful-acceptance-native")
+    return graph
+
+
 def fifty_seventh_native_projection(run, inventory, checks):
     return _terminal_native_projection(
         run, inventory, checks, FIFTY_SEVENTH_REUSABLE,
@@ -5637,6 +5681,7 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
     closed_acceptance_upload = acceptance_unsealed and "closed_acceptance_upload" in value
     acceptance_sealed = closed_acceptance_upload and "acceptance_sealed_intake" in value
     final_observer_failed = acceptance_sealed and "closed_acceptance_observer" in value
+    successful_acceptance = final_observer_failed and "successful_acceptance" in value
     if followup:
         fields.add("failed_delivery")
     if before_intake:
@@ -5667,6 +5712,8 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         fields.add("acceptance_sealed_intake")
     if final_observer_failed:
         fields.add("closed_acceptance_observer")
+    if successful_acceptance:
+        fields.add("successful_acceptance")
     engine_policy._keys(value, fields)
     ref = engine_policy._keys(value["qualification"], {"path", "sha256"})
     engine_policy._path(ref["path"])
@@ -5695,6 +5742,8 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         reason = C60_ACCEPTANCE_SEALED_REASON
     if final_observer_failed:
         reason = C60_ACCEPTANCE_FINAL_OBSERVER_REASON
+    if successful_acceptance:
+        reason = C60_ACCEPTANCE_SUCCESS_REASON
     require(type(value["schema"]) is int and value["schema"] == 57
             and value["reason"] == reason
             and ref["sha256"] == FIFTY_SEVENTH_QUALIFICATION,
@@ -5760,6 +5809,7 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         engine_policy._path(failed["path"])
         require(failed["sha256"] == C60_ACCEPTANCE_FINAL_OBSERVER_PROOF,
                 "continuation-c60-acceptance-final-observer-proof")
+    expected_reusable = FIFTY_SEVENTH_SUCCESSOR_REUSABLE
     successor = value["successor"]
     first_parent = C60_PRELEASE_MAIN if followup else FIFTY_SEVENTH_DELIVERY_MAIN
     previous_run = C60_PRELEASE_RUN if followup else FIFTY_SEVENTH_RUN
@@ -5810,11 +5860,23 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         first_parent, previous_run, expected_workflow = (
             C60_ACCEPTANCE_FINAL_OBSERVER_MAIN, C60_ACCEPTANCE_FINAL_OBSERVER_RUN,
             C60_ACCEPTANCE_FINAL_OBSERVER_WORKFLOW)
+    if successful_acceptance:
+        success = engine_policy._keys(value["successful_acceptance"], {"path", "sha256"})
+        engine_policy._path(success["path"])
+        require(success["sha256"] == C60_ACCEPTANCE_SUCCESS_PROOF, "continuation-c60-successful-acceptance-proof")
+        require(type(C60_OPERATING_SUCCESSOR_REUSABLE) is str and type(C60_OPERATING_SUCCESSOR_WORKFLOW) is str,
+                "continuation-c60-operating-successor-unpublished")
+        expected_reusable = cell_contract._commit(C60_OPERATING_SUCCESSOR_REUSABLE)
+        require(expected_reusable not in {FIFTY_SEVENTH_SUCCESSOR_REUSABLE, "0" * 40},
+                "continuation-c60-operating-successor-reusable")
+        first_parent, previous_run, expected_workflow = (
+            C60_ACCEPTANCE_SUCCESS_MAIN, C60_ACCEPTANCE_SUCCESS_RUN,
+            engine_policy._hash(C60_OPERATING_SUCCESSOR_WORKFLOW))
     _validate_pinned_operating_successor(
         successor, workflow_sha256, reusable_sha,
         first_parent=first_parent,
         expected_workflow=expected_workflow,
-        expected_reusable=FIFTY_SEVENTH_SUCCESSOR_REUSABLE,
+        expected_reusable=expected_reusable,
         reason="continuation-fifty-seventh-successor")
     require(successor["source_sha"] != first_parent and successor["run_id"] > previous_run,
             "continuation-fifty-seventh-replay")
