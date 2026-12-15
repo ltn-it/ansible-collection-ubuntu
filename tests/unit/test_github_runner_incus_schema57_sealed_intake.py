@@ -398,6 +398,31 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
             with self.assertRaises(Denied):
                 pins.validate_continuation_descriptor(value, workflow, reusable)
 
+        unsealed = capture | {
+            "reason": pins.C60_UNSEALED_REASON,
+            "acceptance_unsealed_intake": {"path": "/previous/acceptance-unsealed-intake.json",
+                                          "sha256": pins.C60_ACCEPTANCE_UNSEALED_PROOF},
+            "successor": capture["successor"] | {
+                "run_id": pins.C60_ACCEPTANCE_UNSEALED_RUN + 1,
+                "first_parent": pins.C60_ACCEPTANCE_UNSEALED_MAIN,
+                "source_workflow_sha256": pins.C60_ACCEPTANCE_UNSEALED_WORKFLOW,
+            },
+        }
+        workflow = pins.C60_ACCEPTANCE_UNSEALED_WORKFLOW
+        pins.validate_continuation_descriptor(unsealed, workflow, reusable)
+        pins.validate_continuation_commit(
+            {"sha": SUCCESSOR, "parents": [{"sha": pins.C60_ACCEPTANCE_UNSEALED_MAIN}]},
+            unsealed, SUCCESSOR, unsealed["successor"]["run_id"], reusable)
+        for value in (
+            {key: rule for key, rule in unsealed.items() if key != "closed_acceptance_capture"},
+            unsealed | {"acceptance_unsealed_intake": unsealed["unsealed_intake"]},
+            unsealed | {"successor": unsealed["successor"] | {"run_id": pins.C60_ACCEPTANCE_UNSEALED_RUN}},
+            unsealed | {"successor": unsealed["successor"] | {"first_parent": pins.C60_ACCEPTANCE_CAPTURE_MAIN}},
+            unsealed | {"successor": unsealed["successor"] | {"run_attempt": 2}},
+        ):
+            with self.assertRaises(Denied):
+                pins.validate_continuation_descriptor(value, workflow, reusable)
+
     def test_acceptance_renewal_proof_preserves_its_closed_predecessor_and_original_graph(self):
         pins = operating_cells
         path = Path(__file__).with_name("fixtures") / "g06-c60-closed-acceptance-renewal.json"
@@ -448,6 +473,21 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
                                         after_capture_delivery=True)
         self._assert_acceptance_native_graph(proof, pins.C60_ACCEPTANCE_CAPTURE_CHECKS,
             pins.c60_acceptance_capture_native_projection, run_factory._continuation_c60_acceptance_capture_native)
+
+    def test_acceptance_unsealed_intake_proof_binds_the_native_pair_and_exact_prefix(self):
+        pins = operating_cells
+        path = Path(__file__).with_name("fixtures") / "g06-c60-acceptance-unsealed-intake.json"
+        proof = json.loads(path.read_bytes())
+        self.assertIs(pins.validate_c60_acceptance_unsealed_intake(proof), proof)
+        for changed in (
+            {"previous_closed_acceptance_capture_sha256": pins.C60_ACCEPTANCE_PRE_ENGINE_PROOF},
+            {"intake_prefix": proof["intake_prefix"] | {"inode": proof["intake_prefix"]["inode"] + 1}},
+            {"previous_bank": proof["previous_bank"] | {"state_file_sha256": "0" * 64}},
+        ):
+            with self.assertRaises(Denied):
+                pins.validate_c60_acceptance_unsealed_intake(proof | changed)
+        self._assert_acceptance_native_graph(proof, pins.C60_ACCEPTANCE_UNSEALED_CHECKS,
+            pins.c60_acceptance_unsealed_native_projection, run_factory._continuation_c60_acceptance_unsealed_native)
 
     def _assert_acceptance_native_graph(self, proof, check_ids, projection, fetch):
         graph = proof["native"]

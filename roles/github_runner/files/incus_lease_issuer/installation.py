@@ -9,6 +9,8 @@ configuration or startup environment, and grants no lease/TLS/engine authority.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 import hashlib
 import os
@@ -43,6 +45,22 @@ REQUIRED_FILES = frozenset({
 REQUIRED_DIRECTORIES = frozenset({"bin", "externals", "externals/node24", "externals/node24/bin"})
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+_ORIGIN_EXECUTABLES = ContextVar("origin_system_executable_reads", default=None)
+
+
+@contextmanager
+def _origin_executable_reads(paths):
+    """Hash each explicitly selected executable once per live origin observation."""
+    scope = _ORIGIN_EXECUTABLES.set(dict.fromkeys(paths))
+    try:
+        yield
+    finally:
+        _ORIGIN_EXECUTABLES.reset(scope)
+
+
+def _origin_executable_read_bound(path):
+    scope = _ORIGIN_EXECUTABLES.get()
+    return scope is not None and path in scope
 
 
 @dataclass(frozen=True)
@@ -235,6 +253,23 @@ def _file(path, limit, *, private=False, keep=False):
     try:
         fd = os.open(parts[-1], FILE_FLAGS, dir_fd=parent)
         try:
+            scope = _ORIGIN_EXECUTABLES.get()
+            if scope is not None and path in scope and not private and not keep:
+                # The origin traversal freshly opens the name through its
+                # trusted parents on every use. Only the digest of the same
+                # root-owned inode and full stamp can be reused here.
+                info = os.fstat(fd)
+                _regular(info)
+                require(0 <= info.st_size <= limit, "installation-file-limit")
+                stamp = _stamp(info)
+                found = scope[path]
+                if found is None:
+                    found = _hash_file(fd, path, limit)
+                require(found[2] == stamp == _stamp(os.fstat(fd))
+                        == _stamp(os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)),
+                        "installation-origin-executable-changed")
+                scope[path] = found
+                return found
             return _hash_file(fd, path, limit, private=private, keep=keep)
         finally:
             os.close(fd)
