@@ -406,6 +406,31 @@ def _consumer_mount_rows(raw, end=None):
     return rows
 
 
+def _namespace_mount_propagation(raw, mount_ids, field, end):
+    """Project both the namespace mount and the mount that propagates its unmount."""
+    entries = {}
+    for line in raw.splitlines():
+        _deadline(end)
+        parts = line.split()
+        entries[int(parts[0])] = (int(parts[1]), parts[6:parts.index(b"-")])
+
+    def group(mount_id):
+        prefix = field + b":"
+        groups = [part[len(prefix):] for part in entries[mount_id][1] if part.startswith(prefix)]
+        require(len(groups) <= 1 and all(re.fullmatch(rb"[1-9][0-9]*", value) for value in groups),
+                "cleanup-consumers-namespace-mount-propagation")
+        return groups[0] if groups else None
+
+    return tuple((group(mount_id), group(entries[mount_id][0]) if entries[mount_id][0] in entries else None)
+                 for mount_id in mount_ids)
+
+
+def _namespace_mount_ids(rows, namespace, alias):
+    matches = [row for row in rows if row[1:3] == namespace]
+    require(all(row[3] == alias for row in matches), "cleanup-consumers-namespace-mount-reference")
+    return [row[0] for row in matches]
+
+
 def _consumer_mount_targets(rows, pinned):
     """Translate pinned local paths to filesystem-relative roots, never host absolutes."""
     targets = []
@@ -526,11 +551,22 @@ def _no_consumers_once(data, descriptor_path, lease_id, opened, end, identities,
             "cleanup-consumers-forbidden-namespace")
     require(type(retained_namespace_alias) is bool
             and (not retained_namespace_alias or forbidden_namespace is not None), "cleanup-consumers-namespace-alias")
+    namespace_target = (forbidden_namespace[0], "net:[" + str(forbidden_namespace[1]) + "]") \
+        if forbidden_namespace is not None else None
     namespace_alias = "/run/netns/lit-lease-" + lease_id if retained_namespace_alias else None
     alias_mount_namespace = None
+    alias_groups = frozenset()
+
+    def observed_alias_groups():
+        raw = _consumer_read(Path("/proc/self/mountinfo"), 4 * 1024**2, end)
+        ids = _namespace_mount_ids(_consumer_mount_rows(raw, end), namespace_target, namespace_alias)
+        return frozenset(pair for pair in _namespace_mount_propagation(raw, ids, b"shared", end)
+                         if None not in pair)
+
     if retained_namespace_alias:
         host_mounts = os.stat("/proc/self/ns/mnt")
         alias_mount_namespace = (host_mounts.st_dev, host_mounts.st_ino)
+        alias_groups = observed_alias_groups()
     protected = (data["engine"]["storage_root"], data["engine"]["runroot"],
                  data["output_path"], data["context_path"], descriptor_path)
     protected_bytes = tuple(path.encode() for path in protected)
@@ -640,10 +676,14 @@ def _no_consumers_once(data, descriptor_path, lease_id, opened, end, identities,
                 mount_view = mountinfo, permits_alias
                 if mount_view != previous_mountinfo:
                     rows = _consumer_mount_rows(mountinfo, end)
-                    require(forbidden_namespace is None or not any(
-                        row[1] == forbidden_namespace[0] and row[2] == "net:[" + str(forbidden_namespace[1]) + "]"
-                        and (not permits_alias or row[3] != namespace_alias)
-                        for row in rows), "cleanup-consumers-namespace-mount-reference")
+                    if namespace_target is not None:
+                        mount_ids = _namespace_mount_ids(rows, namespace_target, namespace_alias)
+                        if mount_ids and not permits_alias:
+                            # The ordinary shared-parent unmount reaches these direct
+                            # copies. The separate post-removal census allows no alias.
+                            require(alias_groups and all(pair in alias_groups for pair in
+                                    _namespace_mount_propagation(mountinfo, mount_ids, b"master", end)),
+                                    "cleanup-consumers-namespace-mount-reference")
                     require(not any(referenced(row[3]) for row in rows), "cleanup-consumers-mount-reference")
                     _consumer_mount_aliases(rows, mount_targets, end)
                     previous_mountinfo = mount_view
@@ -662,6 +702,8 @@ def _no_consumers_once(data, descriptor_path, lease_id, opened, end, identities,
                     "cleanup-consumers-task-inventory-changed")
         except (FileNotFoundError, ProcessLookupError):
             require(not leader.exists(), "cleanup-consumers-observation-race")
+    if retained_namespace_alias:
+        require(observed_alias_groups() == alias_groups, "cleanup-consumers-observation-race")
     _deadline(end)
 
 
