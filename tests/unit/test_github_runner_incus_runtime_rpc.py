@@ -753,6 +753,34 @@ class RootPublicCaptureStreamTests(unittest.TestCase):
                 runtime_rpc._stream(None, self.fixture.lease, self.exported)
         self.assertEqual([row["type"] for row in attempted], ["capture-manifest"])
 
+    def test_slow_frames_stop_at_one_shared_capture_deadline(self):
+        from incus_lease_issuer import evidence_export
+
+        chunk = b"z" * 4096
+        exported = evidence_export.ExportReceipt(self.exported.path, hashlib.sha256(chunk * 2).hexdigest(),
+            len(chunk) * 2, 2, self.exported.receipt_sha256, True)
+        elapsed = 0.0
+
+        def wait_until_writable(_readers, writers, _errors, timeout):
+            nonlocal elapsed
+            wait = min(timeout, 0.75)
+            elapsed += wait
+            return [], writers if wait == 0.75 else [], []
+
+        with admission_fixtures._pair() as (server, client):
+            with mock.patch.object(runtime_rpc.time, "monotonic", side_effect=lambda: elapsed), \
+                    mock.patch.object(runtime_rpc.select, "select", side_effect=wait_until_writable), \
+                    mock.patch.object(evidence_export, "read_chunks", return_value=iter((chunk, chunk))), \
+                    mock.patch.object(runtime_rpc, "CAPTURE_FLOW_CONTROL_SECONDS", 2):
+                with self.assertRaisesRegex(Denied, "runtime-capture-backpressure"):
+                    runtime_rpc._stream(server, self.fixture.lease, exported)
+            self.assertEqual(2, elapsed)
+            server.shutdown(socket.SHUT_WR)
+            client.settimeout(1)
+            self.assertEqual("capture-manifest", receive(client)["type"])
+            self.assertEqual("capture-chunk", receive(client)["type"])
+            self.assertEqual(b"", client.recv(1))
+
     def test_sealed_capture_survives_a_synchronous_heartbeat_pause(self):
         import base64
         from incus_lease_issuer import evidence_export

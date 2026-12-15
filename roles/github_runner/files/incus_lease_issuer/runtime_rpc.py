@@ -188,15 +188,17 @@ def _write(connected, value, *, capture_deadline=None):
     raw = engine_policy._canonical(value)
     require(len(raw) <= MAX_REPLY, "runtime-reply-size")
     framed = struct.pack("!I", len(raw)) + raw
-    deadline = time.monotonic() + IO_SECONDS
-    timeout_reason = "runtime-reply-timeout"
-    if capture_deadline is not None:
-        deadline = max(deadline, capture_deadline)
+    if capture_deadline is None:
+        deadline = time.monotonic() + IO_SECONDS
+        timeout_reason = "runtime-reply-timeout"
+    else:
+        deadline = capture_deadline
         timeout_reason = "runtime-capture-backpressure"
     offset = 0
     while offset < len(framed):
-        require(deadline > time.monotonic() and select.select([], [connected], [], max(0, deadline-time.monotonic()))[1],
-                timeout_reason)
+        remaining = deadline - time.monotonic()
+        require(remaining > 0 and select.select([], [connected], [], remaining)[1]
+                and time.monotonic() < deadline, timeout_reason)
         try:
             count = connected.send(framed[offset:], socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL)
         except BlockingIOError:
