@@ -674,11 +674,12 @@ def tick_runtime(root_config_path, expected_sha256, snapshot_manifest_sha256, *,
 
 def operating_outcome(root_config_path, expected_sha256, registry, selector, store, lease_id, *, retained=False, session=None):
     """Closed-case negative proof, never a business quality/PASS receipt."""
-    from . import cell_contract, incus_admin, incus_mutation, network_fence, operating_cells, root_session
+    from . import cell_contract, incus_admin, incus_mutation, network_fence, operating_cells, preparation, root_session
     from contextlib import nullcontext
     require(type(retained) is bool, "operating-outcome-purpose")
     reference = _preparation_reference(root_config_path, expected_sha256)
-    with (root_session._session(*reference) if session is None else nullcontext(session)) as session:
+    with (root_session._session(*reference, wait_seconds=preparation.OPERATING_COMPLETION_LOCK_WAIT_SECONDS)
+          if session is None else nullcontext(session)) as session:
         config = root_session._require_session(session)
         require((config.path, config.sha256) == reference, "operating-outcome-session-domain")
         owner = cell_contract.owned_cell_for_cleanup(registry, selector, store, lease_id)
@@ -765,9 +766,18 @@ def operating_ready_tick(config_path, config_sha256, registry, selector, store, 
     The controller's exclusive create hint is a polling trigger, never proof.
     The Root-written ACK contains public identity metadata only.
     """
+    from contextlib import ExitStack
+    import errno
     import stat
     from . import cell_contract, engine_executor, engine_policy, evidence_export, incus_admin, incus_mutation, root_session
-    with root_session._session(config_path, config_sha256) as session:
+    with ExitStack() as stack:
+        try:
+            session = stack.enter_context(root_session._session(config_path, config_sha256))
+        except BlockingIOError as error:
+            if error.errno != errno.EAGAIN:
+                raise
+            # The engine's next poll can try again. No READY effect has begun.
+            return None
         config = root_session._require_session(session)
         manifest, _, _ = engine_executor._retained(config, registry, selector, store, lease_id, receipt)
         details = identity.decode_json(manifest.canonical_bytes)
@@ -850,7 +860,12 @@ def operating_ready_tick(config_path, config_sha256, registry, selector, store, 
                     "operating-ready-readback")
             store.record(lease_id, effect, "verified", evidence_sha256=ledger.digest(frame))
             return frame
-        except Exception:
+        except Exception as error:
+            if (effect is None and isinstance(error, identity.Denied)
+                    and str(error) == "mutation-instance-operation-held"):
+                # The next poll must still prove an acceptable complete Incus
+                # operation inventory before acknowledging the VM.
+                return None
             if effect is not None:
                 try:
                     store.record(lease_id, effect, "unknown", evidence_sha256=ledger.digest({"state": "ready-ack-unknown"}))

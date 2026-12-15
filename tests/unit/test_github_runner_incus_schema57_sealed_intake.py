@@ -128,18 +128,26 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
     def test_signed_closed_lease_requires_verified_upload_and_independent_absence(self):
         self._closed_uploaded_lease(final_observer_failed=False)
 
+    def test_signed_acceptance_close_requires_verified_upload_and_independent_absence(self):
+        self._closed_uploaded_lease(final_observer_failed=False, successful_acceptance=True)
+
     @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0 and Path("/run/proof").is_dir(),
                          "requires private Root Linux proof directory")
     def test_closed_acceptance_with_verified_upload_and_failed_observer_uses_original_ledger(self):
         self._closed_uploaded_lease(final_observer_failed=True)
 
-    def _closed_uploaded_lease(self, *, final_observer_failed):
+    def _closed_uploaded_lease(self, *, final_observer_failed, successful_acceptance=False):
         pins = operating_cells
         original = json.loads((Path(__file__).with_name("fixtures") / "g06-c60-acceptance-final-observer.json").read_bytes())
         if final_observer_failed:
             job, lease = pins.C60_ACCEPTANCE_FINAL_OBSERVER_CHECKS[0], original["lease_id"]
             run, source = pins.C60_ACCEPTANCE_FINAL_OBSERVER_RUN, pins.C60_ACCEPTANCE_FINAL_OBSERVER_MAIN
             bootstrap_sha = pins.C60_ACCEPTANCE_FINAL_OBSERVER_BOOTSTRAP
+            profile, scenario = "application_acceptance", "keycloak-application-acceptance"
+        elif successful_acceptance:
+            job, lease = pins.C60_ACCEPTANCE_SUCCESS_CHECKS[0], pins.C60_ACCEPTANCE_SUCCESS_LEASE
+            run, source = pins.C60_ACCEPTANCE_SUCCESS_RUN, pins.C60_ACCEPTANCE_SUCCESS_MAIN
+            bootstrap_sha = pins.C60_ACCEPTANCE_SUCCESS_BOOTSTRAP
             profile, scenario = "application_acceptance", "keycloak-application-acceptance"
         else:
             job, lease = pins.C60_HEAVY_SUCCESS_CHECKS[0], pins.C60_HEAVY_SUCCESS_LEASE
@@ -240,10 +248,22 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
         cleanup = mock.Mock()
         cleanup.certificates_absent.return_value = True
         state_file = SimpleNamespace(sha256=bank["state_file_sha256"])
+        if successful_acceptance:
+            proof_reason = pins.C60_ACCEPTANCE_SUCCESS_REASON
+            terminal_pin, proof_pin, graph_pin = ("C60_ACCEPTANCE_SUCCESS_TERMINAL", "C60_ACCEPTANCE_SUCCESS_PROOF",
+                                                  "C60_ACCEPTANCE_SUCCESS_GRAPH")
+            previous = {"previous_closed_acceptance_observer_sha256": pins.C60_ACCEPTANCE_FINAL_OBSERVER_PROOF}
+            upload_error = "continuation-c60-successful-acceptance-upload"
+        else:
+            proof_reason = pins.C60_HEAVY_SUCCESS_REASON
+            terminal_pin, proof_pin, graph_pin = ("C60_HEAVY_SUCCESS_TERMINAL", "C60_HEAVY_SUCCESS_PROOF",
+                                                  "C60_HEAVY_SUCCESS_GRAPH")
+            previous = {"previous_closed_heartbeat_sha256": pins.C60_HEARTBEAT_PROOF}
+            upload_error = "continuation-c60-successful-heavy-upload"
         outside = (
             mock.patch.object(os, "geteuid", return_value=0),
             mock.patch.object(ledger, "_observe_historical_bank", return_value=nullcontext()),
-            mock.patch.object(pins, "C60_HEAVY_SUCCESS_TERMINAL", ledger.digest(terminal)),
+            mock.patch.object(pins, terminal_pin, ledger.digest(terminal)),
             mock.patch.object(run_factory, "load_bootstrap", return_value=loaded),
             mock.patch.object(run_factory, "_continuation_receipt", return_value=(historical_descriptor, qualified)),
             mock.patch.object(run_factory, "_retired_original_entries",
@@ -283,8 +303,8 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
             for fault, error in (
                 ("valid", None), ("altered-receipt", "final-receipt-payload"),
                 ("wrong-key", "final-receipt-signature"), ("record-drift", "continuation-closed-vm-record"),
-                ("upload-verification", "continuation-c60-successful-heavy-upload"),
-                ("upload-transport", "continuation-c60-successful-heavy-upload"),
+                ("upload-verification", upload_error),
+                ("upload-transport", upload_error),
                 ("incus-presence", "continuation-twenty-second-incus-absence"),
             ):
                 with self.subTest(fault=fault):
@@ -299,19 +319,20 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
                         "state": "present" if fault == "incus-presence" else "absent_observed",
                     }
                     proof = {
-                        "schema": 1, "state": pins.C60_HEAVY_SUCCESS_REASON, "native": {"run": native_identity},
+                        "schema": 1, "state": proof_reason, "native": {"run": native_identity},
                         "previous_qualification_sha256": pins.FIFTY_SEVENTH_QUALIFICATION,
-                        "previous_closed_heartbeat_sha256": pins.C60_HEARTBEAT_PROOF,
+                        **previous,
                         "retirement": retired, "catalogues": {}, "lease_id": lease, "host_ifindex": 31,
                         "native_terminal_sha256": ledger.digest(terminal),
                         "final_receipt": {"wrong-key": wrong_key, "altered-receipt": altered}.get(fault, envelope),
                     }
                     expected = nullcontext() if error is None else self.assertRaisesRegex(Denied, error)
-                    with (mock.patch.object(pins, "C60_HEAVY_SUCCESS_PROOF", ledger.digest(proof)),
-                          mock.patch.object(pins, "C60_HEAVY_SUCCESS_GRAPH", ledger.digest(proof["native"])), expected):
+                    with (mock.patch.object(pins, proof_pin, ledger.digest(proof)),
+                          mock.patch.object(pins, graph_pin, ledger.digest(proof["native"])), expected):
                         bound = run_factory._revalidate_closed_vm(
                             retired, qualified, "/successor/ledger", _descriptor()["successor"],
-                            native_cleanup=True, latest_closed=proof, successful=True)
+                            native_cleanup=True, latest_closed=proof, successful=not successful_acceptance,
+                            successful_acceptance=successful_acceptance)
                         self.assertEqual(bound.retained_host_gate.canonical_record, ledger.canonical(record))
                         self.assertEqual(cleanup.readback.call_count, 6)
 
@@ -569,6 +590,50 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
             with self.assertRaises(Denied):
                 pins.validate_continuation_descriptor(value, workflow, reusable)
 
+        operating_workflow, operating_reusable = "a" * 64, "b" * 40
+        fresh = observer_failed["successor"] | {
+            "run_id": pins.C60_ACCEPTANCE_SUCCESS_RUN + 1,
+            "first_parent": pins.C60_ACCEPTANCE_SUCCESS_MAIN,
+            "source_workflow_sha256": operating_workflow,
+            "reusable_sha": operating_reusable,
+        }
+        operating = observer_failed | {
+            "reason": pins.C60_ACCEPTANCE_SUCCESS_REASON,
+            "successful_acceptance": {"path": "/previous/successful-acceptance.json",
+                                      "sha256": pins.C60_ACCEPTANCE_SUCCESS_PROOF},
+            "successor": fresh,
+        }
+        with (
+            mock.patch.object(pins, "C60_OPERATING_SUCCESSOR_WORKFLOW", None),
+            mock.patch.object(pins, "C60_OPERATING_SUCCESSOR_REUSABLE", None),
+            self.assertRaisesRegex(Denied, "continuation-c60-operating-successor-unpublished"),
+        ):
+            pins.validate_continuation_descriptor(operating, operating_workflow, operating_reusable)
+        with (
+            mock.patch.object(pins, "C60_OPERATING_SUCCESSOR_WORKFLOW", operating_workflow),
+            mock.patch.object(pins, "C60_OPERATING_SUCCESSOR_REUSABLE", operating_reusable),
+        ):
+            pins.validate_continuation_descriptor(operating, operating_workflow, operating_reusable)
+            commit = {"sha": SUCCESSOR, "parents": [{"sha": pins.C60_ACCEPTANCE_SUCCESS_MAIN}]}
+            pins.validate_continuation_commit(commit, operating, SUCCESSOR, fresh["run_id"], operating_reusable)
+            pins.validate_continuation_descriptor(observer_failed, workflow, reusable)
+            for value in (
+                {key: rule for key, rule in operating.items() if key != "closed_acceptance_observer"},
+                operating | {"successful_acceptance": operating["closed_acceptance_observer"]},
+                operating | {"successor": fresh | {"reusable_sha": reusable}},
+                operating | {"successor": fresh | {"source_workflow_sha256": workflow}},
+                operating | {"successor": fresh | {"run_id": pins.C60_ACCEPTANCE_SUCCESS_RUN}},
+                operating | {"successor": fresh | {"source_sha": pins.C60_ACCEPTANCE_SUCCESS_MAIN}},
+                operating | {"successor": fresh | {"first_parent": pins.C60_ACCEPTANCE_FINAL_OBSERVER_MAIN}},
+                operating | {"successor": fresh | {"run_attempt": 2}},
+            ):
+                with self.assertRaises(Denied):
+                    pins.validate_continuation_descriptor(value, operating_workflow, operating_reusable)
+            with self.assertRaisesRegex(Denied, "continuation-first-parent"):
+                pins.validate_continuation_commit(
+                    commit | {"parents": [{"sha": pins.C60_ACCEPTANCE_FINAL_OBSERVER_MAIN}]},
+                    operating, SUCCESSOR, fresh["run_id"], operating_reusable)
+
     def test_acceptance_upload_proof_binds_the_original_graph_and_private_archive(self):
         pins = operating_cells
         path = Path(__file__).with_name("fixtures") / "g06-c60-closed-acceptance-upload.json"
@@ -701,6 +766,50 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
         self._assert_acceptance_native_graph(
             proof, pins.C60_ACCEPTANCE_FINAL_OBSERVER_CHECKS, pins.c60_acceptance_final_observer_native_projection,
             run_factory._continuation_c60_acceptance_final_observer_native)
+
+    def test_signed_acceptance_proof_binds_native_graph_and_appends_exactly_two_seals(self):
+        pins = operating_cells
+        fixtures = Path(__file__).with_name("fixtures")
+        proof_raw = (fixtures / "g06-c60-successful-acceptance.json").read_bytes()
+        proof = json.loads(proof_raw)
+        self.assertEqual(proof_raw, ledger.canonical(proof))
+        self.assertIs(pins.validate_c60_successful_acceptance(proof), proof)
+        final = proof["final_receipt"]
+        receipt = final["receipt"]
+        signed_context.verify_final_receipt(final, receipt, bytes.fromhex(receipt["signer_public_key_hex"]))
+        self.assertEqual((receipt["profile"], receipt["scenario"], receipt["target"]),
+                         ("application_acceptance", "keycloak-application-acceptance", "ubuntu-24.04"))
+        self.assertEqual(receipt["artifact"]["id"], 16887902427)
+        self._assert_acceptance_native_graph(
+            proof, pins.C60_ACCEPTANCE_SUCCESS_CHECKS, pins.c60_successful_acceptance_native_projection,
+            run_factory._continuation_c60_successful_acceptance_native)
+
+        older = json.loads((fixtures / "g06-c60-acceptance-final-observer.json").read_bytes())
+        self.assertEqual(ledger.digest(older), proof["previous_closed_acceptance_observer_sha256"])
+        for catalogue, name in (("native_intake_catalogue", "intake"),
+                                ("native_run_configuration_catalogue", "configuration")):
+            entry = proof["retirement"]["entries"][name]
+            self.assertNotIn(entry["name"], older["catalogues"][catalogue])
+            self.assertEqual(proof["catalogues"][catalogue], older["catalogues"][catalogue] | {
+                entry["name"]: entry["inventory_sha256"],
+            })
+        for changed in (
+            {"previous_closed_acceptance_observer_sha256": pins.C60_ACCEPTANCE_SEALED_PROOF},
+            {"catalogues": older["catalogues"]},
+            {"final_receipt": final | {"receipt": receipt | {"profile": "heavy"}}},
+            {"retirement": proof["retirement"] | {"closed_record_sha256": "0" * 64}},
+        ):
+            with self.assertRaisesRegex(Denied, "continuation-c60-successful-acceptance-evidence"):
+                pins.validate_c60_successful_acceptance(proof | changed)
+
+        reference = {"sha256": pins.C60_ACCEPTANCE_SUCCESS_PROOF, "path": "/previous/successful-acceptance.json"}
+        stamp = (1, 2, 3)
+        with mock.patch.object(run_factory.installation, "_file", return_value=(
+            SimpleNamespace(sha256=reference["sha256"]), proof_raw, stamp,
+        )) as read:
+            self.assertEqual(run_factory._c60_closed_vm_receipt(
+                {"successful_acceptance": reference}, "successful_acceptance"), (proof, stamp))
+        read.assert_called_once_with(reference["path"], run_factory.MAX_POLICY, private=True, keep=True)
 
     def _assert_acceptance_native_graph(self, proof, check_ids, projection, fetch):
         graph = proof["native"]

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+import errno
 import fcntl
 import hashlib
 import os
@@ -22,6 +23,9 @@ import time
 from . import (cell_contract, context_materializer, context_publisher, engine_policy,
                identity, incus_admin, incus_mutation, installation, ledger, policy_registry, signed_context, storage_quota)
 from .identity import Denied, require
+
+
+OPERATING_COMPLETION_LOCK_WAIT_SECONDS = 5
 
 
 class PreparationDenied(Denied):
@@ -94,12 +98,30 @@ def _config(path, expected):
                              data["host_api_fence_policy_path"], host_hash), proof, stamp
 
 
+def _acquire_lock(fd, *, wait_seconds=0):
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError as error:
+            if error.errno not in {errno.EAGAIN, errno.EWOULDBLOCK}:
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(0.05, remaining))
+            if time.monotonic() >= deadline:
+                raise
+
+
 @contextmanager
-def preparation_lock(root_config_path, expected_config_sha256):
+def preparation_lock(root_config_path, expected_config_sha256, *, wait_seconds=0):
     """Root factory lock, also required around future refresh dispatch.
 
     Lock file must already exist, Root0600 beneath a private Root0700 parent.
-    No initialization, lock replacement or blocking wait is performed here.
+    No initialization or lock replacement is performed here. Callers may
+    allow a bounded wait before the first effect.
     """
     lock = parent = None
     try:
@@ -109,7 +131,7 @@ def preparation_lock(root_config_path, expected_config_sha256):
         before = os.fstat(lock)
         require(stat.S_ISREG(before.st_mode) and before.st_uid == 0 and before.st_nlink == 1
                 and stat.S_IMODE(before.st_mode) == 0o600 and before.st_size == 0, "preparation-lock-file")
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _acquire_lock(lock, wait_seconds=wait_seconds)
         current = os.stat(PurePosixPath(config.lock_path).name, dir_fd=parent, follow_symlinks=False)
         require(installation._stamp(current) == installation._stamp(before), "preparation-lock-drift")
         again, after, after_stamp = _config(root_config_path, expected_config_sha256)

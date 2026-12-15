@@ -1,0 +1,24 @@
+---
+minor_changes:
+  - >-
+    github_runner - Bind the protected operating drills to the signed application-acceptance predecessor
+    and verify its original closure.
+bugfixes:
+  - >-
+    github_runner - Provide the private POSIX shared memory needed by the operating controller
+    and authenticate its staged Incus image when closing a failed startup.
+  - >-
+    github_runner - Keep polling for operating readiness while the preparation lock is busy
+    or an Incus operation still prevents a verified VM observation.
+  - >-
+    github_runner - Briefly wait for a competing preparation session before starting operating
+    stop effects or checking the terminal outcome. Operations with possible effects are never retried.
+  - >-
+    github_runner - Preserve and clean up an archived terminal operating failure with an
+    unexpected process exit without issuing a successful scenario receipt.
+  - >-
+    github_runner - Reconcile the original operating container stop after independently verifying
+    process exit, recorded output, and withdrawn access, without reissuing the stop.
+  - >-
+    github_runner - Give the original Engine exit and operating stop receipts a bounded ledger lock wait
+    before saving their existing observations.
