@@ -17,6 +17,9 @@ bugfixes:
     github_runner - Preserve and clean up an archived terminal operating failure with an
     unexpected process exit without issuing a successful scenario receipt.
   - >-
+    github_runner - Resolve an uncertain engine stop for the failure drill after verifying the
+    original exit 23, stopped container, drained processes, and withdrawn network access.
+  - >-
     github_runner - Reconcile the original operating container stop after independently verifying
     process exit, recorded output, and withdrawn access, without reissuing the stop.
   - >-

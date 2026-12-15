@@ -1354,14 +1354,17 @@ def _wait_original(config_path, config_sha256, registry, selector, store, lease_
 
 def _reconcile_operating_stop(config_path, config_sha256, registry, selector, store, lease_id, receipt):
     """Verify an existing uncertain stop after the original owner recorded its exit."""
-    from . import network_fence
+    from . import network_fence, operating_cells
 
     with preparation.preparation_lock(config_path, config_sha256,
                                       wait_seconds=preparation.OPERATING_COMPLETION_LOCK_WAIT_SECONDS) as config:
         record = store.read(lease_id)
         unresolved = [(key, row) for key, row in record["effects"].items() if row["state"] in {"intent", "unknown"}]
-        require(record["state"] == "cancelled" and record.get("cancel_reason") in {"cancelled", "authorization_expired"}
-                and len(unresolved) == 1, "engine-operating-stop-reconcile-scope")
+        reason = record.get("cancel_reason")
+        expected_failure = (selector == operating_cells.selector("failure")
+                            and record["state"] == "prepared" and reason is None)
+        cancelled = record["state"] == "cancelled" and reason in {"cancelled", "authorization_expired"}
+        require((expected_failure or cancelled) and len(unresolved) == 1, "engine-operating-stop-reconcile-scope")
         effect_id, stop = unresolved[0]
         require(stop["operation"] == "engine-stop" and stop["state"] == "unknown"
                 and stop["target"] == "engine:lit-lease-" + lease_id, "engine-operating-stop-reconcile-intent")
@@ -1370,7 +1373,11 @@ def _reconcile_operating_stop(config_path, config_sha256, registry, selector, st
         require(creator_id == owner.creators["engine-start"]["id"] and start == record["effects"][creator_id]
                 and start["state"] == "verified" and start["target"] == stop["target"],
                 "engine-operating-stop-reconcile-original")
-        actual = start["engine_exit"]
+        actual = start.get("engine_exit")
+        require(actual is not None, "engine-operating-stop-reconcile-original-exit")
+        if expected_failure:
+            require(actual["exit_code"] == 23 and actual["signal"] is None,
+                    "engine-operating-stop-reconcile-expected-exit")
         require(all(actual[name + "_state"] == "complete" for name in ("stdout", "stderr")),
                 "engine-operating-stop-reconcile-capture")
         details = identity.decode_json(owner.engine_descriptor_bytes)

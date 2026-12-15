@@ -52,7 +52,8 @@ class ExecutorGuardTests(unittest.TestCase):
         target = "engine:lit-lease-" + lease
         start = {"operation": "engine-start", "state": "verified", "target": target,
                  "engine_capture": {}, "engine_container_id": "2" * 64,
-                 "engine_exit": {"stdout_state": "complete", "stderr_state": "complete"}}
+                 "engine_exit": {"stdout_state": "complete", "stderr_state": "complete",
+                                 "exit_code": 137, "signal": None}}
         stop = {"operation": "engine-stop", "state": "unknown", "target": target}
         original = {"state": "cancelled", "cancel_reason": "cancelled", "worker": {},
                     "effects": {"start": start, "stop": stop}}
@@ -76,6 +77,19 @@ class ExecutorGuardTests(unittest.TestCase):
                 executor._reconcile_operating_stop("root.json", "4" * 64, None, "operating-broker-cancel", store, lease, None)
             store.reconcile.assert_called_once_with(lease, "stop", "verified", evidence_sha256=ledger.digest({
                 "container_id": start["engine_container_id"], "state": absent, "engine_policy_sha256": manifest.sha256}))
+            store.reconcile.reset_mock()
+            original.update(state="prepared", cancel_reason=None)
+            with mock.patch.object(executor, "_observation", return_value=absent):
+                with self.assertRaisesRegex(Denied, "engine-operating-stop-reconcile-scope"):
+                    executor._reconcile_operating_stop("root.json", "4" * 64, None, "operating-broker-cancel",
+                                                       store, lease, None)
+                with self.assertRaisesRegex(Denied, "engine-operating-stop-reconcile-expected-exit"):
+                    executor._reconcile_operating_stop("root.json", "4" * 64, None, "operating-failure",
+                                                       store, lease, None)
+                store.reconcile.assert_not_called()
+                start["engine_exit"]["exit_code"] = 23
+                executor._reconcile_operating_stop("root.json", "4" * 64, None, "operating-failure", store, lease, None)
+            store.reconcile.assert_called_once()
 
     @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0, "Requires private Root Linux files")
     def test_startup_reads_podman_id_after_its_separate_write(self):
