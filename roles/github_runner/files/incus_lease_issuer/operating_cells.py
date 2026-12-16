@@ -5490,6 +5490,15 @@ C60_OPERATING_SKIPPED_PROOF = 'f5b091a6b4a35b4ccb707f0c49f87305b2a48226f6e1c5361
 C60_OPERATING_SKIPPED_JOB_COUNT = 20
 C60_OPERATING_RECOVERY_REUSABLE = "15590c7cb52ebf7dc6d68f1419bb76ef0cf06144"
 C60_OPERATING_RECOVERY_WORKFLOW = "abc7c0dc20e493eb3caf23ace5e2c291525421ee8774e9dc98c79d031f2b6163"
+C60_OPERATING_PRELEASE_MAIN = "189b394385d05ac7235763ca52da0c7119912142"
+C60_OPERATING_PRELEASE_RUN = 49698429121
+C60_OPERATING_PRELEASE_CHECKS = (153094819235, 153100789158, 153101343733, 153101344267)
+C60_OPERATING_PRELEASE_GRAPH = "2ef4718d5ac9df0a5419d3e224d4b8200bfd85cc435ef82aefaa8ab3b496ebc7"
+C60_OPERATING_PRELEASE_PROOF = "f2fd42a915b7c789109939e3a49b36499bfbb475ea26b3b5340ecdd92bb7a1de"
+C60_OPERATING_PRELEASE_REASON = "terminal-operating-push-before-configuration-seal"
+OPERATING_JOB_TIMEOUT_SECONDS = 1500
+C60_OPERATING_BUDGET_REUSABLE = "4447edb2a28b5ae6778e1d6219ba0e6c7321e469"
+C60_OPERATING_BUDGET_WORKFLOW = "aeacdbf2fccbcacc3bac28d110436adf34b3316ed4c05935fccf367607d517a9"
 
 
 def c60_tiny_failure_native_projection(run, inventory, checks):
@@ -5690,6 +5699,37 @@ def c60_operating_skipped_native_projection(run, inventory, checks):
     return graph
 
 
+def c60_operating_prelease_native_projection(run, inventory, checks):
+    graph = _terminal_native_projection(
+        run, inventory, checks, C60_OPERATING_RECOVERY_REUSABLE,
+        C60_OPERATING_PRELEASE_GRAPH, C60_OPERATING_PRELEASE_CHECKS, C60_OPERATING_PRELEASE_MAIN)
+    terminal = graph["run"]
+    assigned = {row["id"]: row for row in graph["jobs"] if row["runner_id"] == 78 or row["runner_group_id"] == 8}
+    require((terminal["id"], terminal["run_attempt"], terminal["head_sha"], terminal["event"],
+             terminal["head_branch"], terminal["status"], terminal["conclusion"])
+            == (C60_OPERATING_PRELEASE_RUN, 1, C60_OPERATING_PRELEASE_MAIN, "push", "main", "completed", "failure")
+            and set(assigned) == set(C60_OPERATING_PRELEASE_CHECKS[:2])
+            and all(row["status"] == "completed" for row in graph["jobs"])
+            and all((row["runner_id"], row["runner_group_id"], row["conclusion"]) == (78, 8, "failure")
+                    for row in assigned.values())
+            and all((row["runner_id"], row["runner_group_id"], row["conclusion"]) == (None, None, "skipped")
+                    for row in graph["jobs"] if row["id"] in C60_OPERATING_PRELEASE_CHECKS[2:]),
+            "continuation-c60-operating-prelease-native")
+    return graph
+
+
+def validate_c60_operating_prelease(value):
+    engine_policy._keys(value, {"schema", "state", "native", "previous_operating_skipped_sha256", "previous_bootstrap",
+                                "previous_bank", "entries", "catalogues", "configuration_budget"})
+    require(type(value["schema"]) is int and value["schema"] == 1
+            and value["state"] == C60_OPERATING_PRELEASE_REASON
+            and value["previous_operating_skipped_sha256"] == C60_OPERATING_SKIPPED_PROOF
+            and ledger.digest(value) == C60_OPERATING_PRELEASE_PROOF
+            and ledger.digest(value["native"]) == C60_OPERATING_PRELEASE_GRAPH,
+            "continuation-c60-operating-prelease-evidence")
+    return value
+
+
 def fifty_seventh_native_projection(run, inventory, checks):
     return _terminal_native_projection(
         run, inventory, checks, FIFTY_SEVENTH_REUSABLE,
@@ -5722,6 +5762,7 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
     final_observer_failed = acceptance_sealed and "closed_acceptance_observer" in value
     successful_acceptance = final_observer_failed and "successful_acceptance" in value
     operating_skipped = successful_acceptance and "operating_skipped" in value
+    operating_prelease = operating_skipped and "operating_prelease" in value
     if followup:
         fields.add("failed_delivery")
     if before_intake:
@@ -5756,6 +5797,8 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         fields.add("successful_acceptance")
     if operating_skipped:
         fields.add("operating_skipped")
+    if operating_prelease:
+        fields.add("operating_prelease")
     engine_policy._keys(value, fields)
     ref = engine_policy._keys(value["qualification"], {"path", "sha256"})
     engine_policy._path(ref["path"])
@@ -5788,6 +5831,8 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         reason = C60_ACCEPTANCE_SUCCESS_REASON
     if operating_skipped:
         reason = C60_OPERATING_SKIPPED_REASON
+    if operating_prelease:
+        reason = C60_OPERATING_PRELEASE_REASON
     require(type(value["schema"]) is int and value["schema"] == 57
             and value["reason"] == reason
             and ref["sha256"] == FIFTY_SEVENTH_QUALIFICATION,
@@ -5928,6 +5973,19 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         first_parent, previous_run, expected_workflow = (
             C60_OPERATING_SKIPPED_MAIN, C60_OPERATING_SKIPPED_RUN,
             engine_policy._hash(C60_OPERATING_RECOVERY_WORKFLOW))
+    if operating_prelease:
+        terminal = engine_policy._keys(value["operating_prelease"], {"path", "sha256"})
+        engine_policy._path(terminal["path"])
+        require(terminal["sha256"] == C60_OPERATING_PRELEASE_PROOF
+                and type(C60_OPERATING_BUDGET_REUSABLE) is str and type(C60_OPERATING_BUDGET_WORKFLOW) is str,
+                "continuation-c60-operating-prelease-proof")
+        expected_reusable = cell_contract._commit(C60_OPERATING_BUDGET_REUSABLE)
+        require(expected_reusable not in {FIFTY_SEVENTH_SUCCESSOR_REUSABLE, C60_OPERATING_SUCCESSOR_REUSABLE,
+                                          C60_OPERATING_RECOVERY_REUSABLE, "0" * 40},
+                "continuation-c60-operating-budget-reusable")
+        first_parent, previous_run, expected_workflow = (
+            C60_OPERATING_PRELEASE_MAIN, C60_OPERATING_PRELEASE_RUN,
+            engine_policy._hash(C60_OPERATING_BUDGET_WORKFLOW))
     _validate_pinned_operating_successor(
         successor, workflow_sha256, reusable_sha,
         first_parent=first_parent,
