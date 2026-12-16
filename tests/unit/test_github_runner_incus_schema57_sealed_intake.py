@@ -666,6 +666,31 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
                 ):
                     with self.assertRaises(Denied):
                         pins.validate_continuation_descriptor(value, recovery_workflow, recovery_reusable)
+
+                budget_workflow, budget_reusable = "e" * 64, "f" * 40
+                budget_successor = recovery | {
+                    "run_id": pins.C60_OPERATING_PRELEASE_RUN + 1,
+                    "first_parent": pins.C60_OPERATING_PRELEASE_MAIN,
+                    "source_workflow_sha256": budget_workflow,
+                    "reusable_sha": budget_reusable,
+                }
+                budget = skipped | {
+                    "reason": pins.C60_OPERATING_PRELEASE_REASON,
+                    "operating_prelease": {"path": "/previous/operating-prelease.json",
+                                           "sha256": pins.C60_OPERATING_PRELEASE_PROOF},
+                    "successor": budget_successor,
+                }
+                with (mock.patch.object(pins, "C60_OPERATING_BUDGET_WORKFLOW", budget_workflow),
+                      mock.patch.object(pins, "C60_OPERATING_BUDGET_REUSABLE", budget_reusable)):
+                    pins.validate_continuation_descriptor(skipped, recovery_workflow, recovery_reusable)
+                    pins.validate_continuation_descriptor(budget, budget_workflow, budget_reusable)
+                    for invalid in (
+                        {key: item for key, item in budget.items() if key != "operating_skipped"},
+                        budget | {"successor": budget_successor | {"first_parent": pins.C60_OPERATING_SKIPPED_MAIN}},
+                        budget | {"successor": budget_successor | {"run_id": pins.C60_OPERATING_PRELEASE_RUN}},
+                    ):
+                        with self.assertRaises(Denied):
+                            pins.validate_continuation_descriptor(invalid, budget_workflow, budget_reusable)
                 with self.assertRaisesRegex(Denied, "continuation-first-parent"):
                     pins.validate_continuation_commit(commit, skipped, SUCCESSOR, recovery["run_id"],
                                                       recovery_reusable)
@@ -895,6 +920,74 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
             *(mock.call(f"/check-runs/{job}") for job in check_ids),
             mock.call(prefix + "/attempts/1/jobs?per_page=100&page=1"),
         ])
+
+    def test_operating_budget_followup_preserves_failed_checks_and_unsealed_configuration(self):
+        pins = operating_cells
+        path = Path(__file__).with_name("fixtures") / "g06-c60-operating-prelease-budget.json"
+        raw = path.read_bytes()
+        proof = json.loads(raw)
+        self.assertEqual(raw, ledger.canonical(proof))
+        self.assertIs(pins.validate_c60_operating_prelease(proof), proof)
+        self._assert_acceptance_native_graph(
+            proof, pins.C60_OPERATING_PRELEASE_CHECKS, pins.c60_operating_prelease_native_projection,
+            run_factory._continuation_c60_operating_prelease_native, reusable=pins.C60_OPERATING_RECOVERY_REUSABLE,
+        )
+        budget = proof["configuration_budget"]
+        created = budget["created_at"]
+        self.assertLess(budget["deadline"] - created, budget["required_engine_seconds"])
+        self.assertEqual(min(created + 900, budget["job_started_at"] + pins.OPERATING_JOB_TIMEOUT_SECONDS) - created, 900)
+        reference = {"path": "/previous/operating-prelease.json", "sha256": pins.C60_OPERATING_PRELEASE_PROOF}
+        stamp = (1, 2, 3)
+        with mock.patch.object(run_factory.installation, "_file", return_value=(
+            SimpleNamespace(sha256=reference["sha256"]), raw, stamp,
+        )):
+            self.assertEqual(run_factory._c60_operating_prelease_receipt({"operating_prelease": reference}), (proof, stamp))
+        entries = deepcopy(proof["entries"])
+        entries["configuration"]["members"].append("sealed-inventory.json")
+        with self.assertRaisesRegex(Denied, "continuation-c60-operating-prelease-evidence"):
+            pins.validate_c60_operating_prelease(proof | {"entries": entries})
+
+    @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0 and Path("/run/proof").is_dir(),
+                         "isolated Root filesystem required")
+    def test_operating_budget_followup_rejects_a_byte_identical_replacement_of_the_bank_state(self):
+        path = Path(__file__).with_name("fixtures") / "g06-c60-operating-prelease-budget.json"
+        proof = json.loads(path.read_bytes())
+        original_job = proof["native"]["run"]
+        with tempfile.TemporaryDirectory(dir="/run/proof") as directory:
+            bank = Path(directory, "previous")
+            successor = Path(directory, "successor")
+            bank.mkdir(mode=0o700)
+            successor.mkdir(mode=0o700)
+            ledger.Ledger.initialize(str(bank))
+            bank_stamp = bank.stat()
+            state_path = bank / "state.json"
+            original_bytes = state_path.read_bytes()
+            original_state = state_path.stat()
+            state_proof, _, _ = run_factory.installation._file(str(state_path), run_factory.MAX_POLICY, private=True)
+            previous = proof | {"previous_qualification": {"schema": 57}, "previous_bank": {
+                "path": str(bank), "device": bank_stamp.st_dev, "inode": bank_stamp.st_ino,
+                "state_file_device": original_state.st_dev, "state_file_inode": original_state.st_ino,
+                "state_file_sha256": state_proof.sha256,
+            }}
+            reference = proof["previous_bootstrap"]
+            bootstrap = SimpleNamespace(path=reference["path"], sha256=reference["sha256"],
+                                        value={"ledger_path": str(bank)},
+                                        file_stamp=(reference["device"], reference["inode"]))
+            qualified = {"schema": 57, "successor": {"run_id": original_job["id"], "source_sha": original_job["head_sha"]}}
+            arguments = (previous, str(successor), 57, original_job["id"], original_job["head_sha"],
+                         "continuation-c60-operating-prelease")
+            with (mock.patch.object(run_factory, "load_bootstrap", return_value=bootstrap),
+                  mock.patch.object(run_factory, "_continuation_receipt",
+                                    return_value=(qualified, previous["previous_qualification"]))):
+                run_factory._revalidate_prelease_origin(*arguments, require_state_identity=True)
+                replacement = bank / "replacement.json"
+                replacement.write_bytes(original_bytes)
+                replacement.chmod(0o600)
+                replacement.replace(state_path)
+                self.assertEqual(state_path.read_bytes(), original_bytes)
+                self.assertNotEqual(state_path.stat().st_ino, original_state.st_ino)
+                with self.assertRaisesRegex(Denied, "continuation-c60-operating-prelease-original-state-file-identity"):
+                    run_factory._revalidate_prelease_origin(*arguments, require_state_identity=True)
 
     def test_closed_acceptance_proof_binds_the_original_failed_native_jobs_and_archive(self):
         pins = operating_cells

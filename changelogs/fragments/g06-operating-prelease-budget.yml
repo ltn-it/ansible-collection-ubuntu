@@ -1,0 +1,5 @@
+---
+bugfixes:
+  - >-
+    Preserve the failed G06 operating push and its original files, and bind the
+    next admitted operating job to a time budget that includes native preparation.
