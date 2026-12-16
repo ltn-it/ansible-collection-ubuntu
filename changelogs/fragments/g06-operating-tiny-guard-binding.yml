@@ -1,0 +1,4 @@
+---
+bugfixes:
+  - Bind the protected operating continuation to the caller that requires a successful
+    Tiny check before the first case.
