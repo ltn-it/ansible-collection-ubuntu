@@ -1326,7 +1326,7 @@ def _continuation_origin_observations(bootstrap, qualified):
             _revalidate_prelease_origin(
                 {**prelease, "previous_qualification": receipt}, bootstrap.value["ledger_path"], 57,
                 operating_cells.C60_OPERATING_PRELEASE_RUN, operating_cells.C60_OPERATING_PRELEASE_MAIN,
-                "continuation-c60-operating-prelease",
+                "continuation-c60-operating-prelease", require_state_identity=True,
             )
         # The newest withdrawal owns the retained common host gate. Each
         # older lease still has its original archive and absence verified.
@@ -4038,7 +4038,8 @@ def _revalidate_thirty_fifth_prelease(receipt, successor_bank):
                                 operating_cells.THIRTY_FIFTH_MAIN, "continuation-thirty-fifth")
 
 
-def _revalidate_prelease_origin(retirement, successor_bank, schema, run_id, source, reason):
+def _revalidate_prelease_origin(retirement, successor_bank, schema, run_id, source, reason, *,
+                               require_state_identity=False):
     """Preserve the failed start's bootstrap and bank before the first lease."""
     ref = retirement["previous_bootstrap"]
     bank = retirement["previous_bank"]
@@ -4057,6 +4058,9 @@ def _revalidate_prelease_origin(retirement, successor_bank, schema, run_id, sour
             proof, _, _ = installation._file(path, MAX_POLICY, private=True)
             require(proof.sha256 == bank["state_file_sha256"] and not state["leases"] and not state["tokens"],
                     reason + "-original-prelease-state")
+            if require_state_identity:
+                require((proof.device, proof.inode) == (bank["state_file_device"], bank["state_file_inode"]),
+                        reason + "-original-state-file-identity")
     require(load_bootstrap(original.path, original.sha256) == original, reason + "-original-drift")
 
 
