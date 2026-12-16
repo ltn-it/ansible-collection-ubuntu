@@ -278,6 +278,10 @@ def _controls(bootstrap):
             pre_intake, pre_intake_stamp = _c60_before_intake_receipt(qualified[0])
             controls["operating_continuation"].update(
                 pre_intake_sha256=ledger.digest(pre_intake), pre_intake_file_stamp=list(pre_intake_stamp))
+        if "operating_skipped" in qualified[0]:
+            skipped, skipped_stamp = _c60_operating_skipped_receipt(qualified[0])
+            controls["operating_continuation"].update(
+                operating_skipped_sha256=ledger.digest(skipped), operating_skipped_file_stamp=list(skipped_stamp))
         for field in ("unsealed_intake", "acceptance_unsealed_intake"):
             if field in qualified[0]:
                 unsealed, unsealed_stamp = _c60_unsealed_intake_receipt(qualified[0], field)
@@ -358,6 +362,8 @@ def _continuation_receipt(value):
             _failed_delivery_receipt(descriptor)
         if "pre_intake" in descriptor:
             _c60_before_intake_receipt(descriptor)
+        if "operating_skipped" in descriptor:
+            _c60_operating_skipped_receipt(descriptor)
         for field in ("closed_vm", "closed_renewal", "closed_heartbeat", "successful_heavy", "closed_acceptance",
                       "closed_acceptance_renewal", "closed_acceptance_pre_engine", "closed_acceptance_capture",
                       "closed_acceptance_upload", "closed_acceptance_observer", "successful_acceptance"):
@@ -492,6 +498,15 @@ def _c60_before_intake_receipt(descriptor):
     value = identity.decode_json(raw)
     require(raw == ledger.canonical(value), "continuation-c60-before-intake-canonical")
     return operating_cells.validate_c60_before_intake(value), stamp
+
+
+def _c60_operating_skipped_receipt(descriptor):
+    reference = descriptor["operating_skipped"]
+    proof, raw, stamp = installation._file(reference["path"], MAX_POLICY, private=True, keep=True)
+    require(proof.sha256 == reference["sha256"], "continuation-c60-operating-skipped-drift")
+    value = identity.decode_json(raw)
+    require(raw == ledger.canonical(value), "continuation-c60-operating-skipped-canonical")
+    return operating_cells.validate_c60_operating_skipped(value), stamp
 
 
 def _c60_unsealed_intake_receipt(descriptor, field="unsealed_intake"):
@@ -1273,6 +1288,13 @@ def _continuation_origin_observations(bootstrap, qualified):
                  "previous_qualification": receipt},
                 bootstrap.value["ledger_path"], 57, operating_cells.C60_PRE_INTAKE_RUN,
                 operating_cells.C60_PRE_INTAKE_MAIN, "continuation-c60-before-intake",
+            )
+        if "operating_skipped" in descriptor:
+            skipped, _ = _c60_operating_skipped_receipt(descriptor)
+            _revalidate_prelease_origin(
+                {**skipped, "previous_qualification": receipt}, bootstrap.value["ledger_path"], 57,
+                operating_cells.C60_OPERATING_SKIPPED_RUN, operating_cells.C60_OPERATING_SKIPPED_MAIN,
+                "continuation-c60-operating-skipped",
             )
         # The newest withdrawal owns the retained common host gate. Each
         # older lease still has its original archive and absence verified.
@@ -4762,6 +4784,10 @@ def _continuation_native_histories(get, descriptor, receipt, *, allow_resume=Non
             success, _ = _c60_closed_vm_receipt(descriptor, "successful_acceptance")
             families.append((_continuation_c60_successful_acceptance_native, {}, success["native"],
                              "continuation-c60-successful-acceptance-native-drift"))
+        if "operating_skipped" in descriptor:
+            skipped, _ = _c60_operating_skipped_receipt(descriptor)
+            families.append((_continuation_c60_operating_skipped_native, {}, skipped["native"],
+                             "continuation-c60-operating-skipped-native-drift"))
     retry_lock = threading.Lock()
     retry_workers = {}
     retry_total = 0
@@ -6564,3 +6590,9 @@ def _continuation_c60_successful_acceptance_native(get):
     return _terminal_family(get, operating_cells.C60_ACCEPTANCE_SUCCESS_RUN,
                             operating_cells.C60_ACCEPTANCE_SUCCESS_CHECKS,
                             operating_cells.c60_successful_acceptance_native_projection)
+
+
+def _continuation_c60_operating_skipped_native(get):
+    return _terminal_family(get, operating_cells.C60_OPERATING_SKIPPED_RUN,
+                            operating_cells.C60_OPERATING_SKIPPED_CHECKS,
+                            operating_cells.c60_operating_skipped_native_projection)
