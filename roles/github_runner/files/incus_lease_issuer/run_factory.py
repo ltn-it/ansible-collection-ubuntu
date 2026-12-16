@@ -202,6 +202,9 @@ def load_bootstrap(path, expected_sha256, *, heartbeat=False):
         if kind == "operating":
             require(template["lease_seconds"] == 900 and template["engine"].get("limits", {}).get("timeout_seconds") == 600,
                     "bootstrap-operating-reviewed-budgets")
+            if type(continuation) is dict and "operating_prelease" in continuation:
+                require(template["job_timeout_seconds"] == operating_cells.OPERATING_JOB_TIMEOUT_SECONDS,
+                        "bootstrap-operating-job-budget")
             case = template["operating"].get("case")
             require(name == operating_cells.selector(case), "bootstrap-operating-selector")
             suffix = "Operating result / " + case
@@ -282,6 +285,10 @@ def _controls(bootstrap):
             skipped, skipped_stamp = _c60_operating_skipped_receipt(qualified[0])
             controls["operating_continuation"].update(
                 operating_skipped_sha256=ledger.digest(skipped), operating_skipped_file_stamp=list(skipped_stamp))
+        if "operating_prelease" in qualified[0]:
+            prelease, prelease_stamp = _c60_operating_prelease_receipt(qualified[0])
+            controls["operating_continuation"].update(
+                operating_prelease_sha256=ledger.digest(prelease), operating_prelease_file_stamp=list(prelease_stamp))
         for field in ("unsealed_intake", "acceptance_unsealed_intake"):
             if field in qualified[0]:
                 unsealed, unsealed_stamp = _c60_unsealed_intake_receipt(qualified[0], field)
@@ -364,6 +371,8 @@ def _continuation_receipt(value):
             _c60_before_intake_receipt(descriptor)
         if "operating_skipped" in descriptor:
             _c60_operating_skipped_receipt(descriptor)
+        if "operating_prelease" in descriptor:
+            _c60_operating_prelease_receipt(descriptor)
         for field in ("closed_vm", "closed_renewal", "closed_heartbeat", "successful_heavy", "closed_acceptance",
                       "closed_acceptance_renewal", "closed_acceptance_pre_engine", "closed_acceptance_capture",
                       "closed_acceptance_upload", "closed_acceptance_observer", "successful_acceptance"):
@@ -507,6 +516,15 @@ def _c60_operating_skipped_receipt(descriptor):
     value = identity.decode_json(raw)
     require(raw == ledger.canonical(value), "continuation-c60-operating-skipped-canonical")
     return operating_cells.validate_c60_operating_skipped(value), stamp
+
+
+def _c60_operating_prelease_receipt(descriptor):
+    reference = descriptor["operating_prelease"]
+    proof, raw, stamp = installation._file(reference["path"], MAX_POLICY, private=True, keep=True)
+    require(proof.sha256 == reference["sha256"], "continuation-c60-operating-prelease-drift")
+    value = identity.decode_json(raw)
+    require(raw == ledger.canonical(value), "continuation-c60-operating-prelease-canonical")
+    return operating_cells.validate_c60_operating_prelease(value), stamp
 
 
 def _c60_unsealed_intake_receipt(descriptor, field="unsealed_intake"):
@@ -685,6 +703,13 @@ def _fifty_seventh_retired_catalogues(descriptor, receipt):
             require(entry["name"] not in extended[kind], "continuation-c60-closed-vm-entry-replay")
             extended[kind][entry["name"]] = entry["inventory_sha256"]
         require(extended == closed["catalogues"], "continuation-c60-closed-vm-catalogues")
+    if "operating_prelease" in descriptor:
+        prelease, _ = _c60_operating_prelease_receipt(descriptor)
+        for kind, role in (("native_intake_catalogue", "intake"), ("native_run_configuration_catalogue", "configuration")):
+            entry = prelease["entries"][role]
+            require(entry["name"] not in extended[kind], "continuation-c60-operating-prelease-entry-replay")
+            extended[kind][entry["name"]] = entry["inventory_sha256"]
+        require(extended == prelease["catalogues"], "continuation-c60-operating-prelease-catalogues")
     return extended
 
 
@@ -1295,6 +1320,13 @@ def _continuation_origin_observations(bootstrap, qualified):
                 {**skipped, "previous_qualification": receipt}, bootstrap.value["ledger_path"], 57,
                 operating_cells.C60_OPERATING_SKIPPED_RUN, operating_cells.C60_OPERATING_SKIPPED_MAIN,
                 "continuation-c60-operating-skipped",
+            )
+        if "operating_prelease" in descriptor:
+            prelease, _ = _c60_operating_prelease_receipt(descriptor)
+            _revalidate_prelease_origin(
+                {**prelease, "previous_qualification": receipt}, bootstrap.value["ledger_path"], 57,
+                operating_cells.C60_OPERATING_PRELEASE_RUN, operating_cells.C60_OPERATING_PRELEASE_MAIN,
+                "continuation-c60-operating-prelease", require_state_identity=True,
             )
         # The newest withdrawal owns the retained common host gate. Each
         # older lease still has its original archive and absence verified.
@@ -4006,7 +4038,8 @@ def _revalidate_thirty_fifth_prelease(receipt, successor_bank):
                                 operating_cells.THIRTY_FIFTH_MAIN, "continuation-thirty-fifth")
 
 
-def _revalidate_prelease_origin(retirement, successor_bank, schema, run_id, source, reason):
+def _revalidate_prelease_origin(retirement, successor_bank, schema, run_id, source, reason, *,
+                               require_state_identity=False):
     """Preserve the failed start's bootstrap and bank before the first lease."""
     ref = retirement["previous_bootstrap"]
     bank = retirement["previous_bank"]
@@ -4025,6 +4058,9 @@ def _revalidate_prelease_origin(retirement, successor_bank, schema, run_id, sour
             proof, _, _ = installation._file(path, MAX_POLICY, private=True)
             require(proof.sha256 == bank["state_file_sha256"] and not state["leases"] and not state["tokens"],
                     reason + "-original-prelease-state")
+            if require_state_identity:
+                require((proof.device, proof.inode) == (bank["state_file_device"], bank["state_file_inode"]),
+                        reason + "-original-state-file-identity")
     require(load_bootstrap(original.path, original.sha256) == original, reason + "-original-drift")
 
 
@@ -4788,6 +4824,10 @@ def _continuation_native_histories(get, descriptor, receipt, *, allow_resume=Non
             skipped, _ = _c60_operating_skipped_receipt(descriptor)
             families.append((_continuation_c60_operating_skipped_native, {}, skipped["native"],
                              "continuation-c60-operating-skipped-native-drift"))
+        if "operating_prelease" in descriptor:
+            prelease, _ = _c60_operating_prelease_receipt(descriptor)
+            families.append((_continuation_c60_operating_prelease_native, {}, prelease["native"],
+                             "continuation-c60-operating-prelease-native-drift"))
     retry_lock = threading.Lock()
     retry_workers = {}
     retry_total = 0
@@ -6596,3 +6636,9 @@ def _continuation_c60_operating_skipped_native(get):
     return _terminal_family(get, operating_cells.C60_OPERATING_SKIPPED_RUN,
                             operating_cells.C60_OPERATING_SKIPPED_CHECKS,
                             operating_cells.c60_operating_skipped_native_projection)
+
+
+def _continuation_c60_operating_prelease_native(get):
+    return _terminal_family(get, operating_cells.C60_OPERATING_PRELEASE_RUN,
+                            operating_cells.C60_OPERATING_PRELEASE_CHECKS,
+                            operating_cells.c60_operating_prelease_native_projection)
