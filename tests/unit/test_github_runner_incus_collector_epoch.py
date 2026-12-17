@@ -42,15 +42,22 @@ class MapStabilityTests(fixtures.CollectorCompositionTests):
                 _, token = collector.begin_worker_acquisition(sock, self.policy, maps_retry_until=deadline)
                 collector.discard_worker_acquisition(token)
             finally:
-                self.assertLessEqual(observe.call_count, 3)
+                self.assertLessEqual(observe.call_count, 4)
             return observe.call_count
 
     def test_current_proof_requires_two_matching_fully_checked_samples(self):
         self.assertEqual(self.acquire([("initial",), ("stable",), ("stable",)], deadline=12), 3)
 
+    def test_two_transitions_require_a_later_fully_checked_stable_pair(self):
+        self.assertEqual(self.acquire([
+            ("initial",), ("changed-once",), ("changed-twice",), ("changed-twice",),
+        ], deadline=12, clock=(10, 10, 11)), 4)
+
     def test_continuing_change_denies(self):
         with self.assertRaises(Denied):
-            self.acquire([("initial",), ("changed",), ("still-changing",)], deadline=12)
+            self.acquire([
+                ("initial",), ("changed",), ("still-changing",), ("continuing-change",),
+            ], deadline=12, clock=(10, 10))
 
     def test_retry_requires_current_proof_and_checks_expiry_after_observation(self):
         for deadline, clock in ((None, (10, 11)), (9, (10, 11)), (11, (10, 11))):
@@ -95,8 +102,17 @@ class EpochTests(fixtures.CollectorCompositionTests):
    sock=Socket();first,token=collector.begin_worker_acquisition(sock,self.policy,finish_maps_retry_until=12)
    self.assertEqual(collector.finish_worker_acquisition(token,sock,self.policy),first)
    self.assertEqual(observe.call_count,5);self.assertEqual(verify.call_count,2)
+ def test_original_deadline_allows_two_transitions_at_final_boundary(self):
+  with ExitStack()as s:
+   s.enter_context(patch.object(collector.os,'geteuid',return_value=0));s.enter_context(patch.object(collector,'_controls',return_value={}))
+   s.enter_context(patch.object(service,'read_service',return_value=self.service));verify=s.enter_context(patch.object(installation,'verify_installation',return_value=self.proof))
+   s.enter_context(patch.object(kernel,'read_peer',return_value=self.peer));s.enter_context(patch.object(kernel,'read_boot_id',return_value=fixtures.lineage_fixtures.BOOT));s.enter_context(patch.object(kernel,'read_chain',return_value=self.fixture.snapshots))
+   s.enter_context(patch.object(collector.time,'monotonic',side_effect=(10,10,11)));observe=s.enter_context(patch.object(collector,'_joined_closures',side_effect=[('begin',),('begin',),('first-final',),('changed-final',),('stable-final',),('stable-final',)]))
+   sock=Socket();first,token=collector.begin_worker_acquisition(sock,self.policy,finish_maps_retry_until=12)
+   self.assertEqual(collector.finish_worker_acquisition(token,sock,self.policy),first)
+   self.assertEqual(observe.call_count,6);self.assertEqual(verify.call_count,2)
  def test_final_boundary_resample_keeps_expiry_and_continuing_change_fail_closed(self):
-  for deadline,closures in ((9,[('begin',),('begin',),('first-final',),('stable-final',)]),(12,[('begin',),('begin',),('first-final',),('changed',),('still-changing',)])):
+  for deadline,closures in ((9,[('begin',),('begin',),('first-final',),('stable-final',)]),(12,[('begin',),('begin',),('first-final',),('changed',),('still-changing',),('continuing-change',)])):
    with self.subTest(deadline=deadline),ExitStack()as s:
     s.enter_context(patch.object(collector.os,'geteuid',return_value=0));s.enter_context(patch.object(collector,'_controls',return_value={}))
     s.enter_context(patch.object(service,'read_service',return_value=self.service));s.enter_context(patch.object(installation,'verify_installation',return_value=self.proof))
@@ -104,7 +120,7 @@ class EpochTests(fixtures.CollectorCompositionTests):
     s.enter_context(patch.object(collector.time,'monotonic',return_value=10));observe=s.enter_context(patch.object(collector,'_joined_closures',side_effect=closures))
     sock=Socket();_,token=collector.begin_worker_acquisition(sock,self.policy,finish_maps_retry_until=deadline)
     with self.assertRaises(Denied):collector.finish_worker_acquisition(token,sock,self.policy)
-    self.assertLessEqual(observe.call_count,5)
+    self.assertLessEqual(observe.call_count,6)
  def test_acquisition_never_resamples_both_boundaries(self):
   with self.assertRaisesRegex(Denied,'collector-maps-retry-boundary'):
    collector.begin_worker_acquisition(Socket(),self.policy,maps_retry_until=12,finish_maps_retry_until=12)
