@@ -677,20 +677,29 @@ def _worker_bracket(connected_unix_socket, policy, proof=None, *, maps_retry_unt
         confirmed = _joined_closures(order, second, proof, policy, hosts, layout)
         if confirmed != closures:
             # A current, already authenticated intake can resample a changing
-            # closure once. Both observations in the accepted pair still
-            # verify every mapped backing and the full process roots.
-            require(maps_retry_until is not None and time.monotonic() < maps_retry_until,
-                    "collector-maps-changed")
-            third = kernel.read_chain(peer.pid, initial_service.main_pid)
-            require(set(third) == set(second), "collector-lineage-changed")
-            latest = _joined_closures(order, third, proof, policy, hosts, layout)
-            require(latest == confirmed, "collector-maps-changed")
-            require(worker.verify_lineage(lineage, peer_pid=peer.pid, peer_uid=peer.uid, boot_id=boot,
-                                          snapshots=second, confirmed_snapshots=third,
-                                          confirmed_boot_id=kernel.read_boot_id()) == binding,
+            # closure twice. The accepted result still requires an adjacent
+            # pair of fully verified observations; every candidate rechecks
+            # mapped backing, process roots, lineage and boot identity. Four
+            # different observations remain a hard denial.
+            require(maps_retry_until is not None, "collector-maps-changed")
+            previous = confirmed
+            for _ in range(2):
+                require(time.monotonic() < maps_retry_until, "collector-maps-retry-expired")
+                latest_snapshots = kernel.read_chain(peer.pid, initial_service.main_pid)
+                require(set(latest_snapshots) == set(second), "collector-lineage-changed")
+                latest = _joined_closures(order, latest_snapshots, proof, policy, hosts, layout)
+                require(worker.verify_lineage(
+                    lineage, peer_pid=peer.pid, peer_uid=peer.uid, boot_id=boot,
+                    snapshots=second, confirmed_snapshots=latest_snapshots,
+                    confirmed_boot_id=kernel.read_boot_id()) == binding,
                     "collector-process-changed")
+                second = latest_snapshots
+                if latest == previous:
+                    break
+                previous = latest
+            else:
+                require(False, "collector-maps-changed")
             require(time.monotonic() < maps_retry_until, "collector-maps-retry-expired")
-            second = third
         require(service.read_service(policy.service) == initial_service
                 and _controls(policy) == controls, "collector-trust-changed")
         final_peer, final_boot = kernel.read_peer(connected_unix_socket), kernel.read_boot_id()
