@@ -289,7 +289,7 @@ def _controls(bootstrap):
             prelease, prelease_stamp = _c60_operating_prelease_receipt(qualified[0])
             controls["operating_continuation"].update(
                 operating_prelease_sha256=ledger.digest(prelease), operating_prelease_file_stamp=list(prelease_stamp))
-        for field in ("unsealed_intake", "acceptance_unsealed_intake"):
+        for field in ("unsealed_intake", "acceptance_unsealed_intake", "operating_unsealed_intake"):
             if field in qualified[0]:
                 unsealed, unsealed_stamp = _c60_unsealed_intake_receipt(qualified[0], field)
                 controls["operating_continuation"].update({
@@ -373,6 +373,8 @@ def _continuation_receipt(value):
             _c60_operating_skipped_receipt(descriptor)
         if "operating_prelease" in descriptor:
             _c60_operating_prelease_receipt(descriptor)
+        if "operating_unsealed_intake" in descriptor:
+            _c60_unsealed_intake_receipt(descriptor, "operating_unsealed_intake")
         for field in ("closed_vm", "closed_renewal", "closed_heartbeat", "successful_heavy", "closed_acceptance",
                       "closed_acceptance_renewal", "closed_acceptance_pre_engine", "closed_acceptance_capture",
                       "closed_acceptance_upload", "closed_acceptance_observer", "successful_acceptance"):
@@ -528,14 +530,19 @@ def _c60_operating_prelease_receipt(descriptor):
 
 
 def _c60_unsealed_intake_receipt(descriptor, field="unsealed_intake"):
-    require(field in {"unsealed_intake", "acceptance_unsealed_intake"}, "continuation-c60-unsealed-kind")
+    require(field in {"unsealed_intake", "acceptance_unsealed_intake", "operating_unsealed_intake"},
+            "continuation-c60-unsealed-kind")
     reference = descriptor[field]
     proof, raw, stamp = installation._file(reference["path"], MAX_POLICY, private=True, keep=True)
     require(proof.sha256 == reference["sha256"], "continuation-c60-unsealed-drift")
     value = identity.decode_json(raw)
     require(raw == ledger.canonical(value), "continuation-c60-unsealed-canonical")
-    validate = (operating_cells.validate_c60_acceptance_unsealed_intake if field == "acceptance_unsealed_intake"
-                else operating_cells.validate_c60_unsealed_intake)
+    validators = {
+        "unsealed_intake": operating_cells.validate_c60_unsealed_intake,
+        "acceptance_unsealed_intake": operating_cells.validate_c60_acceptance_unsealed_intake,
+        "operating_unsealed_intake": operating_cells.validate_c60_operating_unsealed_intake,
+    }
+    validate = validators[field]
     return validate(value), stamp
 
 
@@ -710,6 +717,12 @@ def _fifty_seventh_retired_catalogues(descriptor, receipt):
             require(entry["name"] not in extended[kind], "continuation-c60-operating-prelease-entry-replay")
             extended[kind][entry["name"]] = entry["inventory_sha256"]
         require(extended == prelease["catalogues"], "continuation-c60-operating-prelease-catalogues")
+    if "operating_unsealed_intake" in descriptor:
+        unsealed, _ = _c60_unsealed_intake_receipt(descriptor, "operating_unsealed_intake")
+        entry = unsealed["intake_prefix"]
+        intake = extended["native_intake_catalogue"]
+        require(entry["name"] not in intake, "continuation-c60-operating-unsealed-entry-replay")
+        intake[entry["name"]] = entry["inventory_sha256"]
     return extended
 
 
@@ -1328,6 +1341,19 @@ def _continuation_origin_observations(bootstrap, qualified):
                 operating_cells.C60_OPERATING_PRELEASE_RUN, operating_cells.C60_OPERATING_PRELEASE_MAIN,
                 "continuation-c60-operating-prelease", require_state_identity=True,
             )
+        if "operating_unsealed_intake" in descriptor:
+            unsealed, _ = _c60_unsealed_intake_receipt(descriptor, "operating_unsealed_intake")
+            _revalidate_prelease_origin(
+                {**unsealed, "previous_qualification": receipt}, bootstrap.value["ledger_path"], 57,
+                operating_cells.C60_OPERATING_UNSEALED_RUN, operating_cells.C60_OPERATING_UNSEALED_MAIN,
+                "continuation-c60-operating-unsealed", require_state_identity=True,
+            )
+            _revalidate_unsealed_intake_prefix(
+                unsealed["intake_prefix"], operating_cells.C60_OPERATING_UNSEALED_RUN,
+                operating_cells.C60_OPERATING_UNSEALED_MAIN,
+                operating_cells.C60_OPERATING_UNSEALED_REUSABLE,
+                operating_cells.C60_OPERATING_UNSEALED_CHECKS[0],
+                reason="continuation-c60-operating-unsealed")
         # The newest withdrawal owns the retained common host gate. Each
         # older lease still has its original archive and absence verified.
         if "successful_acceptance" in descriptor:
@@ -4828,6 +4854,10 @@ def _continuation_native_histories(get, descriptor, receipt, *, allow_resume=Non
             prelease, _ = _c60_operating_prelease_receipt(descriptor)
             families.append((_continuation_c60_operating_prelease_native, {}, prelease["native"],
                              "continuation-c60-operating-prelease-native-drift"))
+        if "operating_unsealed_intake" in descriptor:
+            unsealed, _ = _c60_unsealed_intake_receipt(descriptor, "operating_unsealed_intake")
+            families.append((_continuation_c60_operating_unsealed_native, {}, unsealed["native"],
+                             "continuation-c60-operating-unsealed-native-drift"))
     retry_lock = threading.Lock()
     retry_workers = {}
     retry_total = 0
@@ -6642,3 +6672,9 @@ def _continuation_c60_operating_prelease_native(get):
     return _terminal_family(get, operating_cells.C60_OPERATING_PRELEASE_RUN,
                             operating_cells.C60_OPERATING_PRELEASE_CHECKS,
                             operating_cells.c60_operating_prelease_native_projection)
+
+
+def _continuation_c60_operating_unsealed_native(get):
+    return _terminal_family(get, operating_cells.C60_OPERATING_UNSEALED_RUN,
+                            operating_cells.C60_OPERATING_UNSEALED_CHECKS,
+                            operating_cells.c60_operating_unsealed_native_projection)
