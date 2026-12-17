@@ -2108,6 +2108,22 @@ class IncusLedgerTests(unittest.TestCase):
             self.assertEqual(store.read(lease)["effects"][effect]["engine_exit"], value)
             self.deny(store.record_engine_exit, lease, effect, **value)
 
+    def test_original_engine_exit_waits_for_a_competing_ledger_transaction(self):
+        with self.open() as store:
+            lease, _, _, _ = self.prepare(store)
+            _, effect = self.captured_engine(store, lease)
+            store.record(lease, effect, "verified", evidence_sha256=EVIDENCE)
+            original = self.exit_observation(exit_code=137)
+            with (store.path / "lock").open("rb") as competing:
+                fcntl.flock(competing, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                unlock = threading.Timer(0.1, fcntl.flock, args=(competing, fcntl.LOCK_UN))
+                unlock.start()
+                try:
+                    store.record_engine_exit(lease, effect, **original)
+                finally:
+                    unlock.join()
+            self.assertEqual(store.read(lease)["effects"][effect]["engine_exit"], original)
+
     def test_exit_on_unknown_start_never_reconciles_or_authorizes_retry(self):
         with self.open() as store:
             lease, _, _, _ = self.prepare(store)

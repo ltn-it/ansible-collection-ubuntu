@@ -1288,6 +1288,7 @@ def _wait_original(config_path, config_sha256, registry, selector, store, lease_
         return owned.exit_receipt
     ready_notified = False
     operating = identity.decode_json(manifest.canonical_bytes)["environment"].get("QUALITY_INPUT_PROFILE") == "operating"
+    stop_lock_wait = preparation.OPERATING_COMPLETION_LOCK_WAIT_SECONDS if operating else 0
     while True:
         owned.pump(0.05)
         record = _read_original_lease(store, lease_id)
@@ -1303,7 +1304,8 @@ def _wait_original(config_path, config_sha256, registry, selector, store, lease_
             owned.stop_attempted = True
             # cancel reacquires the lock only for its finite transition.
             try:
-                cancel(config_path, config_sha256, registry, selector, store, lease_id, receipt)
+                cancel(config_path, config_sha256, registry, selector, store, lease_id, receipt,
+                       wait_seconds=stop_lock_wait)
             except EngineUnknown:
                 owned.withdrawal_hold = True
         if operating and not stopping and not owned.stop_attempted and not ready_notified and owned.returncode is None:
@@ -1321,7 +1323,8 @@ def _wait_original(config_path, config_sha256, registry, selector, store, lease_
             if not owned.stop_attempted:
                 owned.stop_attempted = True
                 try:
-                    cancel(config_path, config_sha256, registry, selector, store, lease_id, receipt)
+                    cancel(config_path, config_sha256, registry, selector, store, lease_id, receipt,
+                           wait_seconds=stop_lock_wait)
                 except EngineUnknown:
                     owned.withdrawal_hold = True
             # Descendants retaining pipe endpoints are not silently accepted.
@@ -1336,13 +1339,64 @@ def _wait_original(config_path, config_sha256, registry, selector, store, lease_
                 owned.cgroup_state = "drained-observed"
             except Exception:
                 owned.cgroup_state = "unknown"
+            if operating and owned.eof and owned.cgroup_state == "drained-observed" and owned.withdrawal_hold:
+                try:
+                    _reconcile_operating_stop(config_path, config_sha256, registry, selector, store, lease_id, receipt)
+                except (Denied, OSError):
+                    pass
+                else:
+                    owned.withdrawal_hold = False
             if not owned.eof or owned.cgroup_state != "drained-observed" or owned.withdrawal_hold:
                 raise EngineUnknown("engine-exit-cleanup-held")
             owned.release()
             return observed
 
 
-def cancel(config_path, config_sha256, registry, selector, store, lease_id, receipt):
+def _reconcile_operating_stop(config_path, config_sha256, registry, selector, store, lease_id, receipt):
+    """Verify an existing uncertain stop after the original owner recorded its exit."""
+    from . import network_fence, operating_cells
+
+    with preparation.preparation_lock(config_path, config_sha256,
+                                      wait_seconds=preparation.OPERATING_COMPLETION_LOCK_WAIT_SECONDS) as config:
+        record = store.read(lease_id)
+        unresolved = [(key, row) for key, row in record["effects"].items() if row["state"] in {"intent", "unknown"}]
+        reason = record.get("cancel_reason")
+        expected_failure = (selector == operating_cells.selector("failure")
+                            and record["state"] == "prepared" and reason is None)
+        cancelled = record["state"] == "cancelled" and reason in {"cancelled", "authorization_expired"}
+        require((expected_failure or cancelled) and len(unresolved) == 1, "engine-operating-stop-reconcile-scope")
+        effect_id, stop = unresolved[0]
+        require(stop["operation"] == "engine-stop" and stop["state"] == "unknown"
+                and stop["target"] == "engine:lit-lease-" + lease_id, "engine-operating-stop-reconcile-intent")
+        owner = cell_contract.owned_cell_for_cleanup(registry, selector, store, lease_id)
+        manifest, creator_id, start = _retained(config, registry, selector, store, lease_id, receipt)
+        require(creator_id == owner.creators["engine-start"]["id"] and start == record["effects"][creator_id]
+                and start["state"] == "verified" and start["target"] == stop["target"],
+                "engine-operating-stop-reconcile-original")
+        actual = start.get("engine_exit")
+        require(actual is not None, "engine-operating-stop-reconcile-original-exit")
+        if expected_failure:
+            require(actual["exit_code"] == 23 and actual["signal"] is None,
+                    "engine-operating-stop-reconcile-expected-exit")
+        require(all(actual[name + "_state"] == "complete" for name in ("stdout", "stderr")),
+                "engine-operating-stop-reconcile-capture")
+        details = identity.decode_json(owner.engine_descriptor_bytes)
+        require(details["environment"]["QUALITY_INPUT_PROFILE"] == "operating", "engine-operating-stop-reconcile-profile")
+        runroot = details["engine"]["runroot"]
+        originals = [_bound_capture_file(runroot, start, stream) for stream in ("stdout", "stderr")]
+        network_fence.verify_disabled(owner, store, ledger.Worker(**record["worker"]), config)
+        cid = start["engine_container_id"]
+        observed = _observation(manifest, cid)
+        require(observed == "absent-observed-not-test-success", "engine-operating-stop-reconcile-container")
+        _drained(manifest, start["engine_capture"])
+        require(_observation(manifest, cid) == observed and store.read(lease_id) == record
+                and [_bound_capture_file(runroot, start, stream) for stream in ("stdout", "stderr")] == originals,
+                "engine-operating-stop-reconcile-drift")
+        store.reconcile(lease_id, effect_id, "verified", evidence_sha256=ledger.digest({
+            "container_id": cid, "state": observed, "engine_policy_sha256": manifest.sha256}))
+
+
+def cancel(config_path, config_sha256, registry, selector, store, lease_id, receipt, *, wait_seconds=0):
     """Root cleanup after expiry is allowed, but only exact owned runtime.
 
     Unknown starts with complete persisted ownership can be explicitly reconciled
@@ -1351,8 +1405,9 @@ def cancel(config_path, config_sha256, registry, selector, store, lease_id, rece
     """
     require(os.geteuid() == 0, "engine-executor-root-required")
     effect_id = None
+    effect_wait = ledger._ShortLockWait(seconds=wait_seconds) if wait_seconds else None
     try:
-        with preparation.preparation_lock(config_path, config_sha256) as config:
+        with preparation.preparation_lock(config_path, config_sha256, wait_seconds=wait_seconds) as config:
             manifest, creator_id, creator = _retained(config, registry, selector, store, lease_id, receipt)
             cid = creator["engine_container_id"]
             owned = _PROCESSES.get(creator["engine_process"]["pid"])
@@ -1383,7 +1438,7 @@ def cancel(config_path, config_sha256, registry, selector, store, lease_id, rece
             if live_owner:
                 owned.cgroup_state = "drained-observed"
             store.record(lease_id, effect_id, "verified", evidence_sha256=ledger.digest({
-                "container_id": cid, "state": observed, "engine_policy_sha256": manifest.sha256}))
+                "container_id": cid, "state": observed, "engine_policy_sha256": manifest.sha256}), lock_wait=effect_wait)
             require(not withdrawal_hold, "engine-fence-withdrawal-held")
             require(live_owner or ("engine_exit" in creator
                     and creator["engine_exit"]["stdout_state"] == "complete"
@@ -1393,7 +1448,8 @@ def cancel(config_path, config_sha256, registry, selector, store, lease_id, rece
     except Exception:
         if effect_id is not None:
             try:
-                store.record(lease_id, effect_id, "unknown", evidence_sha256=ledger.digest({"stage": "engine-stop"}))
+                store.record(lease_id, effect_id, "unknown", evidence_sha256=ledger.digest({"stage": "engine-stop"}),
+                             lock_wait=effect_wait)
             except Exception:
                 pass
         raise EngineUnknown("engine-cancel-unknown") from None

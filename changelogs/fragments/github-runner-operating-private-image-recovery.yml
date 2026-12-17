@@ -1,0 +1,5 @@
+---
+bugfixes:
+  - >-
+    github_runner - Authenticate the exact private Incus image copied by an operating
+    cell so a failed startup can be archived and cleaned up.

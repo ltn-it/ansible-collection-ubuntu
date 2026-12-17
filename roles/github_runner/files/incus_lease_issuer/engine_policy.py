@@ -408,8 +408,8 @@ def _compile(data, descriptor_sha256, *, retained_output=None, legacy_storage=Fa
             "--memory=" + str(memory), "--timeout=" + str(timeout), "--workdir=/workspace",
             "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=256m,mode=1777",
             WUNDER_TMPFS]
-    if env["QUALITY_INPUT_PROFILE"] != "operating" and not legacy_shm:
-        # Ansible uses POSIX semaphores even when the root filesystem is read-only.
+    if not legacy_shm:
+        # Both controller entry points start Ansible on a read-only root filesystem.
         argv.append(BUSINESS_SHM_TMPFS)
     idmap = ",idmap=uids=0-" + str(maps[0][2]) + "-1;gids=0-" + str(maps[1][2]) + "-1"
     for key, target in (("workspace", "/workspace"), ("candidate", "/candidate"), ("controller", "/controller")):

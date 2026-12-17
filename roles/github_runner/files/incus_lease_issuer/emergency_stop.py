@@ -129,11 +129,11 @@ class RootEmergencyStop:
                 pass
             raise EmergencyStopUnknown("emergency-native-unknown") from None
 
-    def stop(self, registry, selector, store, lease_id):
+    def stop(self, registry, selector, store, lease_id, *, wait_seconds=0):
         require(os.geteuid() == 0, "emergency-root-required")
         try:
             with root_session._session(self._runtime.preparation_config_path,
-                                       self._runtime.preparation_config_sha256) as session:
+                                       self._runtime.preparation_config_sha256, wait_seconds=wait_seconds) as session:
                 owner = cell_contract.owned_cell_for_cleanup(registry, selector, store, lease_id)
                 config = self._fresh(session, registry, selector, store, owner)
                 record = store.read(lease_id)

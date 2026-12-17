@@ -55,6 +55,8 @@ def _operating_evidence(runtime, registry, selector, store, owner, record, *, se
     start = record["effects"][start_id]
     actual = start["engine_exit"]
     ledger._validate_engine_exit(actual, start)
+    unexpected_failure = (env["QUALITY_OPERATING_CASE"] == "failure" and terminal["conclusion"] == "failure"
+        and (actual["exit_code"] != 23 or actual["signal"] is not None or record.get("cancel_reason") is not None))
     require(actual["manifest_sha256"] == owner.engine_policy_sha256
             and all(actual[name + "_state"] == "complete" for name in ("stdout", "stderr")),
             "finalization-operating-original-exit")
@@ -90,8 +92,16 @@ def _operating_evidence(runtime, registry, selector, store, owner, record, *, se
                 record["identity"]["run_id"], record["identity"]["caller_sha"],
                 record["identity"]["reusable_sha"], owner.incus["instance"], record["owned_instance"]["uuid"])
             diagnostic = operating_export.normalize_operating(raw, expected, actual)
-            stopped = operating_custody.operating_outcome(runtime.path, runtime.sha256, registry, selector,
-                store, owner.lease_id, retained=True, session=session) if immediate else None
+            stopped = None
+            if immediate:
+                try:
+                    stopped = operating_custody.operating_outcome(runtime.path, runtime.sha256, registry, selector,
+                        store, owner.lease_id, retained=True, session=session)
+                except identity.Denied as error:
+                    # Preserve a terminal red failure for cleanup without issuing
+                    # a receipt for the expected operating scenario.
+                    if not unexpected_failure or str(error) != "operating-outcome-not-expected-failure":
+                        raise
             with evidence_export._quota(runtime, str(PurePosixPath(directory).parent)):
                 os.mkdir(name, 0o700, dir_fd=parent)
                 os.fsync(parent)
@@ -104,7 +114,7 @@ def _operating_evidence(runtime, registry, selector, store, owner, record, *, se
                     "diagnostic": diagnostic.value, "diagnostics_sha256": diagnostics_sha,
                     "spool": {"device": info.st_dev, "inode": info.st_ino},
                     "evidence_policy_complete": False, "quality_pass": False}
-                if immediate:
+                if stopped is not None:
                     value["stopped_receipt"] = stopped
                 require(engine_graph_prune._diagnostics(owner, start) == diagnostics_sha,
                         "finalization-operating-diagnostic-drift")
@@ -119,10 +129,14 @@ def _operating_evidence(runtime, registry, selector, store, owner, record, *, se
             fields = {"schema", "kind", "binding", "diagnostic", "diagnostics_sha256", "spool",
                       "evidence_policy_complete", "quality_pass"}
             if immediate:
-                fields.add("stopped_receipt")
-                require(value.get("stopped_receipt") == operating_custody._operating_receipt(record, owner.lease_id,
-                    selector, env["QUALITY_OPERATING_CASE"], actual, policy, retained=True),
-                    "finalization-operating-stopped-receipt-drift")
+                if "stopped_receipt" in value:
+                    fields.add("stopped_receipt")
+                    require(value["stopped_receipt"] == operating_custody._operating_receipt(record, owner.lease_id,
+                        selector, env["QUALITY_OPERATING_CASE"], actual, policy, retained=True),
+                        "finalization-operating-stopped-receipt-drift")
+                else:
+                    require(not observation and unexpected_failure,
+                            "finalization-operating-stopped-receipt-missing")
             require(set(value) == fields
                     and type(value["schema"]) is int and value["schema"] == 1
                     and value["kind"] == "operating-finalization-diagnostic" and value["binding"] == binding
