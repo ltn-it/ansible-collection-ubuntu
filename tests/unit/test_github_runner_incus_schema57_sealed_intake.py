@@ -1032,6 +1032,10 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
             descriptor | {"successor": successor | {"first_parent": pins.C60_OPERATING_PRELEASE_MAIN}},
             descriptor | {"successor": successor | {"run_id": pins.C60_OPERATING_UNSEALED_RUN}},
             descriptor | {"successor": successor | {"run_attempt": 2}},
+            descriptor | {"successor": successor | {
+                "source_workflow_sha256": "d1a428c4b2ec02f38da2c95477ab5312bfe10471cf736afe91df67f2e5edf53b",
+                "reusable_sha": "0f0fbee2faac8f67f2791710792de892f31fb8e1",
+            }},
             descriptor | {"successor": successor | {"source_workflow_sha256": "0" * 64}},
             descriptor | {"successor": successor | {"reusable_sha": "0" * 40}},
         ):
