@@ -947,6 +947,99 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
         with self.assertRaisesRegex(Denied, "continuation-c60-operating-prelease-evidence"):
             pins.validate_c60_operating_prelease(proof | {"entries": entries})
 
+    def test_operating_unsealed_intake_binds_the_failed_run_and_exact_prefix(self):
+        pins = operating_cells
+        path = Path(__file__).with_name("fixtures") / "g06-c60-operating-unsealed-intake.json"
+        raw = path.read_bytes()
+        proof = json.loads(raw)
+        self.assertEqual(raw, ledger.canonical(proof))
+        self.assertEqual(ledger.digest(proof), pins.C60_OPERATING_UNSEALED_PROOF)
+        self.assertIs(pins.validate_c60_operating_unsealed_intake(proof), proof)
+        self._assert_acceptance_native_graph(
+            proof, pins.C60_OPERATING_UNSEALED_CHECKS,
+            pins.c60_operating_unsealed_native_projection,
+            run_factory._continuation_c60_operating_unsealed_native,
+            reusable=pins.C60_OPERATING_UNSEALED_REUSABLE,
+        )
+        reference = {"path": "/previous/operating-unsealed-intake.json",
+                     "sha256": pins.C60_OPERATING_UNSEALED_PROOF}
+        stamp = (1, 2, 3)
+        with mock.patch.object(run_factory.installation, "_file", return_value=(
+                SimpleNamespace(sha256=reference["sha256"]), raw, stamp)):
+            self.assertEqual(run_factory._c60_unsealed_intake_receipt(
+                {"operating_unsealed_intake": reference}, "operating_unsealed_intake"), (proof, stamp))
+        for change in (
+            {"previous_operating_prelease_sha256": "0" * 64},
+            {"previous_bank": proof["previous_bank"] | {"state_file_inode": 1}},
+            {"intake_prefix": proof["intake_prefix"] | {"inventory_sha256": "0" * 64}},
+            {"native": proof["native"] | {"jobs": proof["native"]["jobs"][:-1]}},
+        ):
+            with self.subTest(change=next(iter(change))), self.assertRaisesRegex(
+                    Denied, "continuation-c60-operating-unsealed-evidence"):
+                pins.validate_c60_operating_unsealed_intake(proof | change)
+
+    def test_operating_unsealed_successor_requires_the_exact_terminal_predecessor(self):
+        pins = operating_cells
+        references = {
+            "failed_delivery": pins.C60_PRELEASE_PROOF,
+            "pre_intake": pins.C60_PRE_INTAKE_PROOF,
+            "closed_vm": pins.C60_CLOSED_PROOF,
+            "closed_renewal": pins.C60_RENEWED_PROOF,
+            "unsealed_intake": pins.C60_UNSEALED_PROOF,
+            "closed_heartbeat": pins.C60_HEARTBEAT_PROOF,
+            "successful_heavy": pins.C60_HEAVY_SUCCESS_PROOF,
+            "closed_acceptance": pins.C60_ACCEPTANCE_CLOSED_PROOF,
+            "closed_acceptance_renewal": pins.C60_ACCEPTANCE_RENEWAL_PROOF,
+            "closed_acceptance_pre_engine": pins.C60_ACCEPTANCE_PRE_ENGINE_PROOF,
+            "closed_acceptance_capture": pins.C60_ACCEPTANCE_CAPTURE_PROOF,
+            "acceptance_unsealed_intake": pins.C60_ACCEPTANCE_UNSEALED_PROOF,
+            "closed_acceptance_upload": pins.C60_ACCEPTANCE_UPLOAD_PROOF,
+            "acceptance_sealed_intake": pins.C60_ACCEPTANCE_SEALED_PROOF,
+            "closed_acceptance_observer": pins.C60_ACCEPTANCE_FINAL_OBSERVER_PROOF,
+            "successful_acceptance": pins.C60_ACCEPTANCE_SUCCESS_PROOF,
+            "operating_skipped": pins.C60_OPERATING_SKIPPED_PROOF,
+            "operating_prelease": pins.C60_OPERATING_PRELEASE_PROOF,
+            "operating_unsealed_intake": pins.C60_OPERATING_UNSEALED_PROOF,
+        }
+        successor = {
+            "source_sha": "2" * 40,
+            "run_id": pins.C60_OPERATING_UNSEALED_RUN + 1,
+            "run_attempt": 1,
+            "first_parent": pins.C60_OPERATING_UNSEALED_MAIN,
+            "source_workflow_sha256": pins.C60_OPERATING_UNSEALED_WORKFLOW,
+            "reusable_sha": pins.C60_OPERATING_UNSEALED_REUSABLE,
+        }
+        descriptor = {
+            "schema": 57,
+            "reason": pins.C60_OPERATING_UNSEALED_REASON,
+            "qualification": {"path": "/previous/qualification.json",
+                              "sha256": pins.FIFTY_SEVENTH_QUALIFICATION},
+            **{name: {"path": f"/previous/{name}.json", "sha256": digest}
+               for name, digest in references.items()},
+            "successor": successor,
+        }
+        self.assertIs(pins.validate_continuation_descriptor(
+            descriptor, pins.C60_OPERATING_UNSEALED_WORKFLOW,
+            pins.C60_OPERATING_UNSEALED_REUSABLE), descriptor)
+        commit = {"sha": successor["source_sha"],
+                  "parents": [{"sha": pins.C60_OPERATING_UNSEALED_MAIN}]}
+        pins.validate_continuation_commit(
+            commit, descriptor, successor["source_sha"], successor["run_id"],
+            pins.C60_OPERATING_UNSEALED_REUSABLE)
+        for invalid in (
+            {key: value for key, value in descriptor.items() if key != "operating_prelease"},
+            descriptor | {"operating_unsealed_intake": descriptor["operating_prelease"]},
+            descriptor | {"successor": successor | {"first_parent": pins.C60_OPERATING_PRELEASE_MAIN}},
+            descriptor | {"successor": successor | {"run_id": pins.C60_OPERATING_UNSEALED_RUN}},
+            descriptor | {"successor": successor | {"run_attempt": 2}},
+            descriptor | {"successor": successor | {"source_workflow_sha256": "0" * 64}},
+            descriptor | {"successor": successor | {"reusable_sha": "0" * 40}},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(Denied):
+                pins.validate_continuation_descriptor(
+                    invalid, pins.C60_OPERATING_UNSEALED_WORKFLOW,
+                    pins.C60_OPERATING_UNSEALED_REUSABLE)
+
     @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0 and Path("/run/proof").is_dir(),
                          "isolated Root filesystem required")
     def test_operating_budget_followup_rejects_a_byte_identical_replacement_of_the_bank_state(self):
