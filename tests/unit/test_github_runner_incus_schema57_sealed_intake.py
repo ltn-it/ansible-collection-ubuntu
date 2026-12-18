@@ -1006,8 +1006,8 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
             "run_id": pins.C60_OPERATING_UNSEALED_RUN + 1,
             "run_attempt": 1,
             "first_parent": pins.C60_OPERATING_UNSEALED_MAIN,
-            "source_workflow_sha256": pins.C60_OPERATING_UNSEALED_WORKFLOW,
-            "reusable_sha": pins.C60_OPERATING_UNSEALED_REUSABLE,
+            "source_workflow_sha256": pins.C60_OPERATING_UNSEALED_SUCCESSOR_WORKFLOW,
+            "reusable_sha": pins.C60_OPERATING_UNSEALED_SUCCESSOR_REUSABLE,
         }
         descriptor = {
             "schema": 57,
@@ -1019,26 +1019,30 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
             "successor": successor,
         }
         self.assertIs(pins.validate_continuation_descriptor(
-            descriptor, pins.C60_OPERATING_UNSEALED_WORKFLOW,
-            pins.C60_OPERATING_UNSEALED_REUSABLE), descriptor)
+            descriptor, pins.C60_OPERATING_UNSEALED_SUCCESSOR_WORKFLOW,
+            pins.C60_OPERATING_UNSEALED_SUCCESSOR_REUSABLE), descriptor)
         commit = {"sha": successor["source_sha"],
                   "parents": [{"sha": pins.C60_OPERATING_UNSEALED_MAIN}]}
         pins.validate_continuation_commit(
             commit, descriptor, successor["source_sha"], successor["run_id"],
-            pins.C60_OPERATING_UNSEALED_REUSABLE)
+            pins.C60_OPERATING_UNSEALED_SUCCESSOR_REUSABLE)
         for invalid in (
             {key: value for key, value in descriptor.items() if key != "operating_prelease"},
             descriptor | {"operating_unsealed_intake": descriptor["operating_prelease"]},
             descriptor | {"successor": successor | {"first_parent": pins.C60_OPERATING_PRELEASE_MAIN}},
             descriptor | {"successor": successor | {"run_id": pins.C60_OPERATING_UNSEALED_RUN}},
             descriptor | {"successor": successor | {"run_attempt": 2}},
+            descriptor | {"successor": successor | {
+                "source_workflow_sha256": pins.C60_OPERATING_UNSEALED_WORKFLOW,
+                "reusable_sha": pins.C60_OPERATING_UNSEALED_REUSABLE,
+            }},
             descriptor | {"successor": successor | {"source_workflow_sha256": "0" * 64}},
             descriptor | {"successor": successor | {"reusable_sha": "0" * 40}},
         ):
             with self.subTest(invalid=invalid), self.assertRaises(Denied):
                 pins.validate_continuation_descriptor(
-                    invalid, pins.C60_OPERATING_UNSEALED_WORKFLOW,
-                    pins.C60_OPERATING_UNSEALED_REUSABLE)
+                    invalid, pins.C60_OPERATING_UNSEALED_SUCCESSOR_WORKFLOW,
+                    pins.C60_OPERATING_UNSEALED_SUCCESSOR_REUSABLE)
 
     @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0 and Path("/run/proof").is_dir(),
                          "isolated Root filesystem required")
