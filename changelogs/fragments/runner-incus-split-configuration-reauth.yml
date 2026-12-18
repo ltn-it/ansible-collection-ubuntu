@@ -1,8 +1,0 @@
----
-bugfixes:
-  - >-
-    github_runner - Reuse the split-intake reader reauthentication after a
-    sealed configuration is written or replayed instead of repeating the same
-    complete host scan. A full host check still gates configuration creation,
-    and the fresh configuration locator checks origin before lease or VM
-    admission.

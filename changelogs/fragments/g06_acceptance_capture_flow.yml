@@ -1,3 +1,0 @@
----
-bugfixes:
-  - Allow a short pause in delivery of sealed Incus evidence while the runner finishes a concurrent authorization check.
