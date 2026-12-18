@@ -1,8 +1,0 @@
----
-bugfixes:
-  - >-
-    github_runner - return a newly sealed digest-only snapshot offer without
-    spending the original OIDC deadline on a redundant final native read,
-    while preserving the full seal gate, exact archive readback, and fresh
-    authentication before configuration creation, and bind the resulting
-    sealed-intake-only terminal state to one exact protected successor.

@@ -1,6 +1,0 @@
----
-bugfixes:
-  - >-
-    github_runner - tolerate a second process-mapping transition at the single
-    authenticated intake stabilization boundary. Continue to require two
-    adjacent, fully verified observations and reject continued drift or expiry.

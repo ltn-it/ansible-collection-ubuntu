@@ -1,4 +1,0 @@
----
-bugfixes:
-  - Preserve the protected Incus profile observer during transient contention with the watchdog's ledger close.
-  - Give the final Incus host verification a fresh observer authorization after binding the successful execution.

@@ -1,5 +1,0 @@
----
-bugfixes:
-  - >-
-    Preserve the exact failed Goal 06 operating run and its unsealed intake as the authenticated predecessor of the
-    next protected case-3 attempt.

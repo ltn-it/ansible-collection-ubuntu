@@ -1,6 +1,0 @@
----
-bugfixes:
-  - >-
-    Reuse the freshly authenticated metadata reader in the Incus snapshot offer
-    and hash each system executable once per origin inspection. Both live host
-    checks and the original authorization deadline still apply.

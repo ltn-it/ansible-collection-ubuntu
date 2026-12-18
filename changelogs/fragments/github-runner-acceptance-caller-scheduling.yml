@@ -1,6 +1,0 @@
----
-bugfixes:
-  - >-
-    Bind the Keycloak Application Acceptance runtime to the protected workflow
-    that requires successful Tiny and Heavy aggregate checks before scheduling
-    the acceptance cell.

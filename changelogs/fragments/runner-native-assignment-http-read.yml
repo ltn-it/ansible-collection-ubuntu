@@ -1,9 +1,0 @@
----
-bugfixes:
-  - >-
-    Preserve the HTTP status of failed Runner01 assignment reads in private diagnostics
-    and retry one identical request after a transient GitHub server response within the
-    existing authorization window.
-  - >-
-    Permit the protected C60 successor to revalidate its terminal predecessor before
-    native intake while retaining the earlier committed intake and configuration proofs.
