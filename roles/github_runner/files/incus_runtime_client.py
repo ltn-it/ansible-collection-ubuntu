@@ -1209,6 +1209,7 @@ def run_operating(case):
     selector = operating_selector(case)
     connection, previous = None, {}
     interrupted = [False]
+    terminal_deadline = None
     try:
         connection = _authenticate(selector, "run")
         reply = _authenticated_reply(connection[0])
@@ -1221,7 +1222,6 @@ def run_operating(case):
                 and _integer(reply["authorization_expires_at"], int(time.time()) + 1, reply["expires_at"]))
         lease, deadline, authorization = reply["lease_id"], reply["expires_at"], reply["authorization_expires_at"]
         next_heartbeat = _heartbeat_at(selector, authorization)
-        terminal_deadline = None
         ready_uuid, cancelled = None, False
         def requested(_kind, _frame):
             interrupted[0] = True
@@ -1241,14 +1241,13 @@ def run_operating(case):
                 except _BeforeIntent:
                     # The engine may have completed while Root checked the
                     # renewal. Read only the original connection from here.
-                    terminal_deadline = min(time.time() + RUN_TERMINAL_AFTER_DENIED_HEARTBEAT_SECONDS,
-                                            deadline + 1800)
+                    terminal_deadline = time.monotonic() + RUN_TERMINAL_AFTER_DENIED_HEARTBEAT_SECONDS
                 else:
                     require(renewed["expires_at"] == deadline and renewed["authorization_expires_at"] > time.time())
                     authorization = renewed["authorization_expires_at"]
                     next_heartbeat = _heartbeat_at(selector, authorization)
             if terminal_deadline is not None:
-                remaining = terminal_deadline - time.time()
+                remaining = min(terminal_deadline - time.monotonic(), deadline + 1800 - time.time())
                 require(remaining > 0)
                 frame = _authenticated_reply(connection[0], idle_seconds=remaining)
             else:
@@ -1273,6 +1272,10 @@ def run_operating(case):
             _stable(connection)
             receipt = _operating_receipt(frame["receipt"], case, retained=False, lease=lease, uuid=ready_uuid)
             return _publish_operating(receipt, case, retained=False)
+    except ClientDenied:
+        if terminal_deadline is not None:
+            raise ClientUnknown("operating-terminal-unknown") from None
+        raise
     finally:
         for number, handler in previous.items():
             signal.signal(number, handler)

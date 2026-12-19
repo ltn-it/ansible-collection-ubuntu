@@ -525,17 +525,47 @@ class RootRuntimeClientTests(unittest.TestCase):
         self.assertFalse(self.errors)
 
     def test_operating_heartbeat_without_a_known_terminal_stays_failed(self):
-        for mode, error in (("heartbeat-lost-run", client.ClientDenied),
-                            ("heartbeat-unknown-race", client.ClientUnknown)):
+        for mode in ("heartbeat-lost-run", "heartbeat-unknown-race"):
             with self.subTest(mode=mode):
                 self.mode = "operating-" + mode
                 self.operating_case = "failure"
                 self.heartbeat_seen.clear()
                 self.requests.clear()
                 self.output()
-                with mock.patch.dict(os.environ, {"GITHUB_SHA": "e" * 40}), self.assertRaises(error):
+                with mock.patch.dict(os.environ, {"GITHUB_SHA": "e" * 40}), self.assertRaises(client.ClientUnknown):
                     client.run_operating("failure")
                 self.assertEqual([row[0]["operation"] for row in self.requests], ["run", "heartbeat"])
+        self.assertFalse(self.errors)
+
+    def test_denied_operating_heartbeat_uses_elapsed_time_for_terminal_wait(self):
+        self.mode = "operating-heartbeat-terminal-race"
+        self.operating_case = "failure"
+        self.output()
+        wall_time, monotonic = time.time, time.monotonic
+        original_reply = client._authenticated_reply
+        wall_offset, elapsed = 0, 0
+        waits = []
+
+        def observe_reply(sock, **kwargs):
+            nonlocal wall_offset, elapsed
+            response = original_reply(sock, **kwargs)
+            if response["type"] in ("operating-ready", "operating-terminal"):
+                waits.append(kwargs["idle_seconds"])
+            if response["type"] == "operating-ready":
+                wall_offset, elapsed = -3600, 30
+            return response
+
+        with (
+            mock.patch.dict(os.environ, {"GITHUB_SHA": "e" * 40}),
+            mock.patch.object(client.time, "time", side_effect=lambda: wall_time() + wall_offset),
+            mock.patch.object(client.time, "monotonic", side_effect=lambda: monotonic() + elapsed),
+            mock.patch.object(client, "_authenticated_reply", side_effect=observe_reply),
+        ):
+            result = client.run_operating("failure")
+        self.assertEqual(result["state"], "safety-proved-retention-armed")
+        self.assertEqual(len(waits), 2)
+        self.assertLessEqual(waits[0], client.RUN_TERMINAL_AFTER_DENIED_HEARTBEAT_SECONDS)
+        self.assertLessEqual(waits[1], waits[0] - 30)
         self.assertFalse(self.errors)
 
     def test_operating_observer_waits_for_the_original_native_proof(self):
