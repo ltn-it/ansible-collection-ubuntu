@@ -1097,15 +1097,23 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
                     pins.validate_continuation_descriptor(invalid, workflow, reusable)
 
         workflow = pins.C60_OPERATING_OBSERVER_SUCCESSOR_WORKFLOW
-        reusable = pins.C60_OPERATING_CLOSED_SUCCESSOR_REUSABLE
-        current = next_successor | {"first_parent": pins.C60_OPERATING_OBSERVER_MAIN,
-            "run_id": pins.C60_OPERATING_OBSERVER_RUN + 1,
+        reusable = pins.C60_OPERATING_OBSERVER_SUCCESSOR_REUSABLE
+        current = next_successor | {"first_parent": pins.C60_OPERATING_HOSTED_REFUSAL_MAIN,
+            "run_id": pins.C60_OPERATING_HOSTED_REFUSAL_RUN + 1,
             "source_workflow_sha256": workflow, "reusable_sha": reusable}
         observer = closed | {"reason": pins.C60_OPERATING_OBSERVER_REASON, "successor": current,
             "closed_operating_observer": {"path": "/previous/closed-operating-observer.json",
                                           "sha256": pins.C60_OPERATING_OBSERVER_PROOF}}
         pins.validate_continuation_descriptor(observer, workflow, reusable)
+        commit = {"sha": current["source_sha"], "parents": [{"sha": pins.C60_OPERATING_HOSTED_REFUSAL_MAIN}]}
+        pins.validate_continuation_commit(commit, observer, current["source_sha"], current["run_id"], reusable)
+        with self.assertRaises(Denied):
+            pins.validate_continuation_commit(commit | {"parents": [{"sha": pins.C60_OPERATING_OBSERVER_MAIN}]},
+                observer, current["source_sha"], current["run_id"], reusable)
         for invalid in (
+            observer | {"successor": current | {"run_id": pins.C60_OPERATING_HOSTED_REFUSAL_RUN}},
+            observer | {"successor": current | {"first_parent": pins.C60_OPERATING_OBSERVER_MAIN}},
+            observer | {"successor": current | {"reusable_sha": pins.C60_OPERATING_CLOSED_SUCCESSOR_REUSABLE}},
             {key: value for key, value in observer.items() if key != "closed_operating_failure"},
             observer | {"closed_operating_observer": closed["closed_operating_failure"]},
             observer | {"successor": current | {"run_id": pins.C60_OPERATING_OBSERVER_RUN}},

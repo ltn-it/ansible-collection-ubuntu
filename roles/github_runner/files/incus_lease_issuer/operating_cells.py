@@ -5525,7 +5525,11 @@ C60_OPERATING_OBSERVER_GRAPH = "c72263f7984a318dc2a3ce919b139dc3a48b976a19be3641
 C60_OPERATING_OBSERVER_PROOF = "41eba212a3e315076cdebded54d4bf2a4112f2b2a7b36c29968d56b700ba8757"
 C60_OPERATING_OBSERVER_BOOTSTRAP = "1f21c8be767493bccdddf7e80783f96bc117ab400aef8c54066214052f662f27"
 C60_OPERATING_OBSERVER_REASON = "terminal-operating-push-with-failed-observer"
-C60_OPERATING_OBSERVER_SUCCESSOR_WORKFLOW = "2a8d8227bde597f1c61dfdbbbcf7b8c2180514304a27dad94ddbf4a7ab920de0"
+# The hosted admission failed before assignment, leaving the observer bank unchanged.
+C60_OPERATING_HOSTED_REFUSAL_MAIN = "93dc18010d94d2c09c7f529c20ea1ffd4f76b6d6"
+C60_OPERATING_HOSTED_REFUSAL_RUN = 50511082645
+C60_OPERATING_OBSERVER_SUCCESSOR_REUSABLE = "007a1f1697068523c94545952ad62926a1d78227"
+C60_OPERATING_OBSERVER_SUCCESSOR_WORKFLOW = "6dd86ba20a7836ea148b0964140540afb65f7a22cd393d1977586d2a08fe39bf"
 
 
 def c60_tiny_failure_native_projection(run, inventory, checks):
@@ -6145,8 +6149,9 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         observer = engine_policy._keys(value["closed_operating_observer"], {"path", "sha256"})
         engine_policy._path(observer["path"])
         require(observer["sha256"] == C60_OPERATING_OBSERVER_PROOF, "continuation-c60-operating-observer-proof")
+        expected_reusable = cell_contract._commit(C60_OPERATING_OBSERVER_SUCCESSOR_REUSABLE)
         first_parent, previous_run, expected_workflow = (
-            C60_OPERATING_OBSERVER_MAIN, C60_OPERATING_OBSERVER_RUN,
+            C60_OPERATING_HOSTED_REFUSAL_MAIN, C60_OPERATING_HOSTED_REFUSAL_RUN,
             engine_policy._hash(C60_OPERATING_OBSERVER_SUCCESSOR_WORKFLOW))
     _validate_pinned_operating_successor(
         successor, workflow_sha256, reusable_sha,
