@@ -11,6 +11,7 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import stat
 import struct
@@ -215,6 +216,7 @@ class RootRuntimeClientTests(unittest.TestCase):
         self.addCleanup(self.listener.close)
         self.stop = threading.Event()
         self.heartbeat_seen = threading.Event()
+        self.cancel_seen = threading.Event()
         self.requests, self.errors, self.connections = [], [], []
         self.mode, self.payload = "normal", evidence()
         self.renewal_lead = None
@@ -312,9 +314,11 @@ class RootRuntimeClientTests(unittest.TestCase):
             if self.mode == "denied":
                 connected.sendall(frame({"schema": 2, "type": "failure", "operation": operation, "disposition": "denied-before-intent"}))
                 return
-            late_heartbeat = self.mode in {"heartbeat-terminal-race", "heartbeat-lost-run", "heartbeat-unknown-race"}
+            heartbeat_mode = self.mode.removeprefix("operating-")
+            late_heartbeat = heartbeat_mode in {"heartbeat-terminal-race", "heartbeat-lost-run", "heartbeat-unknown-race",
+                                               "heartbeat-interrupted"}
             if operation == "heartbeat" and late_heartbeat:
-                disposition = "unknown-hold" if self.mode == "heartbeat-unknown-race" else "denied-before-intent"
+                disposition = "unknown-hold" if heartbeat_mode == "heartbeat-unknown-race" else "denied-before-intent"
                 connected.sendall(frame({"schema": 2, "type": "failure", "operation": operation, "disposition": disposition}))
                 self.heartbeat_seen.set()
                 return
@@ -322,6 +326,8 @@ class RootRuntimeClientTests(unittest.TestCase):
                 connected.sendall(frame({"schema": 2, "type": "result", "operation": operation, "lease_id": LEASE,
                     "state": "running", "expires_at": self.deadline if self.mode == "heartbeat" else int(time.time()) + 300,
                     "authorization_expires_at": int(time.time()) + 120, "receipt_sha256": "d" * 64}))
+                if operation == "cancel":
+                    self.cancel_seen.set()
                 self.heartbeat_seen.set()
                 return
             if operation == "run":
@@ -331,9 +337,12 @@ class RootRuntimeClientTests(unittest.TestCase):
                     "authorization_expires_at": int(time.time()) + (2 if self.mode == "heartbeat" or late_heartbeat else 120)}))
                 if self.mode == "heartbeat" or late_heartbeat:
                     self.assertTrue(self.heartbeat_seen.wait(5))
-                if self.mode == "heartbeat-lost-run":
+                if heartbeat_mode == "heartbeat-lost-run":
                     return
-            if self.mode == "operating" and operation == "run":
+                if heartbeat_mode == "heartbeat-interrupted":
+                    self.cancel_seen.wait(3)
+                    return
+            if self.mode.startswith("operating") and operation == "run":
                 case = self.operating_case
                 uuid = "12345678-1234-1234-1234-123456789abc"
                 connected.sendall(frame({"schema": 2, "type": "operating-ready", "operation": "run",
@@ -509,6 +518,176 @@ class RootRuntimeClientTests(unittest.TestCase):
                 client._operating_receipt(dict(receipt, vm_state="running"), case, retained=True)
             with self.assertRaises(client.ClientDenied):
                 client._operating_receipt(dict(receipt, state="retained"), case, retained=True)
+
+    def test_denied_operating_heartbeat_preserves_ready_and_the_original_terminal(self):
+        self.mode = "operating-heartbeat-terminal-race"
+        self.operating_case = "failure"
+        self.output()
+        with mock.patch.dict(os.environ, {"GITHUB_SHA": "e" * 40}):
+            result = client.run_operating("failure")
+        self.assertEqual(result["state"], "safety-proved-retention-armed")
+        receipt = json.loads(Path(result["operating_receipt"]).read_bytes())
+        self.assertEqual(receipt["raw_exit"], {"code": 23, "signal": None})
+        self.assertEqual(receipt["access"], "withdrawn")
+        self.assertEqual([row[0]["operation"] for row in self.requests], ["run", "heartbeat"])
+        self.assertFalse(self.errors)
+
+    def test_operating_heartbeat_without_a_known_terminal_stays_failed(self):
+        for mode in ("heartbeat-lost-run", "heartbeat-unknown-race"):
+            with self.subTest(mode=mode):
+                self.mode = "operating-" + mode
+                self.operating_case = "failure"
+                self.heartbeat_seen.clear()
+                self.requests.clear()
+                self.output()
+                with mock.patch.dict(os.environ, {"GITHUB_SHA": "e" * 40}), self.assertRaises(client.ClientUnknown):
+                    client.run_operating("failure")
+                self.assertEqual([row[0]["operation"] for row in self.requests], ["run", "heartbeat"])
+        self.assertFalse(self.errors)
+
+    def test_denied_operating_heartbeat_honors_interrupt_once(self):
+        self.mode = "operating-heartbeat-interrupted"
+        self.operating_case = "failure"
+        original_operation, original_select = client.operation, client.select.select
+        for number in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(number=number):
+                self.heartbeat_seen.clear()
+                self.cancel_seen.clear()
+                self.requests.clear()
+                denied = False
+
+                def operation(*args):
+                    nonlocal denied
+                    try:
+                        return original_operation(*args)
+                    except client._BeforeIntent:
+                        denied = True
+                        raise
+
+                def interrupt(readers, writers, errors, timeout):
+                    nonlocal denied
+                    if denied and timeout > 0:
+                        denied = False
+                        signal.raise_signal(number)
+                        signal.raise_signal(number)
+                    return original_select(readers, writers, errors, timeout)
+
+                with (
+                    mock.patch.object(client, "operation", side_effect=operation),
+                    mock.patch.object(client.select, "select", side_effect=interrupt),
+                    self.assertRaises(client.ClientUnknown),
+                ):
+                    client.run_operating("failure")
+                self.assertEqual([row[0]["operation"] for row in self.requests], ["run", "heartbeat", "cancel"])
+                self.assertTrue(self.cancel_seen.is_set())
+                self.assertFalse(self.errors)
+
+    def test_operating_interrupt_during_terminal_frame_or_eof_cancels_once(self):
+        self.mode = "operating-heartbeat-terminal-race"
+        self.operating_case = "failure"
+        receive_bytes = socket.socket.recv
+        for point in ("partial", "timeout", "eof"):
+            with self.subTest(point=point):
+                self.heartbeat_seen.clear()
+                self.cancel_seen.clear()
+                self.requests.clear()
+                ready = interrupted = False
+
+                def receive_part(sock, size, *args):
+                    nonlocal ready, interrupted
+                    if threading.current_thread() is not threading.main_thread():
+                        return receive_bytes(sock, size, *args)
+                    if ready and not interrupted and (size == 1 if point == "eof" else size > 4):
+                        part = receive_bytes(sock, 1, *args)
+                        self.assertEqual(part, b"" if point == "eof" else b"{")
+                        interrupted = True
+                        signal.raise_signal(signal.SIGTERM)
+                        signal.raise_signal(signal.SIGINT)
+                        if point == "timeout":
+                            raise socket.timeout()
+                        return part
+                    data = receive_bytes(sock, size, *args)
+                    if b"operating-ready" in data:
+                        ready = True
+                    return data
+
+                with (
+                    mock.patch.dict(os.environ, {"GITHUB_SHA": "e" * 40}),
+                    mock.patch.object(socket.socket, "recv", receive_part),
+                    mock.patch.object(client, "_publish_operating") as publish,
+                    self.assertRaises(client.ClientUnknown),
+                ):
+                    client.run_operating("failure")
+                self.assertTrue(interrupted)
+                self.assertEqual([row[0]["operation"] for row in self.requests], ["run", "heartbeat", "cancel"])
+                self.assertTrue(self.cancel_seen.is_set())
+                publish.assert_not_called()
+                self.assertFalse(self.errors)
+
+    def test_denied_operating_heartbeat_uses_elapsed_time_for_terminal_wait(self):
+        self.mode = "operating-heartbeat-terminal-race"
+        self.operating_case = "failure"
+        self.output()
+        wall_time, monotonic = time.time, time.monotonic
+        original_reply = client._authenticated_reply
+        wall_offset, elapsed = 0, 0
+        waits = []
+
+        def observe_reply(sock, **kwargs):
+            nonlocal wall_offset, elapsed
+            response = original_reply(sock, **kwargs)
+            if response["type"] in ("operating-ready", "operating-terminal"):
+                waits.append(kwargs["idle_seconds"])
+            if response["type"] == "operating-ready":
+                wall_offset, elapsed = -3600, 30
+            return response
+
+        with (
+            mock.patch.dict(os.environ, {"GITHUB_SHA": "e" * 40}),
+            mock.patch.object(client.time, "time", side_effect=lambda: wall_time() + wall_offset),
+            mock.patch.object(client.time, "monotonic", side_effect=lambda: monotonic() + elapsed),
+            mock.patch.object(client, "_authenticated_reply", side_effect=observe_reply),
+        ):
+            result = client.run_operating("failure")
+        self.assertEqual(result["state"], "safety-proved-retention-armed")
+        self.assertEqual(len(waits), 2)
+        self.assertLessEqual(waits[0], client.RUN_TERMINAL_AFTER_DENIED_HEARTBEAT_SECONDS)
+        self.assertLessEqual(waits[1], waits[0] - 30)
+        self.assertFalse(self.errors)
+
+    def test_operating_observer_waits_for_the_original_native_proof(self):
+        case = "failure"
+        selector = "operating-failure"
+        finished = int(time.time()) - 1
+        receipt = {"schema": 1, "kind": "operating", "case": case, "selector": selector,
+                   "run_id": 501, "run_attempt": 1, "source_sha": "e" * 40, "controller_sha": "c" * 40,
+                   "lease_id": LEASE, "instance_uuid": "12345678-1234-1234-1234-123456789abc",
+                   "raw_exit": {"code": 23, "signal": None}, "vm_state": "stopped", "access": "withdrawn",
+                   "retention_seconds": 0, "terminal_at": finished, "retain_until": finished,
+                   "cutoff": None, "state": "closed"}
+        self.output()
+        receiver, sender = socket.socketpair()
+        select_socket = client.select.select
+
+        def wait_for_native_result(readers, writers, errors, seconds):
+            if seconds < 256:
+                return [], [], []
+            return select_socket(readers, writers, errors, 0)
+
+        with receiver, sender:
+            sender.sendall(frame({"schema": 2, "type": "operating-receipt", "operation": "observe-operating",
+                                  "cell": selector, "receipt": receipt}))
+            sender.shutdown(socket.SHUT_WR)
+            parent = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+            with (
+                mock.patch.dict(os.environ, {"GITHUB_SHA": "e" * 40}),
+                mock.patch.object(client, "_authenticate", return_value=(receiver, None, parent, None, None)) as auth,
+                mock.patch.object(client, "_stable"),
+                mock.patch.object(client.select, "select", side_effect=wait_for_native_result),
+            ):
+                result = client.observe_operating(case)
+            auth.assert_called_once_with(selector, "observe-operating")
+        self.assertEqual(json.loads(Path(result["operating_receipt"]).read_bytes()), receipt)
 
     def test_check_is_local_only_no_oidc_authentication_or_lease(self):
         result = client.check()

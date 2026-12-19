@@ -1,5 +1,6 @@
 """Schema-57 exact C58 history and C59 delivery-bound successor."""
 
+import hashlib
 import json
 import os
 import sys
@@ -1044,6 +1045,37 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
                     invalid, pins.C60_OPERATING_UNSEALED_SUCCESSOR_WORKFLOW,
                     pins.C60_OPERATING_UNSEALED_SUCCESSOR_REUSABLE)
 
+        workflow = "7" * 64
+        reusable = "8" * 40
+        next_successor = successor | {
+            "first_parent": pins.C60_OPERATING_CLOSED_MAIN,
+            "run_id": pins.C60_OPERATING_CLOSED_RUN + 1,
+            "source_workflow_sha256": workflow,
+            "reusable_sha": reusable,
+        }
+        closed = descriptor | {
+            "reason": pins.C60_OPERATING_CLOSED_REASON,
+            "successor": next_successor,
+            "closed_operating_failure": {"path": "/previous/closed-operating-failure.json",
+                                         "sha256": pins.C60_OPERATING_CLOSED_PROOF},
+        }
+        with (
+            mock.patch.object(pins, "C60_OPERATING_CLOSED_SUCCESSOR_WORKFLOW", workflow),
+            mock.patch.object(pins, "C60_OPERATING_CLOSED_SUCCESSOR_REUSABLE", reusable),
+        ):
+            commit = {"sha": next_successor["source_sha"], "parents": [{"sha": pins.C60_OPERATING_CLOSED_MAIN}]}
+            pins.validate_continuation_commit(
+                commit, closed, next_successor["source_sha"], next_successor["run_id"], reusable)
+            for invalid in (
+                {key: value for key, value in closed.items() if key != "operating_unsealed_intake"},
+                closed | {"closed_operating_failure": descriptor["operating_unsealed_intake"]},
+                closed | {"successor": next_successor | {"run_id": pins.C60_OPERATING_CLOSED_RUN}},
+                closed | {"successor": next_successor | {"first_parent": pins.C60_OPERATING_UNSEALED_MAIN}},
+                closed | {"successor": next_successor | {"run_attempt": 2}},
+            ):
+                with self.assertRaises(Denied):
+                    pins.validate_continuation_descriptor(invalid, workflow, reusable)
+
     @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0 and Path("/run/proof").is_dir(),
                          "isolated Root filesystem required")
     def test_operating_budget_followup_rejects_a_byte_identical_replacement_of_the_bank_state(self):
@@ -1556,6 +1588,31 @@ class Schema57QualificationTests(unittest.TestCase):
         fixtures = Path(__file__).with_name("fixtures")
         closed = json.loads((fixtures / "g06-c60-closed-vm-terminal.json").read_bytes())
         operating_cells.validate_c60_closed_vm(closed)
+        self._closed_failure(closed, operating=False)
+
+    @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0 and Path("/run/proof").is_dir(),
+                         "requires private Root Linux proof directory")
+    def test_closed_operating_failure_rejects_changed_archive_member_or_terminal(self):
+        pins = operating_cells
+        with tempfile.TemporaryDirectory(dir="/run/proof") as directory:
+            closed = {
+                "schema": 1, "state": pins.C60_OPERATING_CLOSED_REASON,
+                "previous_operating_unsealed_intake_sha256": pins.C60_OPERATING_UNSEALED_PROOF,
+                "native": {"run_id": pins.C60_OPERATING_CLOSED_RUN}, "catalogues": {},
+                "retirement": {
+                    "original_bootstrap": {"sha256": pins.C60_OPERATING_CLOSED_BOOTSTRAP,
+                                           "path": "/previous/bootstrap.json", "device": 1, "inode": 2},
+                    "original_bank": {"path": "/previous/ledger", "device": 1, "inode": 3,
+                                      "state_file_device": 1, "state_file_inode": 4, "state_file_sha256": "a" * 64},
+                    "entries": {},
+                },
+                "private_archive": {"path": directory}, "lease_id": "f" * 32,
+                "instance_uuid": "fixture-vm", "host_ifindex": 42,
+            }
+            with mock.patch.object(pins, "C60_OPERATING_CLOSED_GRAPH", ledger.digest(closed["native"])):
+                self._closed_failure(closed, operating=True)
+
+    def _closed_failure(self, closed, *, operating):
         retirement = closed["retirement"]
         bank = retirement["original_bank"]
         ref = retirement["original_bootstrap"]
@@ -1565,6 +1622,13 @@ class Schema57QualificationTests(unittest.TestCase):
         run = operating_cells.C60_CLOSED_RUN
         job = operating_cells.C60_CLOSED_CHECKS[0]
         reusable = operating_cells.FIFTY_SEVENTH_SUCCESSOR_REUSABLE
+        selector = "heavy/keycloak-heavy/ubuntu-24.04"
+        if operating:
+            source = operating_cells.C60_OPERATING_CLOSED_MAIN
+            run = operating_cells.C60_OPERATING_CLOSED_RUN
+            job = operating_cells.C60_OPERATING_CLOSED_CHECKS[0]
+            reusable = operating_cells.C60_OPERATING_UNSEALED_SUCCESSOR_REUSABLE
+            selector = operating_cells.selector("failure")
         ifindex = closed["host_ifindex"]
         previous = {"schema": 57}
         descriptor = previous | {"successor": {"source_sha": source, "run_id": run, "reusable_sha": reusable}}
@@ -1607,39 +1671,60 @@ class Schema57QualificationTests(unittest.TestCase):
         cleanup.readback.return_value = {"state": "absent_observed"}
         cleanup.certificates_absent.return_value = True
 
-        for fault, error in (
+        cases = (
             (None, None), ("bank", "continuation-twenty-second-bank"),
             ("terminal", "continuation-twenty-third-native-cleanup"),
             ("archive", "continuation-closed-vm-archive-binding"),
             ("gate", "continuation-twelfth-host-fence-withdrawn"),
-        ):
+        )
+        if operating:
+            content = b"exit 23\n"
+            member = archive / "stdout.log"
+            manifest = {"schema": 1, "lease_id": lease, "kind": "custody-failure",
+                        "members": {member.name: {"size": len(content), "sha256": hashlib.sha256(content).hexdigest()}}}
+            for path, data in ((member, content), (archive / "manifest.json", ledger.canonical(manifest))):
+                path.write_bytes(data)
+                path.chmod(0o600)
+            closed["private_archive"]["sha256"] = ledger.digest(manifest)
+            retirement["closed_record_sha256"] = ledger.digest(record)
+            fixed_proof = ledger.digest(closed)
+            cases = ((None, None), ("terminal", "continuation-closed-vm-record"),
+                     ("member", "post-engine-archive-member-drift"))
+        original_file = run_factory.installation._file
+        for fault, error in cases:
             with self.subTest(fault=fault):
                 observed = deepcopy(record)
                 if fault == "terminal":
                     observed["native_terminal"]["controller_sha"] = "0" * 40
-                # Bind the modeled record even in the terminal case, so the inner terminal guard is reached.
-                observed_retirement = retirement | {"closed_record_sha256": ledger.digest(observed)}
-                observed_closed = closed | {"retirement": observed_retirement}
+                if operating:
+                    observed_retirement, observed_closed = retirement, closed
+                    if fault == "member":
+                        member.write_bytes(b"exit 24\n")
+                else:
+                    # The older Heavy fixture exercises the inner terminal guard with a rebound record.
+                    observed_retirement = retirement | {"closed_record_sha256": ledger.digest(observed)}
+                    observed_closed = closed | {"retirement": observed_retirement}
                 old_store.read.return_value = observed
                 file_proof = SimpleNamespace(sha256="0" * 64 if fault == "bank" else bank["state_file_sha256"])
                 stamp = (bank["state_file_device"], bank["state_file_inode"])
-                manifest = {"lease_id": lease if fault != "archive" else "0" * 32, "kind": "custody-failure"}
+                if not operating:
+                    manifest = {"lease_id": lease if fault != "archive" else "0" * 32, "kind": "custody-failure"}
 
                 def read_file(path, _limit, **_kwargs):
                     if path == str(old_store.path / "state.json"):
                         return file_proof, b"", stamp
                     self.assertEqual(path, str(archive / "manifest.json"))
+                    if operating:
+                        return original_file(path, _limit, **_kwargs)
                     return mock.sentinel.archive_file, ledger.canonical(manifest), (1, 2)
 
                 expected_exception = nullcontext() if error is None else self.assertRaisesRegex(Denied, error)
-                verify_archive = mock.Mock()
+                verify_archive = mock.Mock(wraps=startup_retirement._verify_post_engine_archive if operating else None)
                 patched = (
-                    mock.patch.object(operating_cells, "C60_CLOSED_PROOF", ledger.digest(observed_closed)),
-                    mock.patch.object(operating_cells, "C60_CLOSED_TERMINAL", ledger.digest(terminal)),
                     mock.patch.object(run_factory, "load_bootstrap", return_value=old),
                     mock.patch.object(run_factory, "_continuation_receipt", return_value=(descriptor, previous)),
                     mock.patch.object(run_factory, "_retired_original_entries", return_value=(None, config, {
-                        "invocation": {"selector": "heavy/keycloak-heavy/ubuntu-24.04"}})),
+                        "invocation": {"selector": selector}})),
                     mock.patch.object(run_factory.policy_registry, "load_registry"),
                     mock.patch.object(run_factory.preparation, "_config", return_value=(config, None, None)),
                     mock.patch.object(run_factory.installation, "_file", side_effect=read_file),
@@ -1664,6 +1749,11 @@ class Schema57QualificationTests(unittest.TestCase):
                     mock.patch.object(engine_executor, "_slice_inactive"),
                 )
                 with ExitStack() as stack:
+                    if operating:
+                        stack.enter_context(mock.patch.object(operating_cells, "C60_OPERATING_CLOSED_PROOF", fixed_proof))
+                    else:
+                        stack.enter_context(mock.patch.object(operating_cells, "C60_CLOSED_PROOF", ledger.digest(observed_closed)))
+                        stack.enter_context(mock.patch.object(operating_cells, "C60_CLOSED_TERMINAL", ledger.digest(terminal)))
                     for patch in patched:
                         stack.enter_context(patch)
                     stack.enter_context(expected_exception)
@@ -1671,7 +1761,8 @@ class Schema57QualificationTests(unittest.TestCase):
                         observed_retirement, previous, new_bank, _descriptor()["successor"],
                         native_cleanup=True, latest_closed=observed_closed)
                     self.assertEqual(successor.retained_host_gate.canonical_record, ledger.canonical(record))
-                    verify_archive.assert_called_once_with(archive, manifest, operating_cells.C60_CLOSED_ARCHIVE)
+                    digest = closed["private_archive"]["sha256"] if operating else operating_cells.C60_CLOSED_ARCHIVE
+                    verify_archive.assert_called_once_with(archive, manifest, digest)
 
     def test_closed_pre_engine_revalidator_binds_archive_bank_and_live_absence(self):
         pins = operating_cells
