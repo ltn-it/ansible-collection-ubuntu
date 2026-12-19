@@ -143,6 +143,24 @@ class RootEngineCompilerTests(unittest.TestCase):
         with self.assertRaisesRegex(Denied, "engine-inventory-owner"):
             engine._tree(tree)
 
+    def test_saturated_history_reuses_later_trees_and_rechecks_evicted_files(self):
+        first, last = self.data["trees"]["workspace"], self.data["trees"]["controller"]
+        with (mock.patch.object(engine, "_MAX_HISTORY_FILE_DIGESTS", max(len(first["files"]), len(last["files"]))),
+              mock.patch.object(engine.installation, "_hash_file", wraps=engine.installation._hash_file) as reads,
+              engine._historical_tree_digests()):
+            engine._tree(first)
+            engine._tree(last)
+            engine._tree(last)
+            reads.reset_mock()
+            engine._tree(last)
+            self.assertEqual(reads.call_count, 0)
+            engine._tree(first)
+            self.assertGreater(reads.call_count, 0)
+            path = Path(last["path"]) / next(iter(last["files"]))
+            path.write_bytes(b"changed")
+            with self.assertRaisesRegex(Denied, "engine-file-drift"):
+                engine._tree(last)
+
     def test_history_reuses_only_hashes_of_the_same_freshly_opened_file(self):
         tree = self.data["trees"]["workspace"]
         path = Path(tree["path"]) / "source.yml"

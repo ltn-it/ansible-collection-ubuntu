@@ -842,6 +842,24 @@ class RootIncusCleanup(RootIncusMutator):
         require(sha == sha2, "mutation-certificate-inventory-drift")
         return CertificateInventory(self._fingerprint, tuple(selected), (), sha, digest(scope))
 
+    def closed_absence_snapshot(self):
+        """One read-only observation of a closed lease, bracketed by full ownership reads."""
+        from . import cell_contract
+
+        require(type(self._owner) is cell_contract.OwnedCellForCleanup, "mutation-closed-owner")
+        before = self._store.read(self._owner.lease_id)
+        require(before["state"] == "closed", "mutation-closed-lease")
+        first = self.certificate_inventory()
+        require(not first.fingerprints, "mutation-certificate-still-present")
+        # Only the three fixed GETs. Each certificate_inventory independently
+        # reconstructs the owner, checks the creator and reads the inventory twice.
+        observed = {}
+        for kind in ("project", "bridge", "profile"):
+            observed[kind] = super().readback(kind)
+        require(first == self.certificate_inventory(), "mutation-certificate-inventory-drift")
+        require(self._store.read(self._owner.lease_id) == before, "mutation-closed-record-drift")
+        return observed
+
     def certificates_absent(self):
         """Complete stable scope absence, never merely original-fingerprint 404."""
         first = self.certificate_inventory()
