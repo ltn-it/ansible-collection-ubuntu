@@ -247,6 +247,9 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
         admin = mock.Mock()
         admin.pool_volumes.return_value = []
         cleanup = mock.Mock()
+        cleanup.closed_absence_snapshot.side_effect = lambda: {
+            kind: cleanup.readback(kind) for kind in ("project", "bridge", "profile")
+        }
         cleanup.certificates_absent.return_value = True
         state_file = SimpleNamespace(sha256=bank["state_file_sha256"])
         if successful_acceptance:
@@ -968,6 +971,33 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
         with self.assertRaisesRegex(Denied, "continuation-c60-operating-prelease-evidence"):
             pins.validate_c60_operating_prelease(proof | {"entries": entries})
 
+    def test_preseal_successor_requires_the_complete_terminal_graph_and_prefix(self):
+        pins = operating_cells
+        raw = (Path(__file__).with_name("fixtures") / "g06-c60-operating-preseal.json").read_bytes()
+        proof = json.loads(raw)
+        self.assertEqual(raw, ledger.canonical(proof))
+        self.assertIs(pins.validate_c60_operating_preseal(proof), proof)
+        self._assert_acceptance_native_graph(
+            proof, pins.C60_OPERATING_PRESEAL_CHECKS,
+            pins.c60_operating_preseal_native_projection,
+            run_factory._continuation_c60_operating_preseal_native,
+            reusable=pins.C60_OPERATING_OBSERVER_SUCCESSOR_REUSABLE, check_drift=True,
+        )
+        reference = {"path": "/previous/operating-preseal.json", "sha256": pins.C60_OPERATING_PRESEAL_PROOF}
+        stamp = (1, 2, 3)
+        with mock.patch.object(run_factory.installation, "_file", return_value=(
+                SimpleNamespace(sha256=reference["sha256"]), raw, stamp)):
+            self.assertEqual(run_factory._c60_unsealed_intake_receipt(
+                {"operating_preseal": reference}, "operating_preseal"), (proof, stamp))
+        for change in (
+            {"previous_operating_observer_sha256": pins.C60_OPERATING_CLOSED_PROOF},
+            {"intake_prefix": {}},
+            {"previous_bank": {}},
+            {"native": {}},
+        ):
+            with self.assertRaises(Denied):
+                pins.validate_c60_operating_preseal(proof | change)
+
     def test_operating_unsealed_intake_binds_the_failed_run_and_exact_prefix(self):
         pins = operating_cells
         path = Path(__file__).with_name("fixtures") / "g06-c60-operating-unsealed-intake.json"
@@ -1119,6 +1149,28 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
             observer | {"successor": current | {"run_id": pins.C60_OPERATING_OBSERVER_RUN}},
             observer | {"successor": current | {"first_parent": pins.C60_OPERATING_CLOSED_MAIN}},
             observer | {"successor": current | {"run_attempt": 2}},
+        ):
+            with self.assertRaises(Denied):
+                pins.validate_continuation_descriptor(invalid, workflow, reusable)
+
+        workflow = pins.C60_OPERATING_PRESEAL_SUCCESSOR_WORKFLOW
+        reusable = pins.C60_OPERATING_PRESEAL_SUCCESSOR_REUSABLE
+        selected = current | {"first_parent": pins.C60_OPERATING_PRESEAL_MAIN,
+            "run_id": pins.C60_OPERATING_PRESEAL_RUN + 1,
+            "source_workflow_sha256": workflow, "reusable_sha": reusable}
+        pending = observer | {"reason": pins.C60_OPERATING_UNSEALED_REASON,
+            "successor": selected, "operating_preseal": {"path": "/previous/operating-preseal.json",
+                                                         "sha256": pins.C60_OPERATING_PRESEAL_PROOF}}
+        pins.validate_continuation_descriptor(pending, workflow, reusable)
+        commit = {"sha": selected["source_sha"], "parents": [{"sha": pins.C60_OPERATING_PRESEAL_MAIN}]}
+        pins.validate_continuation_commit(commit, pending, selected["source_sha"], selected["run_id"], reusable)
+        for invalid in (
+            pending | {"successor": selected | {"run_id": pins.C60_OPERATING_PRESEAL_RUN}},
+            pending | {"successor": selected | {"first_parent": pins.C60_OPERATING_HOSTED_REFUSAL_MAIN}},
+            pending | {"successor": selected | {"reusable_sha": pins.C60_OPERATING_OBSERVER_SUCCESSOR_REUSABLE}},
+            pending | {"successor": selected | {"run_attempt": 2}},
+            pending | {"operating_preseal": observer["closed_operating_observer"]},
+            {key: value for key, value in pending.items() if key != "closed_operating_observer"},
         ):
             with self.assertRaises(Denied):
                 pins.validate_continuation_descriptor(invalid, workflow, reusable)
@@ -1735,6 +1787,9 @@ class Schema57QualificationTests(unittest.TestCase):
         admin = mock.Mock()
         admin.pool_volumes.return_value = []
         cleanup = mock.Mock()
+        cleanup.closed_absence_snapshot.side_effect = lambda: {
+            kind: cleanup.readback(kind) for kind in ("project", "bridge", "profile")
+        }
         cleanup.readback.return_value = {"state": "absent_observed"}
         cleanup.certificates_absent.return_value = True
 

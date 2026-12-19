@@ -195,7 +195,11 @@ def _tree(value):
                         require(_stamp(os.fstat(opened)) == stamp
                                 and _stamp(os.stat(entry.name, dir_fd=fd, follow_symlinks=False)) == stamp,
                                 "engine-file-entry-drift")
-                        if digests is not None and len(digests) < _MAX_HISTORY_FILE_DIGESTS:
+                        if digests is not None and key not in digests:
+                            # A long history must not pin only its first files.
+                            # Eviction can only cause a fresh full content read.
+                            if len(digests) >= _MAX_HISTORY_FILE_DIGESTS:
+                                digests.clear()
                             digests[key] = digest
                     finally:
                         os.close(opened)

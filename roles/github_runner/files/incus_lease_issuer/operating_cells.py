@@ -5532,6 +5532,15 @@ C60_OPERATING_OBSERVER_SUCCESSOR_REUSABLE = "007a1f1697068523c94545952ad62926a1d
 C60_OPERATING_OBSERVER_SUCCESSOR_WORKFLOW = "6dd86ba20a7836ea148b0964140540afb65f7a22cd393d1977586d2a08fe39bf"
 
 
+C60_OPERATING_PRESEAL_MAIN = "c3d1db8a9eac54a13200a8eedfc3132eeec76835"
+C60_OPERATING_PRESEAL_RUN = 50531903449
+C60_OPERATING_PRESEAL_CHECKS = (155922489274, 155932568113, 155933368687, 155933368084)
+C60_OPERATING_PRESEAL_GRAPH = "e3430a543df3a3c2e63ac1d613331eda6aedbae00b8614cc501d569bcf38a4ea"
+C60_OPERATING_PRESEAL_PROOF = "95f093d47d13153df8c933b6da511f1abfa2b72e6285ff7acd65938212fd00db"
+C60_OPERATING_PRESEAL_SUCCESSOR_REUSABLE = "d18721c444ebdbd299bc7bb2514e189c350b6298"
+C60_OPERATING_PRESEAL_SUCCESSOR_WORKFLOW = "64d8eadd5f4d002f6b661e5bafad76ee6ca2f7a1825da29bfc6036f351c759ac"
+
+
 def c60_tiny_failure_native_projection(run, inventory, checks):
     """Prove that Tiny stopped the Main push before Runner01 was assigned."""
     graph = _terminal_native_projection(
@@ -5762,23 +5771,35 @@ def validate_c60_operating_prelease(value):
 
 
 def c60_operating_unsealed_native_projection(run, inventory, checks):
+    return _operating_preseal_graph(run, inventory, checks, C60_OPERATING_UNSEALED_REUSABLE,
+        C60_OPERATING_UNSEALED_GRAPH, C60_OPERATING_UNSEALED_CHECKS, C60_OPERATING_UNSEALED_MAIN,
+        C60_OPERATING_UNSEALED_RUN)
+
+
+def c60_operating_preseal_native_projection(run, inventory, checks):
+    return _operating_preseal_graph(run, inventory, checks, C60_OPERATING_OBSERVER_SUCCESSOR_REUSABLE,
+        C60_OPERATING_PRESEAL_GRAPH, C60_OPERATING_PRESEAL_CHECKS, C60_OPERATING_PRESEAL_MAIN,
+        C60_OPERATING_PRESEAL_RUN)
+
+
+def _operating_preseal_graph(run, inventory, checks, reusable, digest, ids, source, run_id):
     graph = _terminal_native_projection(
-        run, inventory, checks, C60_OPERATING_UNSEALED_REUSABLE,
-        C60_OPERATING_UNSEALED_GRAPH, C60_OPERATING_UNSEALED_CHECKS,
-        C60_OPERATING_UNSEALED_MAIN)
+        run, inventory, checks, reusable,
+        digest, ids,
+        source)
     terminal = graph["run"]
     assigned = {row["id"]: row for row in graph["jobs"]
                 if row["runner_id"] == 78 or row["runner_group_id"] == 8}
     require((terminal["id"], terminal["run_attempt"], terminal["head_sha"], terminal["event"],
              terminal["head_branch"], terminal["status"], terminal["conclusion"])
-            == (C60_OPERATING_UNSEALED_RUN, 1, C60_OPERATING_UNSEALED_MAIN,
+            == (run_id, 1, source,
                 "push", "main", "completed", "failure")
-            and set(assigned) == set(C60_OPERATING_UNSEALED_CHECKS[:2])
+            and set(assigned) == set(ids[:2])
             and all(row["status"] == "completed" for row in graph["jobs"])
             and all((row["runner_id"], row["runner_group_id"], row["conclusion"]) == (78, 8, "failure")
                     for row in assigned.values())
             and all((row["runner_id"], row["runner_group_id"], row["conclusion"]) == (None, None, "skipped")
-                    for row in graph["jobs"] if row["id"] in C60_OPERATING_UNSEALED_CHECKS[2:]),
+                    for row in graph["jobs"] if row["id"] in ids[2:]),
             "continuation-c60-operating-unsealed-native")
     return graph
 
@@ -5792,6 +5813,18 @@ def validate_c60_operating_unsealed_intake(value):
             and ledger.digest(value) == C60_OPERATING_UNSEALED_PROOF
             and ledger.digest(value["native"]) == C60_OPERATING_UNSEALED_GRAPH,
             "continuation-c60-operating-unsealed-evidence")
+    return value
+
+
+def validate_c60_operating_preseal(value):
+    engine_policy._keys(value, {"schema", "state", "native", "previous_operating_observer_sha256",
+                                "previous_bootstrap", "previous_bank", "intake_prefix"})
+    require(type(value["schema"]) is int and value["schema"] == 1
+            and value["state"] == C60_OPERATING_UNSEALED_REASON
+            and value["previous_operating_observer_sha256"] == C60_OPERATING_OBSERVER_PROOF
+            and ledger.digest(value) == C60_OPERATING_PRESEAL_PROOF
+            and ledger.digest(value["native"]) == C60_OPERATING_PRESEAL_GRAPH,
+            "continuation-c60-operating-preseal-evidence")
     return value
 
 
@@ -5890,6 +5923,7 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
     operating_unsealed = operating_prelease and "operating_unsealed_intake" in value
     operating_closed = operating_unsealed and "closed_operating_failure" in value
     operating_observer = operating_closed and "closed_operating_observer" in value
+    preseal = operating_observer and "operating_preseal" in value
     if followup:
         fields.add("failed_delivery")
     if before_intake:
@@ -5932,6 +5966,8 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         fields.add("closed_operating_failure")
     if operating_observer:
         fields.add("closed_operating_observer")
+    if preseal:
+        fields.add("operating_preseal")
     engine_policy._keys(value, fields)
     ref = engine_policy._keys(value["qualification"], {"path", "sha256"})
     engine_policy._path(ref["path"])
@@ -5972,6 +6008,8 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         reason = C60_OPERATING_CLOSED_REASON
     if operating_observer:
         reason = C60_OPERATING_OBSERVER_REASON
+    if preseal:
+        reason = C60_OPERATING_UNSEALED_REASON
     require(type(value["schema"]) is int and value["schema"] == 57
             and value["reason"] == reason
             and ref["sha256"] == FIFTY_SEVENTH_QUALIFICATION,
@@ -6153,6 +6191,14 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         first_parent, previous_run, expected_workflow = (
             C60_OPERATING_HOSTED_REFUSAL_MAIN, C60_OPERATING_HOSTED_REFUSAL_RUN,
             engine_policy._hash(C60_OPERATING_OBSERVER_SUCCESSOR_WORKFLOW))
+    if preseal:
+        pending = engine_policy._keys(value["operating_preseal"], {"path", "sha256"})
+        engine_policy._path(pending["path"])
+        require(pending["sha256"] == C60_OPERATING_PRESEAL_PROOF, "continuation-c60-operating-preseal-proof")
+        expected_reusable = cell_contract._commit(C60_OPERATING_PRESEAL_SUCCESSOR_REUSABLE)
+        first_parent, previous_run, expected_workflow = (
+            C60_OPERATING_PRESEAL_MAIN, C60_OPERATING_PRESEAL_RUN,
+            engine_policy._hash(C60_OPERATING_PRESEAL_SUCCESSOR_WORKFLOW))
     _validate_pinned_operating_successor(
         successor, workflow_sha256, reusable_sha,
         first_parent=first_parent,

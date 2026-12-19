@@ -557,6 +557,35 @@ class RootIncusMutationTests(unittest.TestCase):
         self.addCleanup(acquire.stop)
         return mutation.RootIncusCleanup(self.client, owned, store), store, lease, baseline
 
+    def test_closed_observation_checks_both_owners_and_rejects_drift(self):
+        cleanup, store, lease, _ = self.cleanup_fixture()
+        with self.assertRaisesRegex(Denied, "mutation-closed-lease"):
+            cleanup.closed_absence_snapshot()
+        record = store.read(lease) | {"state": "closed"}
+        with mock.patch.object(store, "read", return_value=record):
+            with self.assertRaisesRegex(Denied, "mutation-certificate-still-present"):
+                cleanup.closed_absence_snapshot()
+            snapshot = replace(cleanup.certificate_inventory(), fingerprints=())
+            for changed in (False, True):
+                second = replace(snapshot, scope_sha256="0" * 64) if changed else snapshot
+                events = []
+                def inventory():
+                    events.append("inventory")
+                    return snapshot if len(events) == 1 else second
+                with (mock.patch.object(cleanup, "certificate_inventory", side_effect=inventory),
+                      mock.patch.object(cleanup, "_observe", side_effect=events.append)):
+                    if changed:
+                        with self.assertRaisesRegex(Denied, "mutation-certificate-inventory-drift"):
+                            cleanup.closed_absence_snapshot()
+                    else:
+                        self.assertEqual(set(cleanup.closed_absence_snapshot()), {"project", "bridge", "profile"})
+                    self.assertEqual(events, ["inventory", "project", "bridge", "profile", "inventory"])
+        with (mock.patch.object(store, "read", side_effect=[record, record | {"state": "retained"}]),
+              mock.patch.object(cleanup, "certificate_inventory", return_value=snapshot),
+              mock.patch.object(cleanup, "_observe", return_value=None)):
+            with self.assertRaisesRegex(Denied, "mutation-closed-record-drift"):
+                cleanup.closed_absence_snapshot()
+
     def test_complete_baseline_before_post_and_original_scope_revoke_without_der(self):
         cleanup, store, lease, baseline = self.cleanup_fixture()
         posts = [index for index, row in enumerate(self.fixture.requests) if row[0:2] == ("POST", "/1.0/certificates")]
