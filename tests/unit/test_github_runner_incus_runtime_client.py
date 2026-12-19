@@ -582,6 +582,48 @@ class RootRuntimeClientTests(unittest.TestCase):
                 self.assertTrue(self.cancel_seen.is_set())
                 self.assertFalse(self.errors)
 
+    def test_operating_interrupt_during_terminal_frame_or_eof_cancels_once(self):
+        self.mode = "operating-heartbeat-terminal-race"
+        self.operating_case = "failure"
+        receive_bytes = socket.socket.recv
+        for point in ("partial", "timeout", "eof"):
+            with self.subTest(point=point):
+                self.heartbeat_seen.clear()
+                self.cancel_seen.clear()
+                self.requests.clear()
+                ready = interrupted = False
+
+                def receive_part(sock, size, *args):
+                    nonlocal ready, interrupted
+                    if threading.current_thread() is not threading.main_thread():
+                        return receive_bytes(sock, size, *args)
+                    if ready and not interrupted and (size == 1 if point == "eof" else size > 4):
+                        part = receive_bytes(sock, 1, *args)
+                        self.assertEqual(part, b"" if point == "eof" else b"{")
+                        interrupted = True
+                        signal.raise_signal(signal.SIGTERM)
+                        signal.raise_signal(signal.SIGINT)
+                        if point == "timeout":
+                            raise socket.timeout()
+                        return part
+                    data = receive_bytes(sock, size, *args)
+                    if b"operating-ready" in data:
+                        ready = True
+                    return data
+
+                with (
+                    mock.patch.dict(os.environ, {"GITHUB_SHA": "e" * 40}),
+                    mock.patch.object(socket.socket, "recv", receive_part),
+                    mock.patch.object(client, "_publish_operating") as publish,
+                    self.assertRaises(client.ClientUnknown),
+                ):
+                    client.run_operating("failure")
+                self.assertTrue(interrupted)
+                self.assertEqual([row[0]["operation"] for row in self.requests], ["run", "heartbeat", "cancel"])
+                self.assertTrue(self.cancel_seen.is_set())
+                publish.assert_not_called()
+                self.assertFalse(self.errors)
+
     def test_denied_operating_heartbeat_uses_elapsed_time_for_terminal_wait(self):
         self.mode = "operating-heartbeat-terminal-race"
         self.operating_case = "failure"

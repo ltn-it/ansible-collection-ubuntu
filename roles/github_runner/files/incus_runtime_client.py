@@ -1223,15 +1223,28 @@ def run_operating(case):
         lease, deadline, authorization = reply["lease_id"], reply["expires_at"], reply["authorization_expires_at"]
         next_heartbeat = _heartbeat_at(selector, authorization)
         ready_uuid, cancelled = None, False
+
+        def cancel_once():
+            nonlocal cancelled
+            if cancelled:
+                return
+            # A lost cancel reply cannot authorize a second request.
+            cancelled = True
+            try:
+                operation(selector, "cancel", lease)
+            except ClientDenied:
+                if terminal_deadline is not None:
+                    raise ClientUnknown("operating-terminal-unknown") from None
+                raise
+
         def requested(_kind, _frame):
             interrupted[0] = True
         for number in (signal.SIGINT, signal.SIGTERM):
             previous[number] = signal.signal(number, requested)
         while True:
             require(time.time() < deadline + 1800)
-            if interrupted[0] and not cancelled:
-                operation(selector, "cancel", lease)
-                cancelled = True
+            if interrupted[0]:
+                cancel_once()
             if (terminal_deadline is None and not cancelled
                     and not (ready_uuid is not None and case == "expiry-controller-loss")
                     and time.time() >= next_heartbeat
@@ -1271,17 +1284,21 @@ def run_operating(case):
                 ready_uuid = frame["instance_uuid"]
                 if case == "broker-cancel" and not cancelled:
                     require(terminal_deadline is None)
-                    operation(selector, "cancel", lease)
-                    cancelled = True
+                    cancel_once()
                 continue
             require(ready_uuid is not None and not interrupted[0] and set(frame) == {"schema", "type", "operation", "lease_id", "receipt"}
                     and type(frame["schema"]) is int and frame["schema"] == 2 and frame["type"] == "operating-terminal"
                     and frame["operation"] == "run" and frame["lease_id"] == lease and connection[0].recv(1) == b"")
             _stable(connection)
             receipt = _operating_receipt(frame["receipt"], case, retained=False, lease=lease, uuid=ready_uuid)
+            require(not interrupted[0])
             return _publish_operating(receipt, case, retained=False)
-    except ClientDenied:
+    except (ValueError, OSError):
         if terminal_deadline is not None:
+            # The signal can arrive while reading the frame or waiting for EOF.
+            # Finish or fail that bounded read before opening a cancel channel.
+            if interrupted[0]:
+                cancel_once()
             raise ClientUnknown("operating-terminal-unknown") from None
         raise
     finally:
