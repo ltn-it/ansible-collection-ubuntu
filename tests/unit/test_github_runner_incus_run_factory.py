@@ -507,12 +507,18 @@ class RootBootstrapTests(unittest.TestCase):
                 token, "synthetic-job-token", purpose="observer", observer_request=("observe-operating", original),
                 observer_expires_at=frame["expires_at"])
 
+        state = self.store_path / "state.json"
+        original_digest = hashlib.sha256(state.read_bytes()).digest()
+        abandoned, remote = socket.socketpair()
+        with abandoned, remote:
+            unused = issue(abandoned, lease)
+        self.assertEqual(hashlib.sha256(state.read_bytes()).digest(), original_digest)
         second, peer = socket.socketpair()
         with second, peer:
             offer = issue(self.server)
             closure = issue(second, lease)
             self.assertNotEqual(offer["nonce"], closure["nonce"])
-            self.assertNotEqual(issue(second, lease)["nonce"], closure["nonce"])
+            self.assertNotEqual(unused["nonce"], closure["nonce"])
             self.native.claims["aud"] = offer["audience"]
             original_token = self.native.token()
             authorize(self.server, offer, original_token, None)
@@ -524,6 +530,7 @@ class RootBootstrapTests(unittest.TestCase):
                     authorize(sock, closure, token, target)
             proof = authorize(second, closure, fresh_token, lease)
             factory.require_bootstrap_native(proof, second, proof.policy, fresh_token, "synthetic-job-token")
+        self.assertEqual(hashlib.sha256(state.read_bytes()).digest(), original_digest)
 
     def test_configuration_requires_distinct_nonce_for_exact_snapshot(self):
         snapshot = "a" * 64

@@ -14,6 +14,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import secrets
 import threading
 import time
 import weakref
@@ -112,6 +113,7 @@ class _BoundSuccessor:
 
 
 _PROOFS = weakref.WeakSet()
+_OBSERVER_CHALLENGES = weakref.WeakKeyDictionary()
 _GUARD = threading.Lock()
 
 
@@ -332,9 +334,9 @@ def _operating_observer_scope(connected, bootstrap, selector, observer_request):
             type(lease_id) is str and ledger.ID.fullmatch(lease_id)), "bootstrap-observer-scope")
     admission._socket(connected)
     stamp = os.fstat(connected.fileno())
-    return ledger._runtime_scope("bootstrap-operating-observer", ledger.digest(bootstrap.value["cells"][selector]),
-        ledger.digest({"bootstrap": bootstrap.sha256, "selector": selector, "operation": operation,
-                       "closure_lease_id": lease_id, "socket": [stamp.st_dev, stamp.st_ino]}))
+    return ledger.digest({"bootstrap": bootstrap.sha256, "selector": selector, "operation": operation,
+                          "cell": ledger.digest(bootstrap.value["cells"][selector]), "closure_lease_id": lease_id,
+                          "socket": [stamp.st_dev, stamp.st_ino], "pid": os.getpid(), "thread": threading.get_ident()})
 
 
 def challenge_bootstrap(connected, bootstrap, selector, *, snapshot_receipt_sha256=None, observer_request=None):
@@ -342,12 +344,19 @@ def challenge_bootstrap(connected, bootstrap, selector, *, snapshot_receipt_sha2
     _controls(bootstrap)
     require(type(selector) is str and selector in bootstrap.value["cells"], "bootstrap-selector")
     worker = _worker(connected, bootstrap)
+    ttl = bootstrap.value["runtime"]["authentication_timeout_seconds"]
+    if observer_request is not None:
+        # A split observer never transfers authority across connections.
+        # Hold its challenge only for the lifetime of this socket. No
+        # abandoned observer can add a row to the shared custody ledger.
+        require(snapshot_receipt_sha256 is None, "bootstrap-observer-scope")
+        scope = _operating_observer_scope(connected, bootstrap, selector, observer_request)
+        nonce, issued = secrets.token_hex(32), int(time.time())
+        with _GUARD:
+            require(connected not in _OBSERVER_CHALLENGES, "bootstrap-observer-already-issued")
+            _OBSERVER_CHALLENGES[connected] = (scope, worker, nonce, issued, issued + ttl)
+        return {"nonce": nonce, "audience": ledger.AUDIENCE + nonce, "expires_at": issued + ttl}
     with ledger.Ledger(bootstrap.value["ledger_path"], clock=time.time) as store:
-        ttl = bootstrap.value["runtime"]["authentication_timeout_seconds"]
-        if observer_request is not None:
-            require(snapshot_receipt_sha256 is None, "bootstrap-observer-scope")
-            scope = _operating_observer_scope(connected, bootstrap, selector, observer_request)
-            return store.runtime_challenge(worker, ttl=ttl, **scope)
         if snapshot_receipt_sha256 is None:
             return store.challenge(worker, ttl=ttl)
         scope = _configuration_scope(bootstrap, selector, snapshot_receipt_sha256)
@@ -362,6 +371,11 @@ def _challenge(selection, nonce, worker, snapshot_receipt_sha256=None, *, connec
     if observer_request is not None:
         require(observer and scope is None, "bootstrap-observer-scope")
         scope = _operating_observer_scope(connected, selection.bootstrap, selection.selector, observer_request)
+        with _GUARD:
+            entry = _OBSERVER_CHALLENGES.get(connected)
+        require(entry is not None and entry[:3] == (scope, worker, nonce), "bootstrap-challenge")
+        return {"nonce": nonce, "scope": scope, "worker": asdict(worker),
+                "issued_at": entry[3], "expires_at": entry[4]}
 
     def read_challenge():
         with ledger.Ledger(selection.ledger_path, clock=time.time) as store:
