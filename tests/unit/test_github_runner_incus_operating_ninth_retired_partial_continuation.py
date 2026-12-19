@@ -524,7 +524,7 @@ class NinthNativeDispatchTests(unittest.TestCase):
                     finish = mock.Mock(side_effect=finish_worker)
                     discard = mock.Mock()
                     for obj, name, value in [
-                        (factory.admission, "_secret", lambda _: None), (factory, "_controls", lambda _: "controls"),
+                        (factory.admission, "_secret", lambda _: None), (factory, "_controls", lambda _, *, observer_until=None: "controls"),
                         (factory.collector, "begin_worker_acquisition", begin),
                         (factory.collector, "finish_worker_acquisition", finish),
                         (factory.collector, "discard_worker_acquisition", discard),
