@@ -22,6 +22,19 @@ from incus_lease_issuer.identity import Denied
 
 
 class GuardTests(unittest.TestCase):
+    def test_completed_observer_handoff_exits_cleanly_without_final_receipt(self):
+        anchor = ({"schema": 2, "bootstrap_path": "/private/bootstrap", "bootstrap_sha256": "5" * 64},
+                  object(), object())
+        with (mock.patch.object(entry.os, "geteuid", return_value=0),
+              mock.patch.object(entry, "_single_thread"),
+              mock.patch.object(entry.socket_entry, "_connected_stdin") as connected,
+              mock.patch.object(entry, "_anchor", return_value=anchor),
+              mock.patch.object(runtime_rpc.BootstrapRuntimeRPC, "handle",
+                                return_value={"type": "observer-pending"}) as handle):
+            self.assertEqual(entry.serve_inherited(), 0)
+            handle.assert_called_once_with(connected.return_value)
+            connected.return_value.close.assert_called_once()
+
     def test_no_argv_environment_or_policy_parameter(self):
         with self.assertRaises(TypeError):
             entry.serve_inherited("/job/config")

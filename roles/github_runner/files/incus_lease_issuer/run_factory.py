@@ -14,6 +14,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import secrets
 import threading
 import time
 import weakref
@@ -76,6 +77,7 @@ class BootstrapNativeProof:
     expires_monotonic: float
     job_started_at: int
     snapshot_receipt_sha256: str | None = None
+    observer_request: tuple | None = None
 
 
 @dataclass(frozen=True)
@@ -111,6 +113,7 @@ class _BoundSuccessor:
 
 
 _PROOFS = weakref.WeakSet()
+_OBSERVER_CHALLENGES = weakref.WeakKeyDictionary()
 _GUARD = threading.Lock()
 
 
@@ -118,7 +121,7 @@ def _root():
     require(os.geteuid() == 0, "run-factory-root-required")
 
 
-def load_bootstrap(path, expected_sha256, *, heartbeat=False):
+def load_bootstrap(path, expected_sha256, *, heartbeat=False, observer_until=None):
     from . import startup_retirement
 
     _root()
@@ -215,7 +218,9 @@ def load_bootstrap(path, expected_sha256, *, heartbeat=False):
             suffix = "Final quality / " + matrix["profile"] + " / " + matrix["scenario"] + " / " + matrix["target"]
         observer = template["native_observer_job_name"]
         require(observer == suffix or observer.endswith(" / " + suffix), "bootstrap-observer-name")
-    wait = ledger._ShortLockWait() if heartbeat else None
+    # Only the read-only policy acquisition may retry. A watchdog collision
+    # never restarts the challenge, identity verification or a ledger write.
+    wait = ledger._ShortLockWait() if heartbeat or observer_until is not None else None
     while True:
         try:
             with ledger.Ledger(value["ledger_path"], clock=time.time) as store:
@@ -226,18 +231,24 @@ def load_bootstrap(path, expected_sha256, *, heartbeat=False):
                         require(store.read_policy(policy_sha256) == policy, "bootstrap-custody-policy-archive")
             break
         except Denied as error:
-            if wait is None or not wait.retry(error):
+            if wait is None:
+                raise
+            if observer_until is not None:
+                if wait.deadline is None:
+                    wait.deadline = min(observer_until, time.monotonic() + wait.seconds)
+            if not wait.retry(error):
                 raise
     _continuation_receipt(value)
     return RootBootstrapPolicy(path, expected_sha256, raw, collected, stamp)
 
 
-def derive_selection(bootstrap, selector, caller_sha_locator, *, purpose="execution"):
+def derive_selection(bootstrap, selector, caller_sha_locator, *, purpose="execution", observer_until=None):
     from .startup_retirement import G06_NO_WAIT_POLICY_FIELD, POST_ENGINE_POLICY_FIELD
 
     _root()
     require(type(bootstrap) is RootBootstrapPolicy
-            and load_bootstrap(bootstrap.path, bootstrap.sha256) == bootstrap, "bootstrap-trusted-policy")
+            and load_bootstrap(bootstrap.path, bootstrap.sha256, observer_until=observer_until) == bootstrap,
+            "bootstrap-trusted-policy")
     require(type(caller_sha_locator) is str and re.fullmatch("[0-9a-f]{40}", caller_sha_locator)
             and purpose in {"execution", "observer"}, "bootstrap-selection")
     value = bootstrap.value
@@ -265,8 +276,9 @@ def _worker(connected, bootstrap):
 
 
 @identity._diagnostic_step("native-controls")
-def _controls(bootstrap):
-    require(load_bootstrap(bootstrap.path, bootstrap.sha256) == bootstrap, "bootstrap-policy-changed")
+def _controls(bootstrap, *, observer_until=None):
+    require(load_bootstrap(bootstrap.path, bootstrap.sha256, observer_until=observer_until) == bootstrap,
+            "bootstrap-policy-changed")
     controls = {"bootstrap_sha256": bootstrap.sha256, "stamp": list(bootstrap.file_stamp),
         "collector": {key: asdict(value) for key, value in collector._controls(bootstrap.collector).items()}}
     qualified = _continuation_receipt(bootstrap.value)
@@ -302,7 +314,7 @@ def _controls(bootstrap):
         for field in ("closed_vm", "closed_renewal", "closed_heartbeat", "successful_heavy", "closed_acceptance",
                       "closed_acceptance_renewal", "closed_acceptance_pre_engine", "closed_acceptance_capture",
                       "closed_acceptance_upload", "closed_acceptance_observer", "successful_acceptance",
-                      "closed_operating_failure"):
+                      "closed_operating_failure", "closed_operating_observer"):
             if field in qualified[0]:
                 closed, closed_stamp = _c60_closed_vm_receipt(qualified[0], field)
                 controls["operating_continuation"].update({f"{field}_sha256": ledger.digest(closed),
@@ -316,24 +328,54 @@ def _configuration_scope(bootstrap, selector, snapshot_receipt_sha256):
                                  ledger.digest({"bootstrap": bootstrap.sha256, "snapshot": snapshot}))
 
 
-def challenge_bootstrap(connected, bootstrap, selector, *, snapshot_receipt_sha256=None):
+def _operating_observer_scope(connected, bootstrap, selector, observer_request):
+    operation, lease_id = observer_request
+    require(operation == "observe-operating" and (lease_id is None or
+            type(lease_id) is str and ledger.ID.fullmatch(lease_id)), "bootstrap-observer-scope")
+    admission._socket(connected)
+    stamp = os.fstat(connected.fileno())
+    return ledger.digest({"bootstrap": bootstrap.sha256, "selector": selector, "operation": operation,
+                          "cell": ledger.digest(bootstrap.value["cells"][selector]), "closure_lease_id": lease_id,
+                          "socket": [stamp.st_dev, stamp.st_ino], "pid": os.getpid(), "thread": threading.get_ident()})
+
+
+def challenge_bootstrap(connected, bootstrap, selector, *, snapshot_receipt_sha256=None, observer_request=None):
     _root()
     _controls(bootstrap)
     require(type(selector) is str and selector in bootstrap.value["cells"], "bootstrap-selector")
     worker = _worker(connected, bootstrap)
+    ttl = bootstrap.value["runtime"]["authentication_timeout_seconds"]
+    if observer_request is not None:
+        # A split observer never transfers authority across connections.
+        # Hold its challenge only for the lifetime of this socket. No
+        # abandoned observer can add a row to the shared custody ledger.
+        require(snapshot_receipt_sha256 is None, "bootstrap-observer-scope")
+        scope = _operating_observer_scope(connected, bootstrap, selector, observer_request)
+        nonce, issued = secrets.token_hex(32), int(time.time())
+        with _GUARD:
+            require(connected not in _OBSERVER_CHALLENGES, "bootstrap-observer-already-issued")
+            _OBSERVER_CHALLENGES[connected] = (scope, worker, nonce, issued, issued + ttl)
+        return {"nonce": nonce, "audience": ledger.AUDIENCE + nonce, "expires_at": issued + ttl}
     with ledger.Ledger(bootstrap.value["ledger_path"], clock=time.time) as store:
-        ttl = bootstrap.value["runtime"]["authentication_timeout_seconds"]
         if snapshot_receipt_sha256 is None:
             return store.challenge(worker, ttl=ttl)
         scope = _configuration_scope(bootstrap, selector, snapshot_receipt_sha256)
         return store.runtime_challenge(worker, ttl=ttl, **scope)
 
 
-def _challenge(selection, nonce, worker, snapshot_receipt_sha256=None):
+def _challenge(selection, nonce, worker, snapshot_receipt_sha256=None, *, connected=None, observer_request=None):
     require(type(nonce) is str and ledger.HEX.fullmatch(nonce), "bootstrap-nonce")
     scope = None if snapshot_receipt_sha256 is None else _configuration_scope(
         selection.bootstrap, selection.selector, snapshot_receipt_sha256)
     observer = selection.purpose == "observer"
+    if observer_request is not None:
+        require(observer and scope is None, "bootstrap-observer-scope")
+        scope = _operating_observer_scope(connected, selection.bootstrap, selection.selector, observer_request)
+        with _GUARD:
+            entry = _OBSERVER_CHALLENGES.get(connected)
+        require(entry is not None and entry[:3] == (scope, worker, nonce), "bootstrap-challenge")
+        return {"nonce": nonce, "scope": scope, "worker": asdict(worker),
+                "issued_at": entry[3], "expires_at": entry[4]}
 
     def read_challenge():
         with ledger.Ledger(selection.ledger_path, clock=time.time) as store:
@@ -379,7 +421,7 @@ def _continuation_receipt(value):
         for field in ("closed_vm", "closed_renewal", "closed_heartbeat", "successful_heavy", "closed_acceptance",
                       "closed_acceptance_renewal", "closed_acceptance_pre_engine", "closed_acceptance_capture",
                       "closed_acceptance_upload", "closed_acceptance_observer", "successful_acceptance",
-                      "closed_operating_failure"):
+                      "closed_operating_failure", "closed_operating_observer"):
             if field in descriptor:
                 _c60_closed_vm_receipt(descriptor, field)
         if "unsealed_intake" in descriptor:
@@ -571,6 +613,8 @@ def _c60_closed_vm_receipt(descriptor, field="closed_vm"):
         return operating_cells.validate_c60_acceptance_final_observer(value), stamp
     if field == "closed_acceptance_pre_engine":
         return operating_cells.validate_c60_closed_acceptance_pre_engine(value), stamp
+    if field == "closed_operating_observer":
+        return operating_cells.validate_c60_operating_observer(value), stamp
     if field == "closed_operating_failure":
         return operating_cells.validate_c60_operating_closed_failure(value), stamp
     return operating_cells.validate_c60_closed_vm(
@@ -727,8 +771,10 @@ def _fifty_seventh_retired_catalogues(descriptor, receipt):
         intake = extended["native_intake_catalogue"]
         require(entry["name"] not in intake, "continuation-c60-operating-unsealed-entry-replay")
         intake[entry["name"]] = entry["inventory_sha256"]
-    if "closed_operating_failure" in descriptor:
-        closed, _ = _c60_closed_vm_receipt(descriptor, "closed_operating_failure")
+    for field in ("closed_operating_failure", "closed_operating_observer"):
+        if field not in descriptor:
+            continue
+        closed, _ = _c60_closed_vm_receipt(descriptor, field)
         for kind, role in (("native_intake_catalogue", "intake"), ("native_run_configuration_catalogue", "configuration")):
             entry = closed["retirement"]["entries"][role]
             require(entry["name"] not in extended[kind], "continuation-c60-operating-closed-entry-replay")
@@ -1367,10 +1413,16 @@ def _continuation_origin_observations(bootstrap, qualified):
                 reason="continuation-c60-operating-unsealed")
         # The newest withdrawal owns the retained common host gate. Each
         # older lease still has its original archive and absence verified.
+        if "closed_operating_observer" in descriptor:
+            closed, _ = _c60_closed_vm_receipt(descriptor, "closed_operating_observer")
+            current_successor = _revalidate_closed_vm(
+                closed["retirement"], receipt, bootstrap.value["ledger_path"], raw_successor,
+                native_cleanup=True, latest_closed=closed,
+            )
         if "closed_operating_failure" in descriptor:
             closed, _ = _c60_closed_vm_receipt(descriptor, "closed_operating_failure")
             current_successor = _revalidate_closed_vm(
-                closed["retirement"], receipt, bootstrap.value["ledger_path"], raw_successor,
+                closed["retirement"], receipt, bootstrap.value["ledger_path"], current_successor or raw_successor,
                 native_cleanup=True, latest_closed=closed,
             )
         if "successful_acceptance" in descriptor:
@@ -1790,7 +1842,18 @@ def _revalidate_closed_vm(retirement, previous, successor_bank, successor, *,
     constants = operating_cells
     execution_succeeded = successful or final_observer_failed or successful_acceptance
     operating_failure = latest_closed is not None and "previous_operating_unsealed_intake_sha256" in latest_closed
-    if operating_failure:
+    operating_observer = latest_closed is not None and "previous_operating_closed_failure_sha256" in latest_closed
+    if operating_observer:
+        operating_cells.validate_c60_operating_observer(latest_closed)
+        require(native_cleanup and previous["schema"] == 57 and retirement == latest_closed["retirement"],
+                "continuation-c60-operating-observer-history")
+        generation, reusable = 57, constants.C60_OPERATING_CLOSED_SUCCESSOR_REUSABLE
+        bootstrap_sha = constants.C60_OPERATING_OBSERVER_BOOTSTRAP
+        source, run_id, job = (constants.C60_OPERATING_OBSERVER_MAIN, constants.C60_OPERATING_OBSERVER_RUN,
+                               constants.C60_OPERATING_OBSERVER_CHECKS[0])
+        lease_id, native_terminal_sha = latest_closed["lease_id"], latest_closed["native_terminal_sha256"]
+        archive_sha = latest_closed["private_archive"]["sha256"]
+    elif operating_failure:
         operating_cells.validate_c60_operating_closed_failure(latest_closed)
         require(native_cleanup and previous["schema"] == 57 and retirement == latest_closed["retirement"],
                 "continuation-c60-operating-closed-history")
@@ -1972,7 +2035,7 @@ def _revalidate_closed_vm(retirement, previous, successor_bank, successor, *,
                                                          revalidating=True)
     registry = policy_registry.load_registry(configuration.registry_path, configuration.registry_sha256)
     selector = sealed["invocation"]["selector"]
-    if operating_failure:
+    if operating_failure or operating_observer:
         require(selector == operating_cells.selector("failure"), "continuation-c60-operating-closed-selector")
     config, _, _ = preparation._config(configuration.preparation_config_path, configuration.preparation_config_sha256)
     closure = None
@@ -1995,7 +2058,7 @@ def _revalidate_closed_vm(retirement, previous, successor_bank, successor, *,
         record = store.read(lease_id)
         terminal = record["native_terminal"]
         require(ledger.digest(record) == retirement["closed_record_sha256"] and record["state"] == "closed"
-                and terminal["conclusion"] == ("success" if execution_succeeded else "failure"),
+                and terminal["conclusion"] == ("success" if execution_succeeded or operating_observer else "failure"),
                 "continuation-closed-vm-record")
         if final_observer_failed:
             from . import operating_custody
@@ -2032,7 +2095,7 @@ def _revalidate_closed_vm(retirement, previous, successor_bank, successor, *,
         else:
             require(record["owned_instance"]["uuid"] == record["custody"]["instance_uuid"],
                     "continuation-closed-vm-record")
-            if operating_failure:
+            if operating_failure or operating_observer:
                 require(record["owned_instance"]["uuid"] == latest_closed["instance_uuid"],
                         "continuation-c60-operating-closed-uuid")
         if closure is None:
@@ -4895,6 +4958,10 @@ def _continuation_native_histories(get, descriptor, receipt, *, allow_resume=Non
             closed, _ = _c60_closed_vm_receipt(descriptor, "closed_operating_failure")
             families.append((_continuation_c60_operating_closed_native, {}, closed["native"],
                              "continuation-c60-operating-closed-native-drift"))
+        if "closed_operating_observer" in descriptor:
+            closed, _ = _c60_closed_vm_receipt(descriptor, "closed_operating_observer")
+            families.append((_continuation_c60_operating_observer_native, {}, closed["native"],
+                             "continuation-c60-operating-observer-native-drift"))
     retry_lock = threading.Lock()
     retry_workers = {}
     retry_total = 0
@@ -4939,10 +5006,10 @@ def _continuation_native_histories(get, descriptor, receipt, *, allow_resume=Non
 @identity._diagnostic_step("native-current")
 def _native(connected, selected, nonce, token, api_token, *, check_origin=True, check_host_resources=True,
             history_resume_until=None, assignment_retry_until=None,
-            maps_retry_until=None, finish_maps_retry_until=None):
+            maps_retry_until=None, finish_maps_retry_until=None, observer_until=None):
     admission._secret(token); admission._secret(api_token)
     resumed = False
-    controls = _controls(selected.bootstrap)
+    controls = _controls(selected.bootstrap, observer_until=observer_until)
     admission._socket(connected)
     if maps_retry_until is None and finish_maps_retry_until is None:
         worker, acquisition = collector.begin_worker_acquisition(connected, selected.bootstrap.collector)
@@ -5041,7 +5108,7 @@ def _native(connected, selected, nonce, token, api_token, *, check_origin=True, 
             operating_cells.validate_initial_main(get("/git/commits/" + who.caller_sha), who.caller_sha)
         admission._socket(connected)
         require(collector.finish_worker_acquisition(acquisition, connected, selected.bootstrap.collector) == worker
-                and _controls(selected.bootstrap) == controls,
+                and _controls(selected.bootstrap, observer_until=observer_until) == controls,
                 "bootstrap-native-drift")
         if resumed:
             require(runtime_entry._anchor()[0] == {
@@ -5057,7 +5124,7 @@ def _native(connected, selected, nonce, token, api_token, *, check_origin=True, 
 @identity._diagnostic_step("bootstrap-initial-native")
 def verify_bootstrap_native(connected, bootstrap, selector, nonce, token, api_token, *,
                             purpose="execution", snapshot_receipt_sha256=None, split_intake=False,
-                            private_execution_locator=False):
+                            private_execution_locator=False, observer_expires_at=None, observer_request=None):
     _root()
     try:
         require((snapshot_receipt_sha256 is None and not split_intake) or purpose == "execution",
@@ -5070,9 +5137,15 @@ def verify_bootstrap_native(connected, bootstrap, selector, nonce, token, api_to
         pieces = token.split(".")
         require(len(pieces) == 3, "bootstrap-token-shape")
         claims = identity.decode_json(identity.unbase(pieces[1]))
-        selected = derive_selection(bootstrap, selector, claims.get("sha"), purpose=purpose)
+        observer_until = None
+        if observer_expires_at is not None:
+            require(purpose == "observer" and type(observer_expires_at) is int, "bootstrap-configuration-purpose")
+            observer_until = time.monotonic() + (observer_expires_at - time.time())
+        selected = derive_selection(bootstrap, selector, claims.get("sha"), purpose=purpose,
+                                    observer_until=observer_until)
         before = _worker(connected, bootstrap)
-        challenge = _challenge(selected, nonce, before, snapshot_receipt_sha256)
+        challenge = _challenge(selected, nonce, before, snapshot_receipt_sha256,
+                               connected=connected, observer_request=observer_request)
         require(challenge["issued_at"] <= int(time.time()) < challenge["expires_at"], "bootstrap-challenge-expired")
         # Split intake checks the full host at its effect boundaries. The C39
         # observer also starts with private reads, then checks the full host
@@ -5081,13 +5154,13 @@ def verify_bootstrap_native(connected, bootstrap, selector, nonce, token, api_to
         private_observation = purpose == "observer" and continuation.get("schema") in {39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57}
         worker, who, controls, started = _native(connected, selected, nonce, token, api_token,
             check_host_resources=not (split_intake or private_observation or private_execution_locator),
-            history_resume_until=challenge["expires_at"])
+            history_resume_until=challenge["expires_at"], observer_until=observer_until)
         require(worker == before, "bootstrap-native-drift")
         remaining = min(600, who.valid_until - int(time.time()) - 31)
         require(remaining > 0, "bootstrap-native-expired")
         proof = BootstrapNativeProof(worker, who, nonce, selected, controls, ledger.digest(challenge), weakref.ref(connected),
             connected.fileno(), os.getpid(), threading.get_ident(), time.monotonic() + remaining, started,
-            snapshot_receipt_sha256)
+            snapshot_receipt_sha256, observer_request)
         with _GUARD: _PROOFS.add(proof)
         return proof
     except Exception as error:
@@ -5125,7 +5198,8 @@ def _require_bound_bootstrap_proof(proof, connected, selected):
             and proof.connected() is connected and proof.fd == connected.fileno()
             and proof.policy == selected and time.monotonic() < proof.expires_monotonic,
             "bootstrap-native-proof")
-    require(ledger.digest(_challenge(selected, proof.nonce, proof.worker, proof.snapshot_receipt_sha256))
+    require(ledger.digest(_challenge(selected, proof.nonce, proof.worker, proof.snapshot_receipt_sha256,
+                                     connected=connected, observer_request=proof.observer_request))
             == proof.challenge_sha256, "bootstrap-challenge-drift")
 
 
@@ -5165,7 +5239,8 @@ def _require_bootstrap_native(proof, connected, selected, token, api_token, *, c
             check_origin=False, check_host_resources=check_host_resources,
             assignment_retry_until=assignment_retry_until,
             maps_retry_until=proof.expires_monotonic if resample_maps else None,
-            finish_maps_retry_until=proof.expires_monotonic if resample_finish_maps else None)
+            finish_maps_retry_until=proof.expires_monotonic if resample_finish_maps else None,
+            observer_until=proof.expires_monotonic if selected.purpose == "observer" else None)
         require((worker, who, controls, started) == (proof.worker, proof.identity, proof.controls_sha256, proof.job_started_at),
                 "bootstrap-native-drift")
         return worker, who, _bootstrap_remaining(proof)
@@ -5454,14 +5529,16 @@ def _find_existing_configuration(bootstrap, selector, observer_proof, *, purpose
     try:
         require(type(observer_proof) is BootstrapNativeProof, "run-config-observer")
         with _GUARD: require(observer_proof in _PROOFS, "run-config-observer")
-        selected = derive_selection(bootstrap, selector, observer_proof.identity.caller_sha, purpose=purpose)
+        observer_until = observer_proof.expires_monotonic if purpose == "observer" else None
+        selected = derive_selection(bootstrap, selector, observer_proof.identity.caller_sha, purpose=purpose,
+                                    observer_until=observer_until)
         require(observer_proof.policy == selected and observer_proof.pid == os.getpid()
                 and observer_proof.thread == threading.get_ident() and time.monotonic() < observer_proof.expires_monotonic
                 and observer_proof.identity.valid_until > int(time.time()) + 31, "run-config-observer")
         connected = observer_proof.connected()
         require(connected is not None and connected.fileno() == observer_proof.fd
                 and _worker(connected, bootstrap) == observer_proof.worker
-                and _controls(bootstrap) == observer_proof.controls_sha256, "run-config-observer")
+                and _controls(bootstrap, observer_until=observer_until) == observer_proof.controls_sha256, "run-config-observer")
         root = installation._open_directory(ROOT); run_intake._directory_identity(root)
         found = []
         who = observer_proof.identity
@@ -6721,3 +6798,9 @@ def _continuation_c60_operating_closed_native(get):
     return _terminal_family(get, operating_cells.C60_OPERATING_CLOSED_RUN,
                             operating_cells.C60_OPERATING_CLOSED_CHECKS,
                             operating_cells.c60_operating_closed_native_projection)
+
+
+def _continuation_c60_operating_observer_native(get):
+    return _terminal_family(get, operating_cells.C60_OPERATING_OBSERVER_RUN,
+                            operating_cells.C60_OPERATING_OBSERVER_CHECKS,
+                            operating_cells.c60_operating_observer_native_projection)

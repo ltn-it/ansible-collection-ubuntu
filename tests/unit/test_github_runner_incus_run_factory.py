@@ -487,6 +487,51 @@ class RootBootstrapTests(unittest.TestCase):
                                       finish_maps_retry_until=proof.expires_monotonic)
         self.assertEqual((worker, who), (proof.worker, proof.identity))
 
+    def test_operating_closure_requires_its_own_socket_and_token(self):
+        self.native.job["name"] = self.value["cells"][self.selector]["native_observer_job_name"]
+        self.native.claims["check_run_id"] = "735"
+        self.native.job.update(id=906, check_run_url=identity.API + "/repos/" + crypto.REPOSITORY + "/check-runs/735")
+        rpc = factory.runtime_rpc.BootstrapRuntimeRPC(str(self.path), self.bootstrap.sha256)
+        lease = "1" * 32
+
+        def issue(sock, original=None):
+            with (mock.patch.object(factory.runtime_rpc, "_write") as send,
+                  mock.patch.object(factory.runtime_rpc, "_authentication", side_effect=EOFError),
+                  self.assertRaises(EOFError)):
+                rpc._observe(sock, self.bootstrap, self.selector, "observe-operating",
+                             allow_closure_handoff=original is None, closure_lease_id=original)
+            return send.call_args.args[1]
+
+        def authorize(sock, frame, token, original):
+            return factory.verify_bootstrap_native(sock, self.bootstrap, self.selector, frame["nonce"],
+                token, "synthetic-job-token", purpose="observer", observer_request=("observe-operating", original),
+                observer_expires_at=frame["expires_at"])
+
+        state = self.store_path / "state.json"
+        original_digest = hashlib.sha256(state.read_bytes()).digest()
+        abandoned, remote = socket.socketpair()
+        with abandoned, remote:
+            unused = issue(abandoned, lease)
+        self.assertEqual(hashlib.sha256(state.read_bytes()).digest(), original_digest)
+        second, peer = socket.socketpair()
+        with second, peer:
+            offer = issue(self.server)
+            closure = issue(second, lease)
+            self.assertNotEqual(offer["nonce"], closure["nonce"])
+            self.assertNotEqual(unused["nonce"], closure["nonce"])
+            self.native.claims["aud"] = offer["audience"]
+            original_token = self.native.token()
+            authorize(self.server, offer, original_token, None)
+            self.native.claims["aud"] = closure["audience"]
+            fresh_token = self.native.token()
+            for sock, token, target in ((second, original_token, lease), (self.server, fresh_token, lease),
+                                        (second, fresh_token, None), (second, fresh_token, "2" * 32)):
+                with self.assertRaisesRegex(Denied, "^bootstrap-native-denied$"):
+                    authorize(sock, closure, token, target)
+            proof = authorize(second, closure, fresh_token, lease)
+            factory.require_bootstrap_native(proof, second, proof.policy, fresh_token, "synthetic-job-token")
+        self.assertEqual(hashlib.sha256(state.read_bytes()).digest(), original_digest)
+
     def test_configuration_requires_distinct_nonce_for_exact_snapshot(self):
         snapshot = "a" * 64
         stage = factory.challenge_bootstrap(self.server, self.bootstrap, self.selector)
@@ -1009,9 +1054,33 @@ class RootConfigurationTests(unittest.TestCase):
         challenge = factory.challenge_bootstrap(self.helper.server, self.bootstrap, self.selector)
         self.helper.native.claims["aud"] = challenge["audience"]
         token = self.helper.native.token()
-        observer = factory.verify_bootstrap_native(self.helper.server, self.bootstrap, self.selector,
-            challenge["nonce"], token, "synthetic-job-token", purpose="observer")
-        factory.require_bootstrap_native(observer, self.helper.server, observer.policy, token, "synthetic-job-token")
+        # Race each read-only bootstrap reload with the watchdog after
+        # issuance. Release the real lock only after a failed acquisition.
+        flock = fcntl.flock
+        collisions = []
+        load = factory.load_bootstrap
+        with (self.helper.store_path / "lock").open("rb") as lock:
+            def collide(*args, **kwargs):
+                flock(lock, fcntl.LOCK_EX)
+                return load(*args, **kwargs)
+
+            def release_on_busy(fd, flags):
+                try:
+                    return flock(fd, flags)
+                except BlockingIOError:
+                    self.assertEqual(os.fstat(fd).st_ino, os.fstat(lock.fileno()).st_ino)
+                    flock(lock, fcntl.LOCK_UN)
+                    collisions.append(True)
+                    raise
+
+            with mock.patch.object(factory, "load_bootstrap", side_effect=collide), \
+                    mock.patch.object(fcntl, "flock", side_effect=release_on_busy):
+                observer = factory.verify_bootstrap_native(self.helper.server, self.bootstrap, self.selector,
+                    challenge["nonce"], token, "synthetic-job-token", purpose="observer",
+                    observer_expires_at=challenge["expires_at"])
+                factory.require_bootstrap_native(observer, self.helper.server, observer.policy, token, "synthetic-job-token")
+                self.assertEqual(factory.find_existing_configuration(self.bootstrap, self.selector, observer), result)
+            self.assertGreaterEqual(len(collisions), 7)
         self.assertEqual(factory.find_existing_configuration(self.bootstrap, self.selector, observer), result)
         with mock.patch.object(factory, "_native", wraps=factory._native) as native:
             _, current, _ = factory.require_bootstrap_observer_reader(

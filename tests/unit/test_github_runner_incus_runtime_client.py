@@ -689,8 +689,39 @@ class RootRuntimeClientTests(unittest.TestCase):
                 mock.patch.object(client.select, "select", side_effect=wait_for_native_result),
             ):
                 result = client.observe_operating(case)
-            auth.assert_called_once_with(selector, "observe-operating")
+            auth.assert_called_once_with(selector, "observe-operating", closure_handoff=True)
         self.assertEqual(json.loads(Path(result["operating_receipt"]).read_bytes()), receipt)
+
+    def test_operating_observer_handoff_rejects_replay_and_another_lease(self):
+        selector = "operating-failure"
+        pending = {"schema": 2, "type": "observer-pending", "operation": "observe-operating",
+                   "cell": selector, "lease_id": LEASE}
+        closed = {**pending, "type": "operating-receipt", "receipt": {"lease_id": LEASE, "state": "closed"}}
+        del closed["lease_id"]
+        retained = closed | {"receipt": {"lease_id": LEASE, "state": "retained"}}
+        for response in (pending, closed | {"receipt": {"lease_id": "d" * 32}}, retained, closed):
+            with ExitStack() as stack:
+                pairs = [socket.socketpair(), socket.socketpair()]
+                channels = []
+                for (receiver, sender), result in zip(pairs, (pending, response)):
+                    stack.enter_context(receiver)
+                    stack.enter_context(sender)
+                    sender.sendall(frame(result))
+                    sender.shutdown(socket.SHUT_WR)
+                    channels.append((receiver, None, os.open(self.root, os.O_RDONLY | os.O_DIRECTORY), None, None))
+                auth = stack.enter_context(mock.patch.object(client, "_authenticate", side_effect=channels))
+                stack.enter_context(mock.patch.object(client, "_stable"))
+                publish = stack.enter_context(mock.patch.object(client, "_publish_operating"))
+                if response == closed:
+                    client.observe_operating("failure")
+                    publish.assert_called_once_with(closed["receipt"], "failure", retained=True)
+                else:
+                    with self.assertRaises(client.ClientDenied):
+                        client.observe_operating("failure")
+                    publish.assert_not_called()
+                self.assertEqual(auth.call_args_list, [
+                    mock.call(selector, "observe-operating", closure_handoff=True),
+                    mock.call(selector, "observe-operating", closure_lease_id=LEASE)])
 
     def test_check_is_local_only_no_oidc_authentication_or_lease(self):
         result = client.check()

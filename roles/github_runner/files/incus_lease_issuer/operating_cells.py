@@ -5518,6 +5518,14 @@ C60_OPERATING_CLOSED_BOOTSTRAP = "ccd73217964b893cc8511d9f1f7dc89ec7ad51a005a9ad
 C60_OPERATING_CLOSED_REASON = "terminal-operating-push-with-closed-failure"
 C60_OPERATING_CLOSED_SUCCESSOR_REUSABLE = "fd446b6b893bbde54d414df9920c5bca5d86c67c"
 C60_OPERATING_CLOSED_SUCCESSOR_WORKFLOW = "9aa0153ca43e010fa7347918ab60a16f46a221291b4acaf5b9448d6a409ebb82"
+C60_OPERATING_OBSERVER_MAIN = "764d912d07374f9f1bf6e57cceb72b62459c5f02"
+C60_OPERATING_OBSERVER_RUN = 50489308097
+C60_OPERATING_OBSERVER_CHECKS = (155790372047, 155800692229, 155802258999, 155802259807)
+C60_OPERATING_OBSERVER_GRAPH = "c72263f7984a318dc2a3ce919b139dc3a48b976a19be364129e092eec26d0cf0"
+C60_OPERATING_OBSERVER_PROOF = "41eba212a3e315076cdebded54d4bf2a4112f2b2a7b36c29968d56b700ba8757"
+C60_OPERATING_OBSERVER_BOOTSTRAP = "1f21c8be767493bccdddf7e80783f96bc117ab400aef8c54066214052f662f27"
+C60_OPERATING_OBSERVER_REASON = "terminal-operating-push-with-failed-observer"
+C60_OPERATING_OBSERVER_SUCCESSOR_WORKFLOW = "2a8d8227bde597f1c61dfdbbbcf7b8c2180514304a27dad94ddbf4a7ab920de0"
 
 
 def c60_tiny_failure_native_projection(run, inventory, checks):
@@ -5811,6 +5819,37 @@ def validate_c60_operating_closed_failure(value):
     return value
 
 
+def c60_operating_observer_native_projection(run, inventory, checks):
+    graph = _terminal_native_projection(
+        run, inventory, checks, C60_OPERATING_CLOSED_SUCCESSOR_REUSABLE,
+        C60_OPERATING_OBSERVER_GRAPH, C60_OPERATING_OBSERVER_CHECKS, C60_OPERATING_OBSERVER_MAIN)
+    terminal = graph["run"]
+    jobs = {row["id"]: row for row in graph["jobs"]}
+    require((terminal["id"], terminal["run_attempt"], terminal["head_sha"], terminal["event"],
+             terminal["head_branch"], terminal["status"], terminal["conclusion"])
+            == (C60_OPERATING_OBSERVER_RUN, 1, C60_OPERATING_OBSERVER_MAIN, "push", "main", "completed", "failure")
+            and {key for key, row in jobs.items() if row["runner_id"] == 78 or row["runner_group_id"] == 8}
+            == set(C60_OPERATING_OBSERVER_CHECKS[:2])
+            and [jobs[key]["conclusion"] for key in C60_OPERATING_OBSERVER_CHECKS]
+            == ["success", "failure", "skipped", "skipped"]
+            and all(row["status"] == "completed" for row in jobs.values()),
+            "continuation-c60-operating-observer-native")
+    return graph
+
+
+def validate_c60_operating_observer(value):
+    engine_policy._keys(value, {"schema", "state", "native", "previous_operating_closed_failure_sha256",
+        "retirement", "catalogues", "private_archive", "lease_id", "native_terminal_sha256",
+        "instance_uuid", "host_ifindex"})
+    require(type(value["schema"]) is int and value["schema"] == 1
+            and value["state"] == C60_OPERATING_OBSERVER_REASON
+            and value["previous_operating_closed_failure_sha256"] == C60_OPERATING_CLOSED_PROOF
+            and ledger.digest(value) == C60_OPERATING_OBSERVER_PROOF
+            and ledger.digest(value["native"]) == C60_OPERATING_OBSERVER_GRAPH,
+            "continuation-c60-operating-observer-evidence")
+    return value
+
+
 def fifty_seventh_native_projection(run, inventory, checks):
     return _terminal_native_projection(
         run, inventory, checks, FIFTY_SEVENTH_REUSABLE,
@@ -5846,6 +5885,7 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
     operating_prelease = operating_skipped and "operating_prelease" in value
     operating_unsealed = operating_prelease and "operating_unsealed_intake" in value
     operating_closed = operating_unsealed and "closed_operating_failure" in value
+    operating_observer = operating_closed and "closed_operating_observer" in value
     if followup:
         fields.add("failed_delivery")
     if before_intake:
@@ -5886,6 +5926,8 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         fields.add("operating_unsealed_intake")
     if operating_closed:
         fields.add("closed_operating_failure")
+    if operating_observer:
+        fields.add("closed_operating_observer")
     engine_policy._keys(value, fields)
     ref = engine_policy._keys(value["qualification"], {"path", "sha256"})
     engine_policy._path(ref["path"])
@@ -5924,6 +5966,8 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         reason = C60_OPERATING_UNSEALED_REASON
     if operating_closed:
         reason = C60_OPERATING_CLOSED_REASON
+    if operating_observer:
+        reason = C60_OPERATING_OBSERVER_REASON
     require(type(value["schema"]) is int and value["schema"] == 57
             and value["reason"] == reason
             and ref["sha256"] == FIFTY_SEVENTH_QUALIFICATION,
@@ -6097,6 +6141,13 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         first_parent, previous_run, expected_workflow = (
             C60_OPERATING_CLOSED_MAIN, C60_OPERATING_CLOSED_RUN,
             engine_policy._hash(C60_OPERATING_CLOSED_SUCCESSOR_WORKFLOW))
+    if operating_observer:
+        observer = engine_policy._keys(value["closed_operating_observer"], {"path", "sha256"})
+        engine_policy._path(observer["path"])
+        require(observer["sha256"] == C60_OPERATING_OBSERVER_PROOF, "continuation-c60-operating-observer-proof")
+        first_parent, previous_run, expected_workflow = (
+            C60_OPERATING_OBSERVER_MAIN, C60_OPERATING_OBSERVER_RUN,
+            engine_policy._hash(C60_OPERATING_OBSERVER_SUCCESSOR_WORKFLOW))
     _validate_pinned_operating_successor(
         successor, workflow_sha256, reusable_sha,
         first_parent=first_parent,

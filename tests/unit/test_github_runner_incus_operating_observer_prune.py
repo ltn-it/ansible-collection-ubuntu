@@ -31,7 +31,7 @@ class RootOperatingObserverPruneTests(unittest.TestCase):
         self.sleeps = 0
         self.replies = []
 
-    def observe(self, after_sleep=None, remaining=120):
+    def observe(self, after_sleep=None, remaining=120, *, offer=False):
         io = self.graph.io
         record = self.graph.store.read(self.graph.lease)
         who = record["identity"]
@@ -64,18 +64,29 @@ class RootOperatingObserverPruneTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(runtime_rpc.time, "monotonic", side_effect=lambda: self.now))
             stack.enter_context(mock.patch.object(runtime_rpc.time, "sleep", side_effect=sleep))
             broker = runtime_rpc.BootstrapRuntimeRPC("synthetic-locator", "a"*64)
-            return broker._observe(object(), bootstrap, graph_fixtures.ready_fixtures.SELECTOR, "observe-operating")
+            return broker._observe(object(), bootstrap, graph_fixtures.ready_fixtures.SELECTOR, "observe-operating",
+                                   allow_closure_handoff=offer)
 
     def test_retained_waits_for_real_verified_empty_graph_then_returns_same_receipt(self):
         before = deepcopy(self.graph.store.read(self.graph.lease)["custody"])
         self.assertTrue(list(self.graph.graph.iterdir()))
-        result = self.observe(lambda count: self.graph.run_prune() if count == 2 else None)
+        result = self.observe(lambda count: self.graph.run_prune() if count == 2 else None, offer=True)
         self.assertEqual(self.sleeps, 2)
         self.assertEqual(result["type"], "operating-receipt")
         self.assertEqual(result["receipt"]["state"], "retained")
         self.assertEqual(self.graph.store.read(self.graph.lease)["custody"], before)
         self.assertEqual(list(self.graph.graph.iterdir()), [])
         self.assertNotIn("capacity", result)
+
+    def test_operating_offer_keeps_the_post_bind_prune_window(self):
+        def slow_origin(_):
+            self.now += 119
+            return original(_)
+
+        original = runtime_rpc.RuntimeRPC._check
+        with mock.patch.object(runtime_rpc.RuntimeRPC, "_check", slow_origin):
+            result = self.observe(lambda n: self.graph.run_prune() if n == 2 else None, offer=True)
+        self.assertEqual(result["receipt"]["state"], "retained")
 
     def test_verified_producer_holding_original_lock_waits_then_same_session_receipt(self):
         held = self.graph.session()
