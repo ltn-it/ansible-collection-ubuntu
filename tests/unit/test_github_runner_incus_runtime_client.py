@@ -11,6 +11,7 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import stat
 import struct
@@ -215,6 +216,7 @@ class RootRuntimeClientTests(unittest.TestCase):
         self.addCleanup(self.listener.close)
         self.stop = threading.Event()
         self.heartbeat_seen = threading.Event()
+        self.cancel_seen = threading.Event()
         self.requests, self.errors, self.connections = [], [], []
         self.mode, self.payload = "normal", evidence()
         self.renewal_lead = None
@@ -313,7 +315,8 @@ class RootRuntimeClientTests(unittest.TestCase):
                 connected.sendall(frame({"schema": 2, "type": "failure", "operation": operation, "disposition": "denied-before-intent"}))
                 return
             heartbeat_mode = self.mode.removeprefix("operating-")
-            late_heartbeat = heartbeat_mode in {"heartbeat-terminal-race", "heartbeat-lost-run", "heartbeat-unknown-race"}
+            late_heartbeat = heartbeat_mode in {"heartbeat-terminal-race", "heartbeat-lost-run", "heartbeat-unknown-race",
+                                               "heartbeat-interrupted"}
             if operation == "heartbeat" and late_heartbeat:
                 disposition = "unknown-hold" if heartbeat_mode == "heartbeat-unknown-race" else "denied-before-intent"
                 connected.sendall(frame({"schema": 2, "type": "failure", "operation": operation, "disposition": disposition}))
@@ -323,6 +326,8 @@ class RootRuntimeClientTests(unittest.TestCase):
                 connected.sendall(frame({"schema": 2, "type": "result", "operation": operation, "lease_id": LEASE,
                     "state": "running", "expires_at": self.deadline if self.mode == "heartbeat" else int(time.time()) + 300,
                     "authorization_expires_at": int(time.time()) + 120, "receipt_sha256": "d" * 64}))
+                if operation == "cancel":
+                    self.cancel_seen.set()
                 self.heartbeat_seen.set()
                 return
             if operation == "run":
@@ -333,6 +338,9 @@ class RootRuntimeClientTests(unittest.TestCase):
                 if self.mode == "heartbeat" or late_heartbeat:
                     self.assertTrue(self.heartbeat_seen.wait(5))
                 if heartbeat_mode == "heartbeat-lost-run":
+                    return
+                if heartbeat_mode == "heartbeat-interrupted":
+                    self.cancel_seen.wait(3)
                     return
             if self.mode.startswith("operating") and operation == "run":
                 case = self.operating_case
@@ -536,6 +544,43 @@ class RootRuntimeClientTests(unittest.TestCase):
                     client.run_operating("failure")
                 self.assertEqual([row[0]["operation"] for row in self.requests], ["run", "heartbeat"])
         self.assertFalse(self.errors)
+
+    def test_denied_operating_heartbeat_honors_interrupt_once(self):
+        self.mode = "operating-heartbeat-interrupted"
+        self.operating_case = "failure"
+        original_operation, original_select = client.operation, client.select.select
+        for number in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(number=number):
+                self.heartbeat_seen.clear()
+                self.cancel_seen.clear()
+                self.requests.clear()
+                denied = False
+
+                def operation(*args):
+                    nonlocal denied
+                    try:
+                        return original_operation(*args)
+                    except client._BeforeIntent:
+                        denied = True
+                        raise
+
+                def interrupt(readers, writers, errors, timeout):
+                    nonlocal denied
+                    if denied and timeout > 0:
+                        denied = False
+                        signal.raise_signal(number)
+                        signal.raise_signal(number)
+                    return original_select(readers, writers, errors, timeout)
+
+                with (
+                    mock.patch.object(client, "operation", side_effect=operation),
+                    mock.patch.object(client.select, "select", side_effect=interrupt),
+                    self.assertRaises(client.ClientUnknown),
+                ):
+                    client.run_operating("failure")
+                self.assertEqual([row[0]["operation"] for row in self.requests], ["run", "heartbeat", "cancel"])
+                self.assertTrue(self.cancel_seen.is_set())
+                self.assertFalse(self.errors)
 
     def test_denied_operating_heartbeat_uses_elapsed_time_for_terminal_wait(self):
         self.mode = "operating-heartbeat-terminal-race"

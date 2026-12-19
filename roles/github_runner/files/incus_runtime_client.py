@@ -1229,7 +1229,7 @@ def run_operating(case):
             previous[number] = signal.signal(number, requested)
         while True:
             require(time.time() < deadline + 1800)
-            if interrupted[0] and not cancelled and terminal_deadline is None:
+            if interrupted[0] and not cancelled:
                 operation(selector, "cancel", lease)
                 cancelled = True
             if (terminal_deadline is None and not cancelled
@@ -1240,13 +1240,21 @@ def run_operating(case):
                     renewed = operation(selector, "heartbeat", lease)
                 except _BeforeIntent:
                     # The engine may have completed while Root checked the
-                    # renewal. Read only the original connection from here.
+                    # renewal. Stop renewing but still honor cancellation.
                     terminal_deadline = time.monotonic() + RUN_TERMINAL_AFTER_DENIED_HEARTBEAT_SECONDS
                 else:
                     require(renewed["expires_at"] == deadline and renewed["authorization_expires_at"] > time.time())
                     authorization = renewed["authorization_expires_at"]
                     next_heartbeat = _heartbeat_at(selector, authorization)
             if terminal_deadline is not None:
+                remaining = min(terminal_deadline - time.monotonic(), deadline + 1800 - time.time())
+                require(remaining > 0)
+                if interrupted[0] and not cancelled:
+                    continue
+                if not select.select([connection[0]], [], [], min(1.0, remaining))[0]:
+                    continue
+                if interrupted[0] and not cancelled:
+                    continue
                 remaining = min(terminal_deadline - time.monotonic(), deadline + 1800 - time.time())
                 require(remaining > 0)
                 frame = _authenticated_reply(connection[0], idle_seconds=remaining)
