@@ -898,7 +898,7 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
             with self.assertRaisesRegex(Denied, "continuation-c60-operating-skipped-evidence"):
                 pins.validate_c60_operating_skipped(proof | change)
 
-    def _assert_acceptance_native_graph(self, proof, check_ids, projection, fetch, *, reusable=None):
+    def _assert_acceptance_native_graph(self, proof, check_ids, projection, fetch, *, reusable=None, check_drift=False):
         graph = proof["native"]
         if reusable is None:
             reusable = operating_cells.FIFTY_SEVENTH_SUCCESSOR_REUSABLE
@@ -913,6 +913,14 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
         checks = [jobs[job_id] | {"app": {"id": 15368, "slug": "github-actions"}}
                   for job_id in check_ids]
         self.assertEqual(projection(run, inventory, checks), graph)
+        if check_drift:
+            for change in ({"conclusion": "success"}, {"runner_id": 79}):
+                altered = [row | change if row["id"] == check_ids[1] else row for row in inventory["jobs"]]
+                with self.assertRaises(Denied):
+                    projection(run, inventory | {"jobs": altered}, [row | change if row["id"] == check_ids[1]
+                                                                   else row for row in checks])
+            with self.assertRaises(Denied):
+                projection(run, {"jobs": graph["jobs"][:-1], "total_count": len(graph["jobs"]) - 1}, checks)
         prefix = f"/actions/runs/{run['id']}"
         get = mock.Mock(side_effect=[run, inventory, *checks, inventory])
         self.assertEqual(fetch(get), graph)
@@ -921,6 +929,18 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
             *(mock.call(f"/check-runs/{job}") for job in check_ids),
             mock.call(prefix + "/attempts/1/jobs?per_page=100&page=1"),
         ])
+
+    def test_operating_observer_uses_original_terminal_graph(self):
+        pins = operating_cells
+        raw = (Path(__file__).with_name("fixtures") / "g06-c60-operating-observer-native.json").read_bytes()
+        graph = json.loads(raw)
+        self.assertEqual(ledger.digest(graph), pins.C60_OPERATING_OBSERVER_GRAPH)
+        self.assertEqual(graph["run"]["id"], 50489308097)
+        self._assert_acceptance_native_graph(
+            {"native": graph}, pins.C60_OPERATING_OBSERVER_CHECKS, pins.c60_operating_observer_native_projection,
+            run_factory._continuation_c60_operating_observer_native, reusable=pins.C60_OPERATING_CLOSED_SUCCESSOR_REUSABLE,
+            check_drift=True,
+        )
 
     def test_operating_budget_followup_preserves_failed_checks_and_unsealed_configuration(self):
         pins = operating_cells

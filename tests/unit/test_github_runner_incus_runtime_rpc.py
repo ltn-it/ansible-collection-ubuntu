@@ -230,9 +230,12 @@ class RootRuntimeTests(unittest.TestCase):
             done = {**record, "state": "closed", "native_terminal": {"conclusion": "success"}}
             read_store.side_effect = lambda _: done
             final_native.reset_mock()
-            with (mock.patch.object(self.store, "bind_native_terminal") as bind,
-                  mock.patch.object(runtime_rpc, "_operating_closed_receipt",
-                                    return_value={"state": "closed", "lease_id": self.lease}) as receipt):
+            with ExitStack() as operating:
+                bind = operating.enter_context(mock.patch.object(self.store, "bind_native_terminal"))
+                policy = operating.enter_context(mock.patch.object(
+                    self.store, "read_policy", return_value={"retention_seconds": 0}))
+                receipt = operating.enter_context(mock.patch.object(
+                    runtime_rpc, "_operating_closed_receipt", return_value={"state": "closed", "lease_id": self.lease}))
                 pending = rpc._observe(object(), bootstrap, "approved", "observe-operating",
                                        allow_closure_handoff=True)
                 self.assertEqual(pending, {"schema": 2, "type": "observer-pending",
@@ -240,6 +243,12 @@ class RootRuntimeTests(unittest.TestCase):
                 locate.assert_called_with(bootstrap, "approved", proof, closure_read_only=False)
                 final_native.assert_not_called()
                 receipt.assert_not_called()
+                old = SimpleNamespace(value=bootstrap.value | {"operating_continuation": {"schema": 56}})
+                for source, seconds in ((old, 0), (bootstrap, 14400)):
+                    policy.return_value = {"retention_seconds": seconds}
+                    with self.assertRaisesRegex(identity.Denied, "runtime-observer-closure-binding"):
+                        rpc._observe(object(), source, "approved", "observe-operating", closure_lease_id=self.lease)
+                policy.return_value = {"retention_seconds": 0}
                 for change in ({"native_terminal": {"conclusion": "failure"}}, {"native_terminal": {}}):
                     read_store.side_effect = lambda _: done | change
                     with self.assertRaises(identity.Denied):
@@ -252,8 +261,14 @@ class RootRuntimeTests(unittest.TestCase):
                 with self.assertRaises(identity.Denied):
                     rpc._observe(object(), bootstrap, "approved", "observe-operating", closure_lease_id=self.lease)
                 final_native.side_effect = None
-                finished = rpc._observe(object(), bootstrap, "approved", "observe-operating",
-                                        closure_lease_id=self.lease)
+                message = {"schema": 2, "cell": "approved", "operation": "observe-operating",
+                           "closure_lease_id": self.lease}
+                operating.enter_context(mock.patch.object(runtime_rpc.admission, "_socket"))
+                operating.enter_context(mock.patch.object(runtime_rpc, "_read", return_value=message))
+                load = operating.enter_context(mock.patch.object(
+                    run_factory, "load_bootstrap", side_effect=[identity.Denied("ledger-busy"), bootstrap]))
+                finished = rpc.handle(object())
+                self.assertEqual(load.call_count, 2)
                 self.assertEqual(finished["type"], "operating-receipt")
                 self.assertEqual(final_native.call_count, 2)
                 locate.assert_called_with(bootstrap, "approved", proof, closure_read_only=True)

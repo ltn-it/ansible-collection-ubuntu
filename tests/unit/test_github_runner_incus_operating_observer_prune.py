@@ -31,7 +31,7 @@ class RootOperatingObserverPruneTests(unittest.TestCase):
         self.sleeps = 0
         self.replies = []
 
-    def observe(self, after_sleep=None, remaining=120):
+    def observe(self, after_sleep=None, remaining=120, *, offer=False):
         io = self.graph.io
         record = self.graph.store.read(self.graph.lease)
         who = record["identity"]
@@ -64,12 +64,13 @@ class RootOperatingObserverPruneTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(runtime_rpc.time, "monotonic", side_effect=lambda: self.now))
             stack.enter_context(mock.patch.object(runtime_rpc.time, "sleep", side_effect=sleep))
             broker = runtime_rpc.BootstrapRuntimeRPC("synthetic-locator", "a"*64)
-            return broker._observe(object(), bootstrap, graph_fixtures.ready_fixtures.SELECTOR, "observe-operating")
+            return broker._observe(object(), bootstrap, graph_fixtures.ready_fixtures.SELECTOR, "observe-operating",
+                                   allow_closure_handoff=offer)
 
     def test_retained_waits_for_real_verified_empty_graph_then_returns_same_receipt(self):
         before = deepcopy(self.graph.store.read(self.graph.lease)["custody"])
         self.assertTrue(list(self.graph.graph.iterdir()))
-        result = self.observe(lambda count: self.graph.run_prune() if count == 2 else None)
+        result = self.observe(lambda count: self.graph.run_prune() if count == 2 else None, offer=True)
         self.assertEqual(self.sleeps, 2)
         self.assertEqual(result["type"], "operating-receipt")
         self.assertEqual(result["receipt"]["state"], "retained")

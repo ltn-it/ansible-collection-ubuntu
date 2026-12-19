@@ -870,7 +870,8 @@ class BootstrapRuntimeRPC:
             os.close(directory)
 
     @identity._diagnostic_step("observer")
-    def _observe(self, connected, bootstrap, selector, operation, *, allow_closure_handoff=False, closure_lease_id=None):
+    def _observe(self, connected, bootstrap, selector, operation, *, allow_closure_handoff=False,
+                 closure_lease_id=None, challenge_deadline=None):
         from . import operating_custody, run_factory
         # Both split observers can race the watchdog while it closes the
         # original ledger. Retry only pre-effect lock contention.
@@ -880,7 +881,7 @@ class BootstrapRuntimeRPC:
             # after it was stored or sent, and keep the original nonce TTL.
             challenge = _wait_for_observer_ledger(
                 lambda: run_factory.challenge_bootstrap(connected, bootstrap, selector),
-                time.monotonic() + IO_SECONDS,
+                time.monotonic() + IO_SECONDS if challenge_deadline is None else challenge_deadline,
             )
         else:
             challenge = run_factory.challenge_bootstrap(connected, bootstrap, selector)
@@ -952,9 +953,12 @@ class BootstrapRuntimeRPC:
                     # pending frame is not a receipt. The second socket must
                     # find the same successful execution on its own and check
                     # the closed record and the full host before replying.
-                    require(record.get("native_terminal", {}).get("conclusion") == "success",
-                            "runtime-observer-closure-binding")
-                    if allow_closure_handoff and continuation.get("schema") == 57:
+                    eligible = (continuation.get("schema") == 57
+                                and record.get("native_terminal", {}).get("conclusion") == "success"
+                                and read_ledger(lambda: store.read_policy(record["policy_sha256"]))["retention_seconds"] == 0)
+                    if closure_lease_id is not None:
+                        require(eligible, "runtime-observer-closure-binding")
+                    elif eligible:
                         require_reader(proof, connected, proof.policy, request["token"], request["api_token"])
                         del request["token"], request["api_token"]
                         outcome = {"schema": 2, "type": "observer-pending", "operation": operation,
@@ -1048,14 +1052,24 @@ class BootstrapRuntimeRPC:
             if heartbeat:
                 require(type(message["configuration"]) is str and ledger.HEX.fullmatch(message["configuration"]),
                         "runtime-bootstrap-configuration")
-            bootstrap = run_factory.load_bootstrap(self._bootstrap_path, self._bootstrap_sha256, heartbeat=heartbeat)
+            challenge_deadline = None
+            if operation == "observe-operating" and (closure_handoff or closure_after_handoff):
+                # The read-only bootstrap also opens the custody ledger. Share
+                # one lock wait budget with the subsequent nonce issuance.
+                challenge_deadline = time.monotonic() + IO_SECONDS
+                bootstrap = _wait_for_observer_ledger(
+                    lambda: run_factory.load_bootstrap(self._bootstrap_path, self._bootstrap_sha256, heartbeat=False),
+                    challenge_deadline,
+                )
+            else:
+                bootstrap = run_factory.load_bootstrap(self._bootstrap_path, self._bootstrap_sha256, heartbeat=heartbeat)
             if self._check_anchor is not None:
                 self._check_anchor()
             if operation in OBSERVER_OPERATIONS:
                 require("configuration" not in message, "runtime-observer-no-admission-locator")
                 staging = True  # Native terminal readback may be durably recorded.
                 return self._observe(connected, bootstrap, selector, operation, allow_closure_handoff=closure_handoff,
-                                     closure_lease_id=message.get("closure_lease_id"))
+                                     closure_lease_id=message.get("closure_lease_id"), challenge_deadline=challenge_deadline)
             if "configuration" in message:
                 from . import startup_retirement
 
