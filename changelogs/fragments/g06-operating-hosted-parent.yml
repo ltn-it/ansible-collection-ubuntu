@@ -1,0 +1,3 @@
+---
+bugfixes:
+  - Bind the next operating run to the rejected push and preserve evidence from the last closed VM.
