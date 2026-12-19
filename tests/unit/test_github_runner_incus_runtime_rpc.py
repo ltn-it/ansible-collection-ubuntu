@@ -225,6 +225,42 @@ class RootRuntimeTests(unittest.TestCase):
                 bind.assert_not_called()
             signer.issue_final_receipt.assert_called_once()
 
+            # A successful operating execution has no quality upload. Two
+            # independent origin scans in one token exceeded its lifetime.
+            done = {**record, "state": "closed", "native_terminal": {"conclusion": "success"}}
+            read_store.side_effect = lambda _: done
+            final_native.reset_mock()
+            with (mock.patch.object(self.store, "bind_native_terminal") as bind,
+                  mock.patch.object(runtime_rpc, "_operating_closed_receipt",
+                                    return_value={"state": "closed", "lease_id": self.lease}) as receipt):
+                pending = rpc._observe(object(), bootstrap, "approved", "observe-operating",
+                                       allow_closure_handoff=True)
+                self.assertEqual(pending, {"schema": 2, "type": "observer-pending",
+                    "operation": "observe-operating", "cell": "approved", "lease_id": self.lease})
+                locate.assert_called_with(bootstrap, "approved", proof, closure_read_only=False)
+                final_native.assert_not_called()
+                receipt.assert_not_called()
+                for change in ({"native_terminal": {"conclusion": "failure"}}, {"native_terminal": {}}):
+                    read_store.side_effect = lambda _: done | change
+                    with self.assertRaises(identity.Denied):
+                        rpc._observe(object(), bootstrap, "approved", "observe-operating", closure_lease_id=self.lease)
+                read_store.side_effect = lambda _: done
+                with self.assertRaises(identity.Denied):
+                    rpc._observe(object(), bootstrap, "approved", "observe-operating", closure_lease_id="a" * 32)
+                receipt.assert_not_called()
+                final_native.side_effect = identity.Denied("bootstrap-native-expired")
+                with self.assertRaises(identity.Denied):
+                    rpc._observe(object(), bootstrap, "approved", "observe-operating", closure_lease_id=self.lease)
+                final_native.side_effect = None
+                finished = rpc._observe(object(), bootstrap, "approved", "observe-operating",
+                                        closure_lease_id=self.lease)
+                self.assertEqual(finished["type"], "operating-receipt")
+                self.assertEqual(final_native.call_count, 2)
+                locate.assert_called_with(bootstrap, "approved", proof, closure_read_only=True)
+                bind.assert_not_called()
+            read_store.side_effect = lambda _: {**done, "upload_verification": {"state": "verified"},
+                                                "upload_transport": {"state": "verified"}}
+
             def read_closed(store, lease_id):
                 return {**read_backend(store, lease_id), "state": "closed",
                         "native_terminal": {"conclusion": "success"}, "upload_verification": {"state": "verified"},

@@ -1076,6 +1076,25 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
                 with self.assertRaises(Denied):
                     pins.validate_continuation_descriptor(invalid, workflow, reusable)
 
+        workflow = pins.C60_OPERATING_OBSERVER_SUCCESSOR_WORKFLOW
+        reusable = pins.C60_OPERATING_CLOSED_SUCCESSOR_REUSABLE
+        current = next_successor | {"first_parent": pins.C60_OPERATING_OBSERVER_MAIN,
+            "run_id": pins.C60_OPERATING_OBSERVER_RUN + 1,
+            "source_workflow_sha256": workflow, "reusable_sha": reusable}
+        observer = closed | {"reason": pins.C60_OPERATING_OBSERVER_REASON, "successor": current,
+            "closed_operating_observer": {"path": "/previous/closed-operating-observer.json",
+                                          "sha256": pins.C60_OPERATING_OBSERVER_PROOF}}
+        pins.validate_continuation_descriptor(observer, workflow, reusable)
+        for invalid in (
+            {key: value for key, value in observer.items() if key != "closed_operating_failure"},
+            observer | {"closed_operating_observer": closed["closed_operating_failure"]},
+            observer | {"successor": current | {"run_id": pins.C60_OPERATING_OBSERVER_RUN}},
+            observer | {"successor": current | {"first_parent": pins.C60_OPERATING_CLOSED_MAIN}},
+            observer | {"successor": current | {"run_attempt": 2}},
+        ):
+            with self.assertRaises(Denied):
+                pins.validate_continuation_descriptor(invalid, workflow, reusable)
+
     @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0 and Path("/run/proof").is_dir(),
                          "isolated Root filesystem required")
     def test_operating_budget_followup_rejects_a_byte_identical_replacement_of_the_bank_state(self):
@@ -1612,6 +1631,17 @@ class Schema57QualificationTests(unittest.TestCase):
             with mock.patch.object(pins, "C60_OPERATING_CLOSED_GRAPH", ledger.digest(closed["native"])):
                 self._closed_failure(closed, operating=True)
 
+            with tempfile.TemporaryDirectory(dir="/run/proof") as separate:
+                observer = deepcopy(closed)
+                del observer["previous_operating_unsealed_intake_sha256"]
+                observer.update(state=pins.C60_OPERATING_OBSERVER_REASON,
+                                previous_operating_closed_failure_sha256=pins.C60_OPERATING_CLOSED_PROOF,
+                                native={"run_id": pins.C60_OPERATING_OBSERVER_RUN},
+                                private_archive={"path": separate})
+                observer["retirement"]["original_bootstrap"]["sha256"] = pins.C60_OPERATING_OBSERVER_BOOTSTRAP
+                with mock.patch.object(pins, "C60_OPERATING_OBSERVER_GRAPH", ledger.digest(observer["native"])):
+                    self._closed_failure(observer, operating=True)
+
     def _closed_failure(self, closed, *, operating):
         retirement = closed["retirement"]
         bank = retirement["original_bank"]
@@ -1623,7 +1653,14 @@ class Schema57QualificationTests(unittest.TestCase):
         job = operating_cells.C60_CLOSED_CHECKS[0]
         reusable = operating_cells.FIFTY_SEVENTH_SUCCESSOR_REUSABLE
         selector = "heavy/keycloak-heavy/ubuntu-24.04"
-        if operating:
+        observer = "previous_operating_closed_failure_sha256" in closed
+        if observer:
+            source = operating_cells.C60_OPERATING_OBSERVER_MAIN
+            run = operating_cells.C60_OPERATING_OBSERVER_RUN
+            job = operating_cells.C60_OPERATING_OBSERVER_CHECKS[0]
+            reusable = operating_cells.C60_OPERATING_CLOSED_SUCCESSOR_REUSABLE
+            selector = operating_cells.selector("failure")
+        elif operating:
             source = operating_cells.C60_OPERATING_CLOSED_MAIN
             run = operating_cells.C60_OPERATING_CLOSED_RUN
             job = operating_cells.C60_OPERATING_CLOSED_CHECKS[0]
@@ -1636,6 +1673,8 @@ class Schema57QualificationTests(unittest.TestCase):
                               value={"ledger_path": bank["path"]})
         terminal = {"run_id": run, "job_id": job, "check_run_id": job, "source_sha": source,
                     "controller_sha": reusable, "run_attempt": 1, "conclusion": "failure"}
+        if observer:
+            terminal["conclusion"] = "success"
         authorization = {"token_id_sha256": "a" * 64}
         baseline = {"baseline_sha256": "b" * 64, "policy_sha256": "c" * 64, "nft_table_handle": 111}
         deadline = 100
@@ -1750,7 +1789,8 @@ class Schema57QualificationTests(unittest.TestCase):
                 )
                 with ExitStack() as stack:
                     if operating:
-                        stack.enter_context(mock.patch.object(operating_cells, "C60_OPERATING_CLOSED_PROOF", fixed_proof))
+                        pin = "C60_OPERATING_OBSERVER_PROOF" if observer else "C60_OPERATING_CLOSED_PROOF"
+                        stack.enter_context(mock.patch.object(operating_cells, pin, fixed_proof))
                     else:
                         stack.enter_context(mock.patch.object(operating_cells, "C60_CLOSED_PROOF", ledger.digest(observed_closed)))
                         stack.enter_context(mock.patch.object(operating_cells, "C60_CLOSED_TERMINAL", ledger.digest(terminal)))

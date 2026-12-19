@@ -280,8 +280,8 @@ def _authenticate(selector, operation, lease_id=None, *, artifact=None, snapshot
     require((operation in {"heartbeat", "status", "cancel"} and type(lease_id) is str and LEASE.fullmatch(lease_id))
             or (operation in {"run", "recover", "record-upload"} | OBSERVER_OPS and lease_id is None))
     require(_integer(admission_run_id, 1, 2**63 - 1) if operation == SUITE_CLOSURE else admission_run_id is None)
-    require(type(closure_handoff) is bool and (not closure_handoff or operation == "observe-profile"))
-    require(closure_lease_id is None or (not closure_handoff and operation == "observe-profile"
+    require(type(closure_handoff) is bool and (not closure_handoff or operation in {"observe-profile", "observe-operating"}))
+    require(closure_lease_id is None or (not closure_handoff and operation in {"observe-profile", "observe-operating"}
             and type(closure_lease_id) is str and LEASE.fullmatch(closure_lease_id)))
     enrolled = os.environ.get("G06_MANAGEMENT_ADMISSION_RUN_ID")
     if enrolled is not None:
@@ -1312,14 +1312,29 @@ def observe_operating(case):
     selector = operating_selector(case)
     connection = None
     try:
-        connection = _authenticate(selector, "observe-operating")
-        # Root still requires the original live observer proof before it replies.
+        handoff = "G06_MANAGEMENT_ADMISSION_RUN_ID" not in os.environ
+        connection = _authenticate(selector, "observe-operating", closure_handoff=handoff)
         reply = _authenticated_reply(connection[0], idle_seconds=NATIVE_FINAL_OBSERVATION_IDLE_SECONDS)
         _failure(reply, "observe-operating")
+        pending = None
+        if reply.get("type") == "observer-pending":
+            require(handoff and set(reply) == {"schema", "type", "operation", "cell", "lease_id"}
+                    and type(reply["schema"]) is int and reply["schema"] == 2
+                    and reply["operation"] == "observe-operating" and reply["cell"] == selector
+                    and type(reply["lease_id"]) is str and LEASE.fullmatch(reply["lease_id"])
+                    and connection[0].recv(1) == b"")
+            pending = reply["lease_id"]
+            _stable(connection)
+            _close(connection)
+            connection = None
+            connection = _authenticate(selector, "observe-operating", closure_lease_id=pending)
+            reply = _authenticated_reply(connection[0], idle_seconds=NATIVE_FINAL_OBSERVATION_IDLE_SECONDS)
+            _failure(reply, "observe-operating")
         require(set(reply) == {"schema", "type", "operation", "cell", "receipt"}
                 and type(reply["schema"]) is int and reply["schema"] == 2 and reply["type"] == "operating-receipt"
                 and reply["operation"] == "observe-operating" and reply["cell"] == selector and connection[0].recv(1) == b"")
         _stable(connection)
+        require(pending is None or (type(reply["receipt"]) is dict and reply["receipt"].get("lease_id") == pending))
         return _publish_operating(reply["receipt"], case, retained=True)
     finally:
         if connection is not None:

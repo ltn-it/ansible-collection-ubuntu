@@ -872,8 +872,10 @@ class BootstrapRuntimeRPC:
     @identity._diagnostic_step("observer")
     def _observe(self, connected, bootstrap, selector, operation, *, allow_closure_handoff=False, closure_lease_id=None):
         from . import operating_custody, run_factory
-        profile_observer = operation == "observe-profile"
-        if profile_observer:
+        # Both split observers can race the watchdog while it closes the
+        # original ledger. Retry only pre-effect lock contention.
+        wait_for_ledger = operation == "observe-profile" or allow_closure_handoff or closure_lease_id is not None
+        if wait_for_ledger:
             # The exact lock refusal precedes issuance. Never retry a nonce
             # after it was stored or sent, and keep the original nonce TTL.
             challenge = _wait_for_observer_ledger(
@@ -907,7 +909,7 @@ class BootstrapRuntimeRPC:
         selected = runtime._registry.select(selector)
 
         def read_ledger(read):
-            if not profile_observer:
+            if not wait_for_ledger:
                 return read()
             return _wait_for_observer_ledger(read, end)
 
@@ -926,7 +928,7 @@ class BootstrapRuntimeRPC:
                 while "native_terminal" not in read_ledger(lambda: store.read(lease_id)):
                     terminal = read_ledger(lambda: operating_custody.observe_native_terminal(
                         runtime._registry, selector, store, lease_id, api_token=request["api_token"]))
-                    if profile_observer:
+                    if wait_for_ledger:
                         require(time.monotonic() < end, "runtime-observer-wait-held")
                     try:
                         store.bind_native_terminal(lease_id, terminal)
@@ -934,17 +936,31 @@ class BootstrapRuntimeRPC:
                         # Both denials happen before the transaction changes
                         # anything. Re-read the lease and obtain a fresh proof
                         # if the watchdog did not bind its terminal meanwhile.
-                        if (not profile_observer or type(error) is not Denied
+                        if (not wait_for_ledger or type(error) is not Denied
                                 or error.args not in {("ledger-busy",), ("custody-native-proof-drift",)}):
                             raise
                         time.sleep(min(0.05, max(0, end - time.monotonic())))
                     else:
                         break
-            if not profile_observer:
+            if not wait_for_ledger:
                 end = time.monotonic() + min(120, remaining)
             while True:
                 require(time.monotonic() < end, "runtime-observer-wait-held")
                 record = read_ledger(lambda: store.read(lease_id))
+                if operation == "observe-operating" and (allow_closure_handoff or closure_lease_id is not None):
+                    # Only the first socket can bind the original terminal. A
+                    # pending frame is not a receipt. The second socket must
+                    # find the same successful execution on its own and check
+                    # the closed record and the full host before replying.
+                    require(record.get("native_terminal", {}).get("conclusion") == "success",
+                            "runtime-observer-closure-binding")
+                    if allow_closure_handoff and continuation.get("schema") == 57:
+                        require_reader(proof, connected, proof.policy, request["token"], request["api_token"])
+                        del request["token"], request["api_token"]
+                        outcome = {"schema": 2, "type": "observer-pending", "operation": operation,
+                                   "cell": selector, "lease_id": lease_id}
+                        _write(connected, outcome)
+                        return outcome
                 if (operation == "observe-operating" and record["state"] == "retained"
                         and store.read_policy(record["policy_sha256"])["retention_seconds"] != 0):
                     receipt = _operating_retained_receipt(configuration, runtime._registry, selector, store, lease_id)
@@ -963,7 +979,7 @@ class BootstrapRuntimeRPC:
                 uploaded_success = (record.get("native_terminal", {}).get("conclusion") == "success"
                     and record.get("upload_verification", {}).get("state") == "verified"
                     and record.get("upload_transport", {}).get("state") == "verified")
-                if closure_lease_id is not None:
+                if closure_lease_id is not None and operation == "observe-profile":
                     require(uploaded_success, "runtime-observer-closure-binding")
                 if (allow_closure_handoff and operation == "observe-profile" and uploaded_success
                         and continuation.get("schema") in {39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57}):
@@ -1015,9 +1031,9 @@ class BootstrapRuntimeRPC:
             closure_after_handoff = set(message) == {"schema", "cell", "operation", "closure_lease_id"}
             require((set(message) in ({"schema", "cell", "operation"}, {"schema", "cell", "operation", "configuration"},
                                       {"schema", "cell", "operation", "snapshot"})
-                     or (closure_handoff and message["operation"] == "observe-profile"
+                     or (closure_handoff and message["operation"] in {"observe-profile", "observe-operating"}
                          and message["closure_handoff"] is True)
-                     or (closure_after_handoff and message["operation"] == "observe-profile"
+                     or (closure_after_handoff and message["operation"] in {"observe-profile", "observe-operating"}
                          and type(message["closure_lease_id"]) is str and ledger.ID.fullmatch(message["closure_lease_id"])))
                     and type(message.get("schema")) is int and message["schema"] == 2
                     and type(message.get("cell")) is str and SELECTOR.fullmatch(message["cell"])
