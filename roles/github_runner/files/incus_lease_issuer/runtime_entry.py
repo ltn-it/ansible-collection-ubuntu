@@ -99,7 +99,7 @@ def _anchor():
 def serve_inherited():
     """Consume duplicated connected fd0 only; no listener or policy argument.
 
-    Return zero only for delivered result/normalized-capture terminal transport.
+    Return zero for completed transport, including an observer handoff.
     This is never full Thin/VM/evidence-policy PASS or service activation. Once
     handed to RuntimeRPC, no second generic frame can follow a partial reply.
     """
@@ -127,7 +127,7 @@ def serve_inherited():
         handed_off = True
         outcome = dispatcher.handle(connected)
         if outcome.get("type") in {"result", "snapshot-ready", "intake-ready", "final-receipt",
-                                   "operating-receipt", "operating-terminal", "suite-closure"}:
+                                   "observer-pending", "operating-receipt", "operating-terminal", "suite-closure"}:
             return 0
         if outcome.get("type") == "terminal" and outcome.get("capture", {}).get("state") == "verified":
             return 0
