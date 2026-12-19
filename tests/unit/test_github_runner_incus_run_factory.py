@@ -1009,9 +1009,33 @@ class RootConfigurationTests(unittest.TestCase):
         challenge = factory.challenge_bootstrap(self.helper.server, self.bootstrap, self.selector)
         self.helper.native.claims["aud"] = challenge["audience"]
         token = self.helper.native.token()
-        observer = factory.verify_bootstrap_native(self.helper.server, self.bootstrap, self.selector,
-            challenge["nonce"], token, "synthetic-job-token", purpose="observer")
-        factory.require_bootstrap_native(observer, self.helper.server, observer.policy, token, "synthetic-job-token")
+        # Race each read-only bootstrap reload with the watchdog after
+        # issuance. Release the real lock only after a failed acquisition.
+        flock = fcntl.flock
+        collisions = []
+        load = factory.load_bootstrap
+        with (self.helper.store_path / "lock").open("rb") as lock:
+            def collide(*args, **kwargs):
+                flock(lock, fcntl.LOCK_EX)
+                return load(*args, **kwargs)
+
+            def release_on_busy(fd, flags):
+                try:
+                    return flock(fd, flags)
+                except BlockingIOError:
+                    self.assertEqual(os.fstat(fd).st_ino, os.fstat(lock.fileno()).st_ino)
+                    flock(lock, fcntl.LOCK_UN)
+                    collisions.append(True)
+                    raise
+
+            with mock.patch.object(factory, "load_bootstrap", side_effect=collide), \
+                    mock.patch.object(fcntl, "flock", side_effect=release_on_busy):
+                observer = factory.verify_bootstrap_native(self.helper.server, self.bootstrap, self.selector,
+                    challenge["nonce"], token, "synthetic-job-token", purpose="observer",
+                    observer_expires_at=challenge["expires_at"])
+                factory.require_bootstrap_native(observer, self.helper.server, observer.policy, token, "synthetic-job-token")
+                self.assertEqual(factory.find_existing_configuration(self.bootstrap, self.selector, observer), result)
+            self.assertGreaterEqual(len(collisions), 7)
         self.assertEqual(factory.find_existing_configuration(self.bootstrap, self.selector, observer), result)
         with mock.patch.object(factory, "_native", wraps=factory._native) as native:
             _, current, _ = factory.require_bootstrap_observer_reader(

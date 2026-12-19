@@ -118,7 +118,7 @@ def _root():
     require(os.geteuid() == 0, "run-factory-root-required")
 
 
-def load_bootstrap(path, expected_sha256, *, heartbeat=False):
+def load_bootstrap(path, expected_sha256, *, heartbeat=False, observer_until=None):
     from . import startup_retirement
 
     _root()
@@ -215,7 +215,9 @@ def load_bootstrap(path, expected_sha256, *, heartbeat=False):
             suffix = "Final quality / " + matrix["profile"] + " / " + matrix["scenario"] + " / " + matrix["target"]
         observer = template["native_observer_job_name"]
         require(observer == suffix or observer.endswith(" / " + suffix), "bootstrap-observer-name")
-    wait = ledger._ShortLockWait() if heartbeat else None
+    # Only the read-only policy acquisition may retry. A watchdog collision
+    # never restarts the challenge, identity verification or a ledger write.
+    wait = ledger._ShortLockWait() if heartbeat or observer_until is not None else None
     while True:
         try:
             with ledger.Ledger(value["ledger_path"], clock=time.time) as store:
@@ -226,18 +228,24 @@ def load_bootstrap(path, expected_sha256, *, heartbeat=False):
                         require(store.read_policy(policy_sha256) == policy, "bootstrap-custody-policy-archive")
             break
         except Denied as error:
-            if wait is None or not wait.retry(error):
+            if wait is None:
+                raise
+            if observer_until is not None:
+                if wait.deadline is None:
+                    wait.deadline = min(observer_until, time.monotonic() + wait.seconds)
+            if not wait.retry(error):
                 raise
     _continuation_receipt(value)
     return RootBootstrapPolicy(path, expected_sha256, raw, collected, stamp)
 
 
-def derive_selection(bootstrap, selector, caller_sha_locator, *, purpose="execution"):
+def derive_selection(bootstrap, selector, caller_sha_locator, *, purpose="execution", observer_until=None):
     from .startup_retirement import G06_NO_WAIT_POLICY_FIELD, POST_ENGINE_POLICY_FIELD
 
     _root()
     require(type(bootstrap) is RootBootstrapPolicy
-            and load_bootstrap(bootstrap.path, bootstrap.sha256) == bootstrap, "bootstrap-trusted-policy")
+            and load_bootstrap(bootstrap.path, bootstrap.sha256, observer_until=observer_until) == bootstrap,
+            "bootstrap-trusted-policy")
     require(type(caller_sha_locator) is str and re.fullmatch("[0-9a-f]{40}", caller_sha_locator)
             and purpose in {"execution", "observer"}, "bootstrap-selection")
     value = bootstrap.value
@@ -265,8 +273,9 @@ def _worker(connected, bootstrap):
 
 
 @identity._diagnostic_step("native-controls")
-def _controls(bootstrap):
-    require(load_bootstrap(bootstrap.path, bootstrap.sha256) == bootstrap, "bootstrap-policy-changed")
+def _controls(bootstrap, *, observer_until=None):
+    require(load_bootstrap(bootstrap.path, bootstrap.sha256, observer_until=observer_until) == bootstrap,
+            "bootstrap-policy-changed")
     controls = {"bootstrap_sha256": bootstrap.sha256, "stamp": list(bootstrap.file_stamp),
         "collector": {key: asdict(value) for key, value in collector._controls(bootstrap.collector).items()}}
     qualified = _continuation_receipt(bootstrap.value)
@@ -4964,10 +4973,10 @@ def _continuation_native_histories(get, descriptor, receipt, *, allow_resume=Non
 @identity._diagnostic_step("native-current")
 def _native(connected, selected, nonce, token, api_token, *, check_origin=True, check_host_resources=True,
             history_resume_until=None, assignment_retry_until=None,
-            maps_retry_until=None, finish_maps_retry_until=None):
+            maps_retry_until=None, finish_maps_retry_until=None, observer_until=None):
     admission._secret(token); admission._secret(api_token)
     resumed = False
-    controls = _controls(selected.bootstrap)
+    controls = _controls(selected.bootstrap, observer_until=observer_until)
     admission._socket(connected)
     if maps_retry_until is None and finish_maps_retry_until is None:
         worker, acquisition = collector.begin_worker_acquisition(connected, selected.bootstrap.collector)
@@ -5066,7 +5075,7 @@ def _native(connected, selected, nonce, token, api_token, *, check_origin=True, 
             operating_cells.validate_initial_main(get("/git/commits/" + who.caller_sha), who.caller_sha)
         admission._socket(connected)
         require(collector.finish_worker_acquisition(acquisition, connected, selected.bootstrap.collector) == worker
-                and _controls(selected.bootstrap) == controls,
+                and _controls(selected.bootstrap, observer_until=observer_until) == controls,
                 "bootstrap-native-drift")
         if resumed:
             require(runtime_entry._anchor()[0] == {
@@ -5082,7 +5091,7 @@ def _native(connected, selected, nonce, token, api_token, *, check_origin=True, 
 @identity._diagnostic_step("bootstrap-initial-native")
 def verify_bootstrap_native(connected, bootstrap, selector, nonce, token, api_token, *,
                             purpose="execution", snapshot_receipt_sha256=None, split_intake=False,
-                            private_execution_locator=False):
+                            private_execution_locator=False, observer_expires_at=None):
     _root()
     try:
         require((snapshot_receipt_sha256 is None and not split_intake) or purpose == "execution",
@@ -5095,7 +5104,12 @@ def verify_bootstrap_native(connected, bootstrap, selector, nonce, token, api_to
         pieces = token.split(".")
         require(len(pieces) == 3, "bootstrap-token-shape")
         claims = identity.decode_json(identity.unbase(pieces[1]))
-        selected = derive_selection(bootstrap, selector, claims.get("sha"), purpose=purpose)
+        observer_until = None
+        if observer_expires_at is not None:
+            require(purpose == "observer" and type(observer_expires_at) is int, "bootstrap-configuration-purpose")
+            observer_until = time.monotonic() + (observer_expires_at - time.time())
+        selected = derive_selection(bootstrap, selector, claims.get("sha"), purpose=purpose,
+                                    observer_until=observer_until)
         before = _worker(connected, bootstrap)
         challenge = _challenge(selected, nonce, before, snapshot_receipt_sha256)
         require(challenge["issued_at"] <= int(time.time()) < challenge["expires_at"], "bootstrap-challenge-expired")
@@ -5106,7 +5120,7 @@ def verify_bootstrap_native(connected, bootstrap, selector, nonce, token, api_to
         private_observation = purpose == "observer" and continuation.get("schema") in {39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57}
         worker, who, controls, started = _native(connected, selected, nonce, token, api_token,
             check_host_resources=not (split_intake or private_observation or private_execution_locator),
-            history_resume_until=challenge["expires_at"])
+            history_resume_until=challenge["expires_at"], observer_until=observer_until)
         require(worker == before, "bootstrap-native-drift")
         remaining = min(600, who.valid_until - int(time.time()) - 31)
         require(remaining > 0, "bootstrap-native-expired")
@@ -5190,7 +5204,8 @@ def _require_bootstrap_native(proof, connected, selected, token, api_token, *, c
             check_origin=False, check_host_resources=check_host_resources,
             assignment_retry_until=assignment_retry_until,
             maps_retry_until=proof.expires_monotonic if resample_maps else None,
-            finish_maps_retry_until=proof.expires_monotonic if resample_finish_maps else None)
+            finish_maps_retry_until=proof.expires_monotonic if resample_finish_maps else None,
+            observer_until=proof.expires_monotonic if selected.purpose == "observer" else None)
         require((worker, who, controls, started) == (proof.worker, proof.identity, proof.controls_sha256, proof.job_started_at),
                 "bootstrap-native-drift")
         return worker, who, _bootstrap_remaining(proof)
@@ -5479,14 +5494,16 @@ def _find_existing_configuration(bootstrap, selector, observer_proof, *, purpose
     try:
         require(type(observer_proof) is BootstrapNativeProof, "run-config-observer")
         with _GUARD: require(observer_proof in _PROOFS, "run-config-observer")
-        selected = derive_selection(bootstrap, selector, observer_proof.identity.caller_sha, purpose=purpose)
+        observer_until = observer_proof.expires_monotonic if purpose == "observer" else None
+        selected = derive_selection(bootstrap, selector, observer_proof.identity.caller_sha, purpose=purpose,
+                                    observer_until=observer_until)
         require(observer_proof.policy == selected and observer_proof.pid == os.getpid()
                 and observer_proof.thread == threading.get_ident() and time.monotonic() < observer_proof.expires_monotonic
                 and observer_proof.identity.valid_until > int(time.time()) + 31, "run-config-observer")
         connected = observer_proof.connected()
         require(connected is not None and connected.fileno() == observer_proof.fd
                 and _worker(connected, bootstrap) == observer_proof.worker
-                and _controls(bootstrap) == observer_proof.controls_sha256, "run-config-observer")
+                and _controls(bootstrap, observer_until=observer_until) == observer_proof.controls_sha256, "run-config-observer")
         root = installation._open_directory(ROOT); run_intake._directory_identity(root)
         found = []
         who = observer_proof.identity

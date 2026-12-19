@@ -698,7 +698,8 @@ class RootRuntimeClientTests(unittest.TestCase):
                    "cell": selector, "lease_id": LEASE}
         closed = {**pending, "type": "operating-receipt", "receipt": {"lease_id": LEASE, "state": "closed"}}
         del closed["lease_id"]
-        for response in (pending, closed | {"receipt": {"lease_id": "d" * 32}}, closed):
+        retained = closed | {"receipt": {"lease_id": LEASE, "state": "retained"}}
+        for response in (pending, closed | {"receipt": {"lease_id": "d" * 32}}, retained, closed):
             with ExitStack() as stack:
                 pairs = [socket.socketpair(), socket.socketpair()]
                 channels = []

@@ -1334,7 +1334,8 @@ def observe_operating(case):
                 and type(reply["schema"]) is int and reply["schema"] == 2 and reply["type"] == "operating-receipt"
                 and reply["operation"] == "observe-operating" and reply["cell"] == selector and connection[0].recv(1) == b"")
         _stable(connection)
-        require(pending is None or (type(reply["receipt"]) is dict and reply["receipt"].get("lease_id") == pending))
+        require(pending is None or (type(reply["receipt"]) is dict and reply["receipt"].get("lease_id") == pending
+                                    and reply["receipt"].get("state") == "closed"))
         return _publish_operating(reply["receipt"], case, retained=True)
     finally:
         if connection is not None:

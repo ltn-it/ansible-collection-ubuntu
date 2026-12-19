@@ -78,6 +78,16 @@ class RootOperatingObserverPruneTests(unittest.TestCase):
         self.assertEqual(list(self.graph.graph.iterdir()), [])
         self.assertNotIn("capacity", result)
 
+    def test_operating_offer_keeps_the_post_bind_prune_window(self):
+        def slow_origin(_):
+            self.now += 119
+            return original(_)
+
+        original = runtime_rpc.RuntimeRPC._check
+        with mock.patch.object(runtime_rpc.RuntimeRPC, "_check", slow_origin):
+            result = self.observe(lambda n: self.graph.run_prune() if n == 2 else None, offer=True)
+        self.assertEqual(result["receipt"]["state"], "retained")
+
     def test_verified_producer_holding_original_lock_waits_then_same_session_receipt(self):
         held = self.graph.session()
         with self.graph.model():

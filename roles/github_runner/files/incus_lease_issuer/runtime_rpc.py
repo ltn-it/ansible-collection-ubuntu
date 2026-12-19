@@ -890,7 +890,8 @@ class BootstrapRuntimeRPC:
         request = _authentication(connected, operation, challenge["nonce"],
                                   bootstrap.value["runtime"]["authentication_timeout_seconds"])
         proof = run_factory.verify_bootstrap_native(connected, bootstrap, selector, request["nonce"],
-            request["token"], request["api_token"], purpose="observer")
+            request["token"], request["api_token"], purpose="observer",
+            observer_expires_at=challenge.get("expires_at") if wait_for_ledger else None)
         configuration = run_factory.find_existing_configuration(
             bootstrap, selector, proof, closure_read_only=closure_lease_id is not None)
         # Recheck the observer identity before reading the original lease.
@@ -943,7 +944,7 @@ class BootstrapRuntimeRPC:
                         time.sleep(min(0.05, max(0, end - time.monotonic())))
                     else:
                         break
-            if not wait_for_ledger:
+            if not wait_for_ledger or (operation == "observe-operating" and closure_lease_id is None):
                 end = time.monotonic() + min(120, remaining)
             while True:
                 require(time.monotonic() < end, "runtime-observer-wait-held")
@@ -966,7 +967,7 @@ class BootstrapRuntimeRPC:
                         _write(connected, outcome)
                         return outcome
                 if (operation == "observe-operating" and record["state"] == "retained"
-                        and store.read_policy(record["policy_sha256"])["retention_seconds"] != 0):
+                        and read_ledger(lambda: store.read_policy(record["policy_sha256"]))["retention_seconds"] != 0):
                     receipt = _operating_retained_receipt(configuration, runtime._registry, selector, store, lease_id)
                     if receipt is not None:
                         require(time.monotonic() < end, "runtime-observer-wait-held")
