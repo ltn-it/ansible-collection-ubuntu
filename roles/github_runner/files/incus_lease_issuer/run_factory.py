@@ -76,6 +76,7 @@ class BootstrapNativeProof:
     expires_monotonic: float
     job_started_at: int
     snapshot_receipt_sha256: str | None = None
+    observer_request: tuple | None = None
 
 
 @dataclass(frozen=True)
@@ -325,24 +326,42 @@ def _configuration_scope(bootstrap, selector, snapshot_receipt_sha256):
                                  ledger.digest({"bootstrap": bootstrap.sha256, "snapshot": snapshot}))
 
 
-def challenge_bootstrap(connected, bootstrap, selector, *, snapshot_receipt_sha256=None):
+def _operating_observer_scope(connected, bootstrap, selector, observer_request):
+    operation, lease_id = observer_request
+    require(operation == "observe-operating" and (lease_id is None or
+            type(lease_id) is str and ledger.ID.fullmatch(lease_id)), "bootstrap-observer-scope")
+    admission._socket(connected)
+    stamp = os.fstat(connected.fileno())
+    return ledger._runtime_scope("bootstrap-operating-observer", ledger.digest(bootstrap.value["cells"][selector]),
+        ledger.digest({"bootstrap": bootstrap.sha256, "selector": selector, "operation": operation,
+                       "closure_lease_id": lease_id, "socket": [stamp.st_dev, stamp.st_ino]}))
+
+
+def challenge_bootstrap(connected, bootstrap, selector, *, snapshot_receipt_sha256=None, observer_request=None):
     _root()
     _controls(bootstrap)
     require(type(selector) is str and selector in bootstrap.value["cells"], "bootstrap-selector")
     worker = _worker(connected, bootstrap)
     with ledger.Ledger(bootstrap.value["ledger_path"], clock=time.time) as store:
         ttl = bootstrap.value["runtime"]["authentication_timeout_seconds"]
+        if observer_request is not None:
+            require(snapshot_receipt_sha256 is None, "bootstrap-observer-scope")
+            scope = _operating_observer_scope(connected, bootstrap, selector, observer_request)
+            return store.runtime_challenge(worker, ttl=ttl, **scope)
         if snapshot_receipt_sha256 is None:
             return store.challenge(worker, ttl=ttl)
         scope = _configuration_scope(bootstrap, selector, snapshot_receipt_sha256)
         return store.runtime_challenge(worker, ttl=ttl, **scope)
 
 
-def _challenge(selection, nonce, worker, snapshot_receipt_sha256=None):
+def _challenge(selection, nonce, worker, snapshot_receipt_sha256=None, *, connected=None, observer_request=None):
     require(type(nonce) is str and ledger.HEX.fullmatch(nonce), "bootstrap-nonce")
     scope = None if snapshot_receipt_sha256 is None else _configuration_scope(
         selection.bootstrap, selection.selector, snapshot_receipt_sha256)
     observer = selection.purpose == "observer"
+    if observer_request is not None:
+        require(observer and scope is None, "bootstrap-observer-scope")
+        scope = _operating_observer_scope(connected, selection.bootstrap, selection.selector, observer_request)
 
     def read_challenge():
         with ledger.Ledger(selection.ledger_path, clock=time.time) as store:
@@ -5091,7 +5110,7 @@ def _native(connected, selected, nonce, token, api_token, *, check_origin=True, 
 @identity._diagnostic_step("bootstrap-initial-native")
 def verify_bootstrap_native(connected, bootstrap, selector, nonce, token, api_token, *,
                             purpose="execution", snapshot_receipt_sha256=None, split_intake=False,
-                            private_execution_locator=False, observer_expires_at=None):
+                            private_execution_locator=False, observer_expires_at=None, observer_request=None):
     _root()
     try:
         require((snapshot_receipt_sha256 is None and not split_intake) or purpose == "execution",
@@ -5111,7 +5130,8 @@ def verify_bootstrap_native(connected, bootstrap, selector, nonce, token, api_to
         selected = derive_selection(bootstrap, selector, claims.get("sha"), purpose=purpose,
                                     observer_until=observer_until)
         before = _worker(connected, bootstrap)
-        challenge = _challenge(selected, nonce, before, snapshot_receipt_sha256)
+        challenge = _challenge(selected, nonce, before, snapshot_receipt_sha256,
+                               connected=connected, observer_request=observer_request)
         require(challenge["issued_at"] <= int(time.time()) < challenge["expires_at"], "bootstrap-challenge-expired")
         # Split intake checks the full host at its effect boundaries. The C39
         # observer also starts with private reads, then checks the full host
@@ -5126,7 +5146,7 @@ def verify_bootstrap_native(connected, bootstrap, selector, nonce, token, api_to
         require(remaining > 0, "bootstrap-native-expired")
         proof = BootstrapNativeProof(worker, who, nonce, selected, controls, ledger.digest(challenge), weakref.ref(connected),
             connected.fileno(), os.getpid(), threading.get_ident(), time.monotonic() + remaining, started,
-            snapshot_receipt_sha256)
+            snapshot_receipt_sha256, observer_request)
         with _GUARD: _PROOFS.add(proof)
         return proof
     except Exception as error:
@@ -5164,7 +5184,8 @@ def _require_bound_bootstrap_proof(proof, connected, selected):
             and proof.connected() is connected and proof.fd == connected.fileno()
             and proof.policy == selected and time.monotonic() < proof.expires_monotonic,
             "bootstrap-native-proof")
-    require(ledger.digest(_challenge(selected, proof.nonce, proof.worker, proof.snapshot_receipt_sha256))
+    require(ledger.digest(_challenge(selected, proof.nonce, proof.worker, proof.snapshot_receipt_sha256,
+                                     connected=connected, observer_request=proof.observer_request))
             == proof.challenge_sha256, "bootstrap-challenge-drift")
 
 

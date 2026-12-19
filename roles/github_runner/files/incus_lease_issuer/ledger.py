@@ -36,7 +36,7 @@ G06_NO_WAIT_MARKER = "g06_no_minimum_wait"
 ENGINE_EXECUTABLE = "/usr/bin/podman"
 MAX_CAPTURE_STREAM_BYTES = 64 * 1024 * 1024
 RUNTIME_OPERATIONS = frozenset({"run", "heartbeat", "status", "cancel", "recover", "record-upload",
-                                "bootstrap-configuration"})
+                                "bootstrap-configuration", "bootstrap-operating-observer"})
 CERTIFICATE_AUTHORIZER_PROFILE = "incus-7.6-tls-8f5e6c2235f6424ec59d3dc06f12e344a4a416e2"
 
 
@@ -1006,6 +1006,10 @@ class Ledger:
         now, binding = self._now(), asdict(worker)
         with self._transaction() as state:
             for record in state["challenges"].values():
+                # A closure or offer has exactly one connected recipient.
+                # Its nonce cannot be reused, even on a recycled socket inode.
+                if runtime is not None and runtime["operation"] == "bootstrap-operating-observer":
+                    break
                 if (record["worker"] == binding and record.get("runtime") == runtime
                         and record["state"] == "issued" and record["expires_at"] > now):
                     return {"nonce": record["nonce"], "audience": AUDIENCE + record["nonce"],

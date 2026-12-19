@@ -876,11 +876,12 @@ class BootstrapRuntimeRPC:
         # Both split observers can race the watchdog while it closes the
         # original ledger. Retry only pre-effect lock contention.
         wait_for_ledger = operation == "observe-profile" or allow_closure_handoff or closure_lease_id is not None
+        observer_request = (operation, closure_lease_id) if operation == "observe-operating" and wait_for_ledger else None
         if wait_for_ledger:
             # The exact lock refusal precedes issuance. Never retry a nonce
             # after it was stored or sent, and keep the original nonce TTL.
             challenge = _wait_for_observer_ledger(
-                lambda: run_factory.challenge_bootstrap(connected, bootstrap, selector),
+                lambda: run_factory.challenge_bootstrap(connected, bootstrap, selector, observer_request=observer_request),
                 time.monotonic() + IO_SECONDS if challenge_deadline is None else challenge_deadline,
             )
         else:
@@ -891,7 +892,7 @@ class BootstrapRuntimeRPC:
                                   bootstrap.value["runtime"]["authentication_timeout_seconds"])
         proof = run_factory.verify_bootstrap_native(connected, bootstrap, selector, request["nonce"],
             request["token"], request["api_token"], purpose="observer",
-            observer_expires_at=challenge.get("expires_at") if wait_for_ledger else None)
+            observer_expires_at=challenge.get("expires_at") if wait_for_ledger else None, observer_request=observer_request)
         configuration = run_factory.find_existing_configuration(
             bootstrap, selector, proof, closure_read_only=closure_lease_id is not None)
         # Recheck the observer identity before reading the original lease.
