@@ -5509,6 +5509,15 @@ C60_OPERATING_UNSEALED_REUSABLE = "0f0fbee2faac8f67f2791710792de892f31fb8e1"
 C60_OPERATING_UNSEALED_WORKFLOW = "d1a428c4b2ec02f38da2c95477ab5312bfe10471cf736afe91df67f2e5edf53b"
 C60_OPERATING_UNSEALED_SUCCESSOR_REUSABLE = "1e3043185d416866251a7af96d53a213264b88e4"
 C60_OPERATING_UNSEALED_SUCCESSOR_WORKFLOW = "7ac349f2397a5b2f896240c68c12a224656be88189d8b0148c31cbd8ff6c03b9"
+C60_OPERATING_CLOSED_MAIN = "98580f1c954c97fde35783b9287b5bbb8536630f"
+C60_OPERATING_CLOSED_RUN = 50374138173
+C60_OPERATING_CLOSED_CHECKS = (155414124614, 155545628879, 155547466038, 155547467814)
+C60_OPERATING_CLOSED_GRAPH = "7db251adadd66343ec42a19d90c247abb71c726c8ed9df9ed7db83d282b2505f"
+C60_OPERATING_CLOSED_PROOF = "6a4576b22aa4b3de582c2a2012744923d3e6717f0e2fbcf831232027522269b9"
+C60_OPERATING_CLOSED_BOOTSTRAP = "ccd73217964b893cc8511d9f1f7dc89ec7ad51a005a9ad0f72fe1b51c68ed081"
+C60_OPERATING_CLOSED_REASON = "terminal-operating-push-with-closed-failure"
+C60_OPERATING_CLOSED_SUCCESSOR_REUSABLE = "fd446b6b893bbde54d414df9920c5bca5d86c67c"
+C60_OPERATING_CLOSED_SUCCESSOR_WORKFLOW = "9aa0153ca43e010fa7347918ab60a16f46a221291b4acaf5b9448d6a409ebb82"
 
 
 def c60_tiny_failure_native_projection(run, inventory, checks):
@@ -5774,6 +5783,34 @@ def validate_c60_operating_unsealed_intake(value):
     return value
 
 
+def c60_operating_closed_native_projection(run, inventory, checks):
+    graph = _terminal_native_projection(
+        run, inventory, checks, C60_OPERATING_UNSEALED_SUCCESSOR_REUSABLE,
+        C60_OPERATING_CLOSED_GRAPH, C60_OPERATING_CLOSED_CHECKS, C60_OPERATING_CLOSED_MAIN)
+    terminal = graph["run"]
+    assigned = {row["id"] for row in graph["jobs"] if row["runner_id"] == 78 or row["runner_group_id"] == 8}
+    require((terminal["id"], terminal["run_attempt"], terminal["head_sha"], terminal["event"],
+             terminal["head_branch"], terminal["status"], terminal["conclusion"])
+            == (C60_OPERATING_CLOSED_RUN, 1, C60_OPERATING_CLOSED_MAIN, "push", "main", "completed", "failure")
+            and assigned == set(C60_OPERATING_CLOSED_CHECKS[:2])
+            and all(row["status"] == "completed" for row in graph["jobs"]),
+            "continuation-c60-operating-closed-native")
+    return graph
+
+
+def validate_c60_operating_closed_failure(value):
+    engine_policy._keys(value, {"schema", "state", "native", "previous_operating_unsealed_intake_sha256",
+        "retirement", "catalogues", "private_archive", "lease_id", "native_terminal_sha256",
+        "instance_uuid", "host_ifindex"})
+    require(type(value["schema"]) is int and value["schema"] == 1
+            and value["state"] == C60_OPERATING_CLOSED_REASON
+            and value["previous_operating_unsealed_intake_sha256"] == C60_OPERATING_UNSEALED_PROOF
+            and ledger.digest(value) == C60_OPERATING_CLOSED_PROOF
+            and ledger.digest(value["native"]) == C60_OPERATING_CLOSED_GRAPH,
+            "continuation-c60-operating-closed-evidence")
+    return value
+
+
 def fifty_seventh_native_projection(run, inventory, checks):
     return _terminal_native_projection(
         run, inventory, checks, FIFTY_SEVENTH_REUSABLE,
@@ -5808,6 +5845,7 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
     operating_skipped = successful_acceptance and "operating_skipped" in value
     operating_prelease = operating_skipped and "operating_prelease" in value
     operating_unsealed = operating_prelease and "operating_unsealed_intake" in value
+    operating_closed = operating_unsealed and "closed_operating_failure" in value
     if followup:
         fields.add("failed_delivery")
     if before_intake:
@@ -5846,6 +5884,8 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         fields.add("operating_prelease")
     if operating_unsealed:
         fields.add("operating_unsealed_intake")
+    if operating_closed:
+        fields.add("closed_operating_failure")
     engine_policy._keys(value, fields)
     ref = engine_policy._keys(value["qualification"], {"path", "sha256"})
     engine_policy._path(ref["path"])
@@ -5882,6 +5922,8 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         reason = C60_OPERATING_PRELEASE_REASON
     if operating_unsealed:
         reason = C60_OPERATING_UNSEALED_REASON
+    if operating_closed:
+        reason = C60_OPERATING_CLOSED_REASON
     require(type(value["schema"]) is int and value["schema"] == 57
             and value["reason"] == reason
             and ref["sha256"] == FIFTY_SEVENTH_QUALIFICATION,
@@ -6044,6 +6086,17 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         first_parent, previous_run, expected_workflow = (
             C60_OPERATING_UNSEALED_MAIN, C60_OPERATING_UNSEALED_RUN,
             engine_policy._hash(C60_OPERATING_UNSEALED_SUCCESSOR_WORKFLOW))
+    if operating_closed:
+        closed = engine_policy._keys(value["closed_operating_failure"], {"path", "sha256"})
+        engine_policy._path(closed["path"])
+        require(closed["sha256"] == C60_OPERATING_CLOSED_PROOF
+                and type(C60_OPERATING_CLOSED_SUCCESSOR_REUSABLE) is str
+                and type(C60_OPERATING_CLOSED_SUCCESSOR_WORKFLOW) is str,
+                "continuation-c60-operating-closed-proof")
+        expected_reusable = cell_contract._commit(C60_OPERATING_CLOSED_SUCCESSOR_REUSABLE)
+        first_parent, previous_run, expected_workflow = (
+            C60_OPERATING_CLOSED_MAIN, C60_OPERATING_CLOSED_RUN,
+            engine_policy._hash(C60_OPERATING_CLOSED_SUCCESSOR_WORKFLOW))
     _validate_pinned_operating_successor(
         successor, workflow_sha256, reusable_sha,
         first_parent=first_parent,
