@@ -1044,6 +1044,37 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
                     invalid, pins.C60_OPERATING_UNSEALED_SUCCESSOR_WORKFLOW,
                     pins.C60_OPERATING_UNSEALED_SUCCESSOR_REUSABLE)
 
+        workflow = "7" * 64
+        reusable = "8" * 40
+        next_successor = successor | {
+            "first_parent": pins.C60_OPERATING_CLOSED_MAIN,
+            "run_id": pins.C60_OPERATING_CLOSED_RUN + 1,
+            "source_workflow_sha256": workflow,
+            "reusable_sha": reusable,
+        }
+        closed = descriptor | {
+            "reason": pins.C60_OPERATING_CLOSED_REASON,
+            "successor": next_successor,
+            "closed_operating_failure": {"path": "/previous/closed-operating-failure.json",
+                                         "sha256": pins.C60_OPERATING_CLOSED_PROOF},
+        }
+        with (
+            mock.patch.object(pins, "C60_OPERATING_CLOSED_SUCCESSOR_WORKFLOW", workflow),
+            mock.patch.object(pins, "C60_OPERATING_CLOSED_SUCCESSOR_REUSABLE", reusable),
+        ):
+            commit = {"sha": next_successor["source_sha"], "parents": [{"sha": pins.C60_OPERATING_CLOSED_MAIN}]}
+            pins.validate_continuation_commit(
+                commit, closed, next_successor["source_sha"], next_successor["run_id"], reusable)
+            for invalid in (
+                {key: value for key, value in closed.items() if key != "operating_unsealed_intake"},
+                closed | {"closed_operating_failure": descriptor["operating_unsealed_intake"]},
+                closed | {"successor": next_successor | {"run_id": pins.C60_OPERATING_CLOSED_RUN}},
+                closed | {"successor": next_successor | {"first_parent": pins.C60_OPERATING_UNSEALED_MAIN}},
+                closed | {"successor": next_successor | {"run_attempt": 2}},
+            ):
+                with self.assertRaises(Denied):
+                    pins.validate_continuation_descriptor(invalid, workflow, reusable)
+
     @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0 and Path("/run/proof").is_dir(),
                          "isolated Root filesystem required")
     def test_operating_budget_followup_rejects_a_byte_identical_replacement_of_the_bank_state(self):

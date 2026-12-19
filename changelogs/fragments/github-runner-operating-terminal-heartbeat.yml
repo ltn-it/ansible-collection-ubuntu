@@ -1,0 +1,4 @@
+---
+bugfixes:
+  - Preserve the original operating result when shutdown denies a separate heartbeat before it records an intent.
+  - Use the existing native receipt wait for operating results and preserve authorization and frame deadlines.

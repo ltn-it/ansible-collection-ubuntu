@@ -56,9 +56,9 @@ DERIVED_PRE_CHALLENGE_SECONDS = 90
 RECORD_UPLOAD_PRE_CHALLENGE_SECONDS = 180
 RECORD_UPLOAD_RESULT_SECONDS = 900
 FINAL_OBSERVATION_IDLE_SECONDS = 240
-# The profile observer can still be checking its original native proof after
+# A native observer can still be checking its original proof after
 # 240 seconds. Keep the passive receipt wait separate from Root authorization.
-PROFILE_FINAL_OBSERVATION_IDLE_SECONDS = 300
+NATIVE_FINAL_OBSERVATION_IDLE_SECONDS = 300
 INITIAL_AUTH_CAPABILITY = "initial-auth-idle-v1"
 # Keep the derived runtime's preparation reserve in sync with this lead.
 DERIVED_HEARTBEAT_LEAD_SECONDS = 90
@@ -1119,7 +1119,7 @@ def observe_profile(profile, scenario, target):
     try:
         connection = _authenticate(selector, "observe-profile", closure_handoff=closure_handoff)
         # Root still requires the original live observer proof before it replies.
-        outcome = _authenticated_reply(connection[0], idle_seconds=PROFILE_FINAL_OBSERVATION_IDLE_SECONDS)
+        outcome = _authenticated_reply(connection[0], idle_seconds=NATIVE_FINAL_OBSERVATION_IDLE_SECONDS)
         _failure(outcome, "observe-profile")
         pending_lease = None
         if outcome.get("type") == "observer-pending":
@@ -1133,7 +1133,7 @@ def observe_profile(profile, scenario, target):
             _close(connection)
             connection = None
             connection = _authenticate(selector, "observe-profile", closure_lease_id=pending_lease)
-            outcome = _authenticated_reply(connection[0], idle_seconds=PROFILE_FINAL_OBSERVATION_IDLE_SECONDS)
+            outcome = _authenticated_reply(connection[0], idle_seconds=NATIVE_FINAL_OBSERVATION_IDLE_SECONDS)
             _failure(outcome, "observe-profile")
         require(set(outcome) == {"schema", "type", "operation", "cell", "receipt"}
                 and type(outcome["schema"]) is int and outcome["schema"] == 2 and outcome["type"] == "final-receipt"
@@ -1221,6 +1221,7 @@ def run_operating(case):
                 and _integer(reply["authorization_expires_at"], int(time.time()) + 1, reply["expires_at"]))
         lease, deadline, authorization = reply["lease_id"], reply["expires_at"], reply["authorization_expires_at"]
         next_heartbeat = _heartbeat_at(selector, authorization)
+        terminal_deadline = None
         ready_uuid, cancelled = None, False
         def requested(_kind, _frame):
             interrupted[0] = True
@@ -1228,17 +1229,32 @@ def run_operating(case):
             previous[number] = signal.signal(number, requested)
         while True:
             require(time.time() < deadline + 1800)
-            if interrupted[0] and not cancelled:
+            if interrupted[0] and not cancelled and terminal_deadline is None:
                 operation(selector, "cancel", lease)
                 cancelled = True
-            if not cancelled and not (ready_uuid is not None and case == "expiry-controller-loss") and time.time() >= next_heartbeat:
-                renewed = operation(selector, "heartbeat", lease)
-                require(renewed["expires_at"] == deadline and renewed["authorization_expires_at"] > time.time())
-                authorization = renewed["authorization_expires_at"]
-                next_heartbeat = _heartbeat_at(selector, authorization)
-            if not select.select([connection[0]], [], [], 1)[0]:
-                continue
-            frame = _receive(connection[0])
+            if (terminal_deadline is None and not cancelled
+                    and not (ready_uuid is not None and case == "expiry-controller-loss")
+                    and time.time() >= next_heartbeat
+                    and not select.select([connection[0]], [], [], 0)[0]):
+                try:
+                    renewed = operation(selector, "heartbeat", lease)
+                except _BeforeIntent:
+                    # The engine may have completed while Root checked the
+                    # renewal. Read only the original connection from here.
+                    terminal_deadline = min(time.time() + RUN_TERMINAL_AFTER_DENIED_HEARTBEAT_SECONDS,
+                                            deadline + 1800)
+                else:
+                    require(renewed["expires_at"] == deadline and renewed["authorization_expires_at"] > time.time())
+                    authorization = renewed["authorization_expires_at"]
+                    next_heartbeat = _heartbeat_at(selector, authorization)
+            if terminal_deadline is not None:
+                remaining = terminal_deadline - time.time()
+                require(remaining > 0)
+                frame = _authenticated_reply(connection[0], idle_seconds=remaining)
+            else:
+                if not select.select([connection[0]], [], [], 1)[0]:
+                    continue
+                frame = _receive(connection[0])
             _failure(frame, "run")
             if frame.get("type") == "operating-ready":
                 require(ready_uuid is None and set(frame) == {"schema", "type", "operation", "lease_id", "case", "instance_uuid"}
@@ -1247,6 +1263,7 @@ def run_operating(case):
                         and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", frame["instance_uuid"]))
                 ready_uuid = frame["instance_uuid"]
                 if case == "broker-cancel" and not cancelled:
+                    require(terminal_deadline is None)
                     operation(selector, "cancel", lease)
                     cancelled = True
                 continue
@@ -1269,7 +1286,7 @@ def observe_operating(case):
     try:
         connection = _authenticate(selector, "observe-operating")
         # Root still requires the original live observer proof before it replies.
-        reply = _authenticated_reply(connection[0], idle_seconds=FINAL_OBSERVATION_IDLE_SECONDS)
+        reply = _authenticated_reply(connection[0], idle_seconds=NATIVE_FINAL_OBSERVATION_IDLE_SECONDS)
         _failure(reply, "observe-operating")
         require(set(reply) == {"schema", "type", "operation", "cell", "receipt"}
                 and type(reply["schema"]) is int and reply["schema"] == 2 and reply["type"] == "operating-receipt"
