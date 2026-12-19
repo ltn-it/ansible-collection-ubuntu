@@ -1233,7 +1233,7 @@ def run_operating(case):
             try:
                 operation(selector, "cancel", lease)
             except ClientDenied:
-                if terminal_deadline is not None:
+                if interrupted[0] or terminal_deadline is not None:
                     raise ClientUnknown("operating-terminal-unknown") from None
                 raise
 
@@ -1294,7 +1294,7 @@ def run_operating(case):
             require(not interrupted[0])
             return _publish_operating(receipt, case, retained=False)
     except (ValueError, OSError):
-        if terminal_deadline is not None:
+        if interrupted[0] or terminal_deadline is not None:
             # The signal can arrive while reading the frame or waiting for EOF.
             # Finish or fail that bounded read before opening a cancel channel.
             if interrupted[0]:

@@ -8,6 +8,7 @@ import base64
 from contextlib import ExitStack, redirect_stdout, redirect_stderr
 import hashlib
 import io
+import itertools
 import json
 import os
 from pathlib import Path
@@ -583,11 +584,11 @@ class RootRuntimeClientTests(unittest.TestCase):
                 self.assertFalse(self.errors)
 
     def test_operating_interrupt_during_terminal_frame_or_eof_cancels_once(self):
-        self.mode = "operating-heartbeat-terminal-race"
         self.operating_case = "failure"
         receive_bytes = socket.socket.recv
-        for point in ("partial", "timeout", "eof"):
-            with self.subTest(point=point):
+        for denied, point in itertools.product((False, True), ("partial", "timeout", "eof")):
+            with self.subTest(denied=denied, point=point):
+                self.mode = "operating-heartbeat-terminal-race" if denied else "operating"
                 self.heartbeat_seen.clear()
                 self.cancel_seen.clear()
                 self.requests.clear()
@@ -619,7 +620,9 @@ class RootRuntimeClientTests(unittest.TestCase):
                 ):
                     client.run_operating("failure")
                 self.assertTrue(interrupted)
-                self.assertEqual([row[0]["operation"] for row in self.requests], ["run", "heartbeat", "cancel"])
+                expected = ["run", "heartbeat", "cancel"] if denied else ["run", "cancel"]
+                self.assertEqual([row[0]["operation"] for row in self.requests], expected)
+                self.assertEqual(self.requests[-1][1]["lease_id"], LEASE)
                 self.assertTrue(self.cancel_seen.is_set())
                 publish.assert_not_called()
                 self.assertFalse(self.errors)
