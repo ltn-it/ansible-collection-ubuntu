@@ -712,7 +712,7 @@ class RootIncusCleanup(RootIncusMutator):
             require(time.monotonic() < end, "mutation-project-not-quiet")
             time.sleep(min(0.05, max(0, end - time.monotonic())))
 
-    def stop_inventory(self, *, include_uuid=False, pending_stop=None):
+    def stop_inventory(self, *, include_uuid=False, pending_stop=None, completed_record=None):
         """Stable exact declared VM only; foreign resources/operations hold.
 
         Mutable job labels alone are not authority: this also requires the
@@ -723,6 +723,8 @@ class RootIncusCleanup(RootIncusMutator):
         value = self._owner.incus
         name, project = value["instance"], value["project"]
         require(self._client._target.instance == name, "mutation-instance-target")
+        if completed_record is not None:
+            require(include_uuid and pending_stop is None, "mutation-stop-readback-scope")
         if pending_stop is not None:
             require(include_uuid and type(pending_stop) is MutationReceipt
                     and pending_stop.operation == "instance-stop" and pending_stop.target == f"instance:{project}:{name}"
@@ -739,7 +741,10 @@ class RootIncusCleanup(RootIncusMutator):
         def observe():
             rows, operations = self._client.instances(), self._client.operations()
             require(rows in ([], [expected_url]), "mutation-instance-inventory")
-            effects = self._store.read(self._owner.lease_id)["effects"].values()
+            record = self._store.read(self._owner.lease_id)
+            if completed_record is not None:
+                require(record == completed_record, "mutation-stop-readback-drift")
+            effects = record["effects"].values()
             permitted = {row["incus_operation_id"] for row in effects
                 if row["operation"] in {"certificate-revoke", "instance-stop", "instance-destroy"}
                 and row["state"] in {"intent", "verified"} and "incus_operation_id" in row}
@@ -754,8 +759,9 @@ class RootIncusCleanup(RootIncusMutator):
                              or (row["id"] == bound_stop_id and row["status_code"] in {100, 101, 103, 105, 106, 107}))
                         for group in operations.values() for row in group),
                     "mutation-instance-operation-held")
+            tasks = [row["id"] for group in operations.values() for row in group]
             if not rows:
-                return {"state": "absent_observed", "operations_sha256": digest(operations)}
+                return {"state": "absent_observed", "operations_sha256": digest(operations)}, tasks
             instance, state = self._client.instance(), self._client.instance_state()
             require(instance.get("name") == name and instance.get("type") == "virtual-machine"
                     and type(instance.get("config")) is dict
@@ -776,13 +782,37 @@ class RootIncusCleanup(RootIncusMutator):
                 require(ledger._native_uuid(uuid), "mutation-instance-uuid")
                 require(state["status_code"] != 102 or state["pid"] == 0, "mutation-stopped-instance-pid")
                 observed["instance_uuid"] = uuid
-            return observed
-        first, second = observe(), observe()
+            return observed, tasks
+        first, before = observe()
+        second, after = observe()
         if (pending_stop is not None and first["state"] == "running_observed"
                 and second["state"] == "stopped_observed" and first["instance_uuid"] == second["instance_uuid"]):
             # The bound stop crossed the snapshot. Require two consecutive
             # stopped observations, with one immediate extra read and no wait.
-            first, second = second, observe()
+            first = second
+            second, _ = observe()
+        elif (completed_record is not None and len(before) == 1 and not after
+              and first["state"] == "stopped_observed"
+              and first == {**second, "operations_sha256": first["operations_sha256"]}):
+            # Incus may retire the successful STOP between consecutive GETs.
+            # Only that exact task may disappear. Require the same stopped
+            # original VM and two full, identical reads after its retirement.
+            from . import ledger
+            effects = completed_record["effects"].values()
+            target = f"instance:{project}:{name}"
+            owner = completed_record["owned_instance"]
+            require((owner["project"], owner["name"], owner["uuid"]) == (project, name, first["instance_uuid"])
+                    and all(row["state"] == "verified" for row in effects)
+                    and any(row["operation"] == "instance-stop" and row["target"] == target
+                            and row.get("incus_operation_id") == before[0] for row in effects)
+                    and any(row["operation"] == "certificate-revoke"
+                            and row["target"] == self._owner.creator_targets["certificate-create"] for row in effects),
+                    "mutation-stop-readback-scope")
+            ledger.Ledger._instance_stop_scope(self._owner.lease_id, target, effects)
+            first = second
+            second, _ = observe()
+            self._scope()
+            require(self._store.read(self._owner.lease_id) == completed_record, "mutation-stop-readback-drift")
         require(first == second, "mutation-instance-drift")
         return first
 

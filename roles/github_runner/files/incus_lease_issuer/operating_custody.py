@@ -672,6 +672,7 @@ def tick_runtime(root_config_path, expected_sha256, snapshot_manifest_sha256, *,
             "native_acceptance": False}
 
 
+@identity._diagnostic_step("operating-outcome")
 def operating_outcome(root_config_path, expected_sha256, registry, selector, store, lease_id, *, retained=False, session=None):
     """Closed-case negative proof, never a business quality/PASS receipt."""
     from . import cell_contract, incus_admin, incus_mutation, network_fence, operating_cells, preparation, root_session
@@ -723,7 +724,7 @@ def operating_outcome(root_config_path, expected_sha256, registry, selector, sto
         client = incus_admin.RootIncusAdmin(incus_admin.AdminTarget(config.incus_socket_path, target["project"],
             target["network"], "default", target["pool"], (fingerprint,), target["instance"]))
         cleanup = incus_mutation.RootIncusCleanup(client, owner, store)
-        native = cleanup.stop_inventory()
+        native = cleanup.stop_inventory(include_uuid=True, completed_record=record)
         require(native["state"] == "stopped_observed" and cleanup.certificates_absent()
                 and client.instance().get("config", {}).get("volatile.uuid") == observed_owner["uuid"],
                 "operating-outcome-unsafe")

@@ -917,7 +917,8 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
                   for job_id in check_ids]
         self.assertEqual(projection(run, inventory, checks), graph)
         if check_drift:
-            for change in ({"conclusion": "success"}, {"runner_id": 79}):
+            changed_result = "failure" if jobs[check_ids[1]]["conclusion"] == "success" else "success"
+            for change in ({"conclusion": changed_result}, {"runner_id": 79}):
                 altered = [row | change if row["id"] == check_ids[1] else row for row in inventory["jobs"]]
                 with self.assertRaises(Denied):
                     projection(run, inventory | {"jobs": altered}, [row | change if row["id"] == check_ids[1]
@@ -997,6 +998,34 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
         ):
             with self.assertRaises(Denied):
                 pins.validate_c60_operating_preseal(proof | change)
+
+    def test_stopped_successor_binds_the_original_failed_job_and_successful_observer(self):
+        pins = operating_cells
+        raw = (Path(__file__).with_name("fixtures") / "g06-c60-operating-stop.json").read_bytes()
+        proof = json.loads(raw)
+        self.assertEqual(raw, ledger.canonical(proof))
+        self.assertIs(pins.validate_c60_operating_stop(proof), proof)
+        self._assert_acceptance_native_graph(
+            proof, pins.C60_OPERATING_STOP_CHECKS,
+            pins.c60_operating_stop_native_projection,
+            run_factory._continuation_c60_operating_stop_native,
+            reusable=pins.C60_OPERATING_PRESEAL_SUCCESSOR_REUSABLE, check_drift=True,
+        )
+        reference = {"path": "/previous/operating-stop.json", "sha256": pins.C60_OPERATING_STOP_PROOF}
+        stamp = (1, 2, 3)
+        with mock.patch.object(run_factory.installation, "_file", return_value=(
+                SimpleNamespace(sha256=reference["sha256"]), raw, stamp)):
+            self.assertEqual(run_factory._c60_closed_vm_receipt(
+                {"closed_operating_stop": reference}, "closed_operating_stop"), (proof, stamp))
+        for change in (
+            {"previous_operating_preseal_sha256": pins.C60_OPERATING_CLOSED_PROOF},
+            {"retirement": {}},
+            {"private_archive": {}},
+            {"catalogues": {}},
+            {"native": {}},
+        ):
+            with self.assertRaises(Denied):
+                pins.validate_c60_operating_stop(proof | change)
 
     def test_operating_unsealed_intake_binds_the_failed_run_and_exact_prefix(self):
         pins = operating_cells
@@ -1171,6 +1200,28 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
             pending | {"successor": selected | {"run_attempt": 2}},
             pending | {"operating_preseal": observer["closed_operating_observer"]},
             {key: value for key, value in pending.items() if key != "closed_operating_observer"},
+        ):
+            with self.assertRaises(Denied):
+                pins.validate_continuation_descriptor(invalid, workflow, reusable)
+
+        workflow = pins.C60_OPERATING_STOP_SUCCESSOR_WORKFLOW
+        reusable = pins.C60_OPERATING_STOP_SUCCESSOR_REUSABLE
+        selected = current | {"first_parent": pins.C60_OPERATING_STOP_MAIN,
+            "run_id": pins.C60_OPERATING_STOP_RUN + 1,
+            "source_workflow_sha256": workflow, "reusable_sha": reusable}
+        stopped = pending | {"reason": pins.C60_OPERATING_STOP_REASON,
+            "successor": selected, "closed_operating_stop": {"path": "/previous/operating-stop.json",
+                                                         "sha256": pins.C60_OPERATING_STOP_PROOF}}
+        pins.validate_continuation_descriptor(stopped, workflow, reusable)
+        commit = {"sha": selected["source_sha"], "parents": [{"sha": pins.C60_OPERATING_STOP_MAIN}]}
+        pins.validate_continuation_commit(commit, stopped, selected["source_sha"], selected["run_id"], reusable)
+        for invalid in (
+            stopped | {"successor": selected | {"run_id": pins.C60_OPERATING_STOP_RUN}},
+            stopped | {"successor": selected | {"first_parent": pins.C60_OPERATING_PRESEAL_MAIN}},
+            stopped | {"successor": selected | {"reusable_sha": pins.C60_OPERATING_PRESEAL_SUCCESSOR_REUSABLE}},
+            stopped | {"successor": selected | {"run_attempt": 2}},
+            stopped | {"closed_operating_stop": pending["operating_preseal"]},
+            {key: value for key, value in stopped.items() if key != "operating_preseal"},
         ):
             with self.assertRaises(Denied):
                 pins.validate_continuation_descriptor(invalid, workflow, reusable)
