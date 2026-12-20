@@ -134,6 +134,21 @@ class DiagnosticsTests(unittest.TestCase):
             self.assertEqual(self.record()["reason"], expected)
         self.assertNotIn(b"synthetic-secret", self.log.call_args.args[0])
 
+    def test_operating_stop_diagnostics_are_scoped_and_never_include_private_details(self):
+        cases = (
+            ("operating-outcome", identity.Denied("mutation-instance-drift"), "mutation-instance-drift"),
+            ("operating-outcome", identity.Denied("mutation-instance-drift synthetic-private"), "unclassified"),
+            ("operating-outcome", BlockingIOError("synthetic-private"), "operating-outcome-busy"),
+            ("runtime-selected", identity.Denied("mutation-instance-drift"), "unclassified"),
+            ("runtime-selected", BrokenPipeError("synthetic-private"), "runtime-connection-lost"),
+            ("runtime-selected", identity.Denied("runtime-reply-timeout"), "runtime-reply-timeout"),
+        )
+        for stage, error, expected in cases:
+            with self.subTest(stage=stage, reason=expected), identity._diagnostic_request():
+                identity._diagnostic_failed(stage, error)
+            self.assertEqual((self.record()["stage"], self.record()["reason"]), (stage, expected))
+        self.assertNotIn("synthetic-private", str(self.log.call_args_list))
+
     def test_continuation_origin_phases_allow_only_fixed_read_reasons(self):
         cases = (
             ("continuation-origin-c12", "cleanup-storage-budget", "cleanup-storage-budget"),

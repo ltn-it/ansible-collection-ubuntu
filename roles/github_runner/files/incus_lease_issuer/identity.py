@@ -64,7 +64,7 @@ _DIAGNOSTIC_STAGES = frozenset({
     "namespace-census", "collector-finish", "fence-create", "host-api-grant", "engine-prestart",
     "engine-spawn", "runtime-native-heartbeat",
     "runtime-native-heartbeat-finish", "runtime-native-heartbeat-consume", "runtime-heartbeat-refresh",
-    "runtime-ledger-open", "runtime-challenge-issue",
+    "runtime-ledger-open", "runtime-challenge-issue", "operating-outcome",
 })
 _CONTINUATION_ORIGIN_PHASES = frozenset({
     "continuation-origin-c12", "continuation-origin-c11",
@@ -72,6 +72,16 @@ _CONTINUATION_ORIGIN_PHASES = frozenset({
 })
 _CONTINUATION_ORIGIN_REASONS = frozenset({
     "cleanup-storage-budget", "cleanup-consumers-acquire-unstable",
+})
+_OPERATING_OUTCOME_REASONS = frozenset({
+    "operating-outcome-session-domain", "root-session-lock-drift", "root-session-lock-not-held",
+    "operating-outcome-unknown", "operating-outcome-original-exit", "operating-outcome-capture",
+    "operating-outcome-not-expected-failure", "operating-outcome-not-broker-cancel",
+    "operating-outcome-not-real-expiry", "operating-outcome-root-ready-required",
+    "mutation-instance-inventory", "mutation-instance-operation-held", "mutation-instance-owner",
+    "mutation-instance-state", "mutation-instance-drift", "mutation-stopped-instance-pid",
+    "mutation-stop-readback-scope", "mutation-stop-readback-drift",
+    "operating-outcome-unsafe", "operating-outcome-withdrawal",
 })
 _DIAGNOSTIC_REASONS = frozenset({
     "host-api-authorization-budget", "host-api-authorization-drift", "host-api-baseline-handle-drift",
@@ -171,11 +181,18 @@ def _diagnostic_failed(stage, error):
         if (len(args) == 1 and type(args[0]) is str
                 and (args[0] in _DIAGNOSTIC_REASONS
                      or (stage == "native-assignment" and args[0] in _ASSIGNMENT_HTTP_REASONS.values())
+                     or (stage == "operating-outcome" and args[0] in _OPERATING_OUTCOME_REASONS)
+                     or (stage == "runtime-selected" and args[0] in {"runtime-reply-size", "runtime-reply-timeout",
+                                                                     "runtime-reply-closed"})
                      or (stage in _CONTINUATION_ORIGIN_PHASES
                          and args[0] in _CONTINUATION_ORIGIN_REASONS))):
             reason = args[0]
     elif type(error) is subprocess.TimeoutExpired and stage in _CONTINUATION_ORIGIN_PHASES:
         reason = "subprocess-timeout-expired"
+    elif stage == "operating-outcome" and type(error) is BlockingIOError:
+        reason = "operating-outcome-busy"
+    elif stage == "runtime-selected" and type(error) in {BrokenPipeError, ConnectionResetError}:
+        reason = "runtime-connection-lost"
     _DIAGNOSTIC.set(replace(current, stage=stage, reason=reason))
 
 

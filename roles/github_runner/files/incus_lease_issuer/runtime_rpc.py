@@ -641,6 +641,7 @@ class RuntimeRPC:
                     result = operating_custody.operating_outcome(self._config.path, self._config.sha256,
                         self._registry, selector, store, lease_id)
                     outcome = {"schema": 2, "type": "operating-terminal", "operation": "run", "lease_id": lease_id, "receipt": result}
+                    writing = True
                     _write(connected, outcome)
                     return outcome
                 try:
