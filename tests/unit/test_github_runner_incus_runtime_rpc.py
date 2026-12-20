@@ -243,6 +243,81 @@ class RootRuntimeTests(unittest.TestCase):
                 locate.assert_called_with(bootstrap, "approved", proof, closure_read_only=False)
                 final_native.assert_not_called()
                 receipt.assert_not_called()
+                # The watchdog can bind the original success and remove the fence
+                # during the first catalogue lookup. Only the second connection
+                # may return evidence, after a fresh full check on the closed cell.
+                next_bootstrap = SimpleNamespace(value=bootstrap.value | {"operating_continuation": {
+                    "schema": 57, "closed_operating_result": {"sha256": "f" * 64}}})
+                unsplit = {"schema": 2, "cell": "approved", "operation": "observe-operating"}
+                with (mock.patch.object(runtime_rpc.admission, "_socket"),
+                      mock.patch.object(runtime_rpc, "_read", return_value=unsplit),
+                      mock.patch.object(run_factory, "load_bootstrap", return_value=next_bootstrap),
+                      mock.patch.object(run_factory, "challenge_bootstrap") as challenge):
+                    denied = rpc.handle(object())
+                    challenge.assert_not_called()
+                    self.assertEqual(denied["disposition"], "denied-before-intent")
+                    bind.assert_not_called()
+                    receipt.assert_not_called()
+
+                def locate_during_removal(*args, closure_read_only):
+                    if not closure_read_only:
+                        raise identity.Denied("continuation-twelfth-host-fence-read-drift")
+                    return config
+
+                with mock.patch.object(run_factory, "find_existing_configuration",
+                                       side_effect=locate_during_removal):
+                    pending_record = {**record, "state": "prepared"}
+                    pending_record.pop("native_terminal", None)
+                    observed = {**done, "state": "retained"}
+                    read_store.side_effect = [pending_record, pending_record, observed, observed, observed]
+                    observe_terminal.reset_mock()
+                    with (mock.patch.object(runtime_rpc.admission, "_socket"),
+                          mock.patch.object(runtime_rpc, "_read", return_value=unsplit | {"closure_handoff": True}),
+                          mock.patch.object(run_factory, "load_bootstrap", return_value=next_bootstrap)):
+                        result = rpc.handle(object())
+                    self.assertEqual(result, pending)
+                    observe_terminal.assert_not_called()
+                    bind.assert_not_called()
+                    final_native.assert_not_called()
+                    receipt.assert_not_called()
+                    read_store.side_effect = lambda _: observed | {"effects": {"effect": {"state": "unknown"}}}
+                    with self.assertRaisesRegex(identity.Denied, "runtime-observer-cleanup-unknown"):
+                        rpc._observe(object(), next_bootstrap, "approved", "observe-operating",
+                                     allow_closure_handoff=True)
+                    read_store.side_effect = lambda _: pending_record
+                    with (mock.patch.object(runtime_rpc.time, "monotonic", return_value=0) as clock,
+                          mock.patch.object(runtime_rpc.time, "sleep", side_effect=lambda _: setattr(clock, "return_value", 61))):
+                        with self.assertRaisesRegex(identity.Denied, "runtime-observer-wait-held"):
+                            rpc._observe(object(), next_bootstrap, "approved", "observe-operating",
+                                         allow_closure_handoff=True)
+                    for terminal in ({"conclusion": "failure"}, {}):
+                        read_store.side_effect = lambda _: observed | {"native_terminal": terminal}
+                        with self.assertRaisesRegex(identity.Denied, "runtime-observer-closure-binding"):
+                            rpc._observe(object(), next_bootstrap, "approved", "observe-operating",
+                                         allow_closure_handoff=True)
+                    read_store.side_effect = lambda _: observed
+                    policy.return_value = {"retention_seconds": 14400}
+                    with self.assertRaisesRegex(identity.Denied, "runtime-observer-closure-binding"):
+                        rpc._observe(object(), next_bootstrap, "approved", "observe-operating",
+                                     allow_closure_handoff=True)
+                    policy.return_value = {"retention_seconds": 0}
+                    read_store.side_effect = lambda _: done
+                    final_native.side_effect = identity.Denied("bootstrap-native-expired")
+                    with self.assertRaisesRegex(identity.Denied, "bootstrap-native-expired"):
+                        rpc._observe(object(), next_bootstrap, "approved", "observe-operating",
+                                     closure_lease_id=self.lease)
+                    final_native.assert_called_once()
+                    final_native.reset_mock()
+                    final_native.side_effect = None
+                    with (mock.patch.object(runtime_rpc.admission, "_socket"),
+                          mock.patch.object(runtime_rpc, "_read", return_value=unsplit | {"closure_lease_id": self.lease}),
+                          mock.patch.object(run_factory, "load_bootstrap", return_value=next_bootstrap)):
+                        finished = rpc.handle(object())
+                    self.assertEqual(finished["type"], "operating-receipt")
+                    final_native.assert_called_once()
+                    final_native.reset_mock()
+                    receipt.reset_mock()
+                    bind.assert_not_called()
                 old = SimpleNamespace(value=bootstrap.value | {"operating_continuation": {"schema": 56}})
                 for source, seconds in ((old, 0), (bootstrap, 14400)):
                     policy.return_value = {"retention_seconds": seconds}

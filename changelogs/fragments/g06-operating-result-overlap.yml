@@ -1,0 +1,5 @@
+---
+bugfixes:
+  - Let the watchdog bind the original operating job result while it removes the network rule.
+    The first observer connection waits for verified success and returns only a pending reference.
+    A fresh connection must verify the closed lease and host before returning the receipt.
