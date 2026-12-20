@@ -1,0 +1,5 @@
+---
+bugfixes:
+  - Keep the original operating outcome when Incus retires the verified stop task between reads.
+    Require two matching observations of the stopped VM and
+    prevent duplicate terminal replies after a transport failure.

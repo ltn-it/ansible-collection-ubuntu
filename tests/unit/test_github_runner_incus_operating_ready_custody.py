@@ -12,6 +12,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import socket
+import struct
 import sys
 import threading
 from types import SimpleNamespace
@@ -25,7 +27,7 @@ import test_github_runner_incus_mutation as mutation_fixtures
 import test_github_runner_incus_preparation as preparation_fixtures
 from incus_lease_issuer import (cell_contract, engine_policy, engine_executor,
     identity, incus_admin, incus_mutation, ledger, network_fence, operating_cells, operating_custody as custody,
-    policy_registry, preparation, root_session)
+    policy_registry, preparation, root_session, runtime_rpc)
 from incus_lease_issuer.identity import Denied
 
 CASE = "failure"
@@ -209,6 +211,9 @@ class RootOperatingReadyCustodyTests(unittest.TestCase):
 
     def stopped_and_withdrawn(self):
         self.state(False)
+        self.withdrawn()
+
+    def withdrawn(self):
         # Explicit modeled kernel withdrawal, AFTER real ELF terminal readback.
         self.assertIsNotNone(self.owned.returncode)
         for operation, target in (("engine-stop", "engine:lit-lease-" + self.lease),
@@ -317,6 +322,192 @@ class RootOperatingReadyCustodyTests(unittest.TestCase):
         self.assertNotIn("quality_pass", result)
         self.assertIsNone(result["terminal_at"])
         self.assertIsNone(result["retain_until"])
+
+    def completed_stop(self):
+        self.launch()
+        self.ready()
+        self.assertEqual(self.supervisor.finish(self.owned).exit_code, 23)
+        self.withdrawn()
+        self.owned.release()  # wait_for_exit releases the original owner before handing off to STOP.
+        original = self.server.handle
+        url = "/1.0/instances/" + self.target["instance"] + "/state?project=" + self.target["project"]
+        operations = "/1.0/operations?project=" + self.target["project"] + "&recursion=1"
+        task = {"id": mutation_fixtures.OPERATION, "class": "task", "status_code": 200,
+                "status": "Success", "err": ""}
+        completed = {"success": [task]}
+        samples = []
+
+        def handle(method, path, body):
+            if method == "PUT" and path == url:
+                self.state(False)
+                self.server.resources[operations] = completed
+                self.server.operation_code = 200
+                return mutation_fixtures.reply(mutation_fixtures.envelope({"id": task["id"], "class": "task"},
+                    type="async", status="Operation created", status_code=100,
+                    operation="/1.0/operations/" + task["id"]), 202)
+            if method == "GET" and path == operations and samples:
+                inventory, uuid = samples.pop(0)
+                self.vm["config"]["volatile.uuid"] = uuid
+                return mutation_fixtures.reply(mutation_fixtures.envelope(inventory))
+            return original(method, path, body)
+
+        self.server.handle = handle
+        rpc = runtime_rpc.RuntimeRPC(str(self.runtime), self.runtime_sha)
+        with self.retained_model(), mock.patch.object(engine_executor, "_drained"), \
+                mock.patch.object(network_fence, "verify_disabled"):
+            stopped = rpc._stop_remote_after_abort(self.store, self.lease, SELECTOR, wait_seconds=5)
+        before = self.store.read(self.lease)
+        effect = before["effects"][stopped.effect_id]
+        self.assertEqual((effect["state"], effect["incus_operation_id"]), ("verified", task["id"]))
+        return rpc, url, task, completed, samples
+
+    def test_retained_receipt_rechecks_the_completed_stop_and_rejects_late_uuid_drift(self):
+        from test_github_runner_incus_engine_graph_prune import RootGraphPruneTests
+
+        _, url, _, completed, samples = self.completed_stop()
+        # Reuse the native-terminal fixture with this same original exit and STOP.
+        graph = RootGraphPruneTests()
+        graph.io, graph.registry, graph.store, graph.lease = self, self.registry, self.store, self.lease
+        graph.bind_terminal()
+
+        def remove(_path, _sha, owner, store, _worker, _config):
+            effect = store.begin(owner.lease_id, "fence-remove", "fence:" + owner.lease_id)
+            store.record(owner.lease_id, effect, "verified", evidence_sha256="e" * 64)
+
+        with graph.model(), mock.patch.object(network_fence, "remove", side_effect=remove):
+            custody.retain_stopped(str(self.runtime), self.runtime_sha, self.registry, SELECTOR, self.store, self.lease)
+        before = self.store.read(self.lease)
+        start = len(self.server.requests)
+
+        def retained_receipt(last_uuid):
+            samples.extend([(completed, UUID), ({}, UUID), ({}, last_uuid)])
+            with graph.model(), graph.session() as (_, _, session):
+                return custody.operating_outcome(str(self.runtime), self.runtime_sha, self.registry, SELECTOR,
+                                                 self.store, self.lease, retained=True, session=session)
+
+        result = retained_receipt(UUID)
+        self.assertFalse(samples)
+        self.assertEqual(result["state"], "retained")
+        self.assertEqual(result["terminal_at"], before["custody"]["terminal_at"])
+        self.assertEqual(result["retain_until"], before["custody"]["retain_until"])
+        with self.assertRaisesRegex(Denied, "mutation-instance-drift"):
+            retained_receipt("abcd1234-1234-4234-8234-123456789abc")
+        self.assertFalse(samples)
+        self.assertEqual(self.store.read(self.lease), before)
+        self.assertEqual(sum(r[:2] == ("PUT", url) for r in self.server.requests), 1)
+        self.assertTrue(all(method == "GET" for method, _, _ in self.server.requests[start:]))
+
+    def test_completed_stop_can_leave_inventory_once_before_the_terminal_read(self):
+        rpc, url, task, completed, samples = self.completed_stop()
+        before = self.store.read(self.lease)
+        start = len(self.server.requests)
+        samples.extend([(completed, UUID), ({}, UUID), ({}, UUID)])
+        result = self.outcome()
+        self.assertFalse(samples)
+        self.assertEqual(result["raw_exit"], {"code": 23, "signal": None})
+        sender, receiver = socket.socketpair()
+        with sender, receiver:
+            receiver.settimeout(2)
+            terminal = {"schema": 2, "type": "operating-terminal", "operation": "run",
+                        "lease_id": self.lease, "receipt": result}
+            runtime_rpc._write(sender, terminal)
+            sender.shutdown(socket.SHUT_WR)
+            size, = struct.unpack("!I", receiver.recv(4, socket.MSG_WAITALL))
+            self.assertEqual(identity.decode_json(receiver.recv(size, socket.MSG_WAITALL)), terminal)
+            self.assertEqual(receiver.recv(1), b"")
+        # A failed terminal send reaches the existing owner-retention boundary.
+        # A verified STOP permits only readback, never another PUT.
+        sender, receiver = socket.socketpair()
+        receiver.close()
+        with sender, self.assertRaises(BrokenPipeError):
+            runtime_rpc._write(sender, terminal)
+        with self.retained_model(), mock.patch.object(engine_executor, "_drained"), \
+                mock.patch.object(network_fence, "verify_disabled"):
+            rpc._retain_after_failure(self.store, self.lease, SELECTOR, self.engine.receipt)
+        other = "abcd1234-1234-4234-8234-123456789abc"
+        for label, sequence, reason in (
+            ("foreign", [({"success": [dict(task, id=other)]}, UUID)], "mutation-instance-operation-held"),
+            ("pending", [({"running": [dict(task, status="Running", status_code=103)]}, UUID)],
+             "mutation-instance-operation-held"),
+            ("reappeared", [(completed, UUID), ({}, UUID), (completed, UUID)], "mutation-instance-drift"),
+            ("replaced", [(completed, UUID), ({}, other)], "mutation-instance-drift"),
+            ("replaced-late", [(completed, UUID), ({}, UUID), ({}, other)], "mutation-instance-drift"),
+        ):
+            samples.extend(sequence)
+            with self.subTest(case=label), self.assertRaisesRegex(Denied, reason):
+                self.outcome()
+            self.assertFalse(samples)
+        self.assertEqual(self.store.read(self.lease), before)
+        self.assertEqual(sum(r[:2] == ("PUT", url) for r in self.server.requests), 1)
+        self.assertTrue(all(method == "GET" for method, _, _ in self.server.requests[start:]))
+
+    def test_dispatch_preserves_original_owner_after_partial_operating_terminal(self):
+        from contextlib import ExitStack
+        from incus_lease_issuer import runtime_entry
+
+        rpc, url, _, _, _ = self.completed_stop()
+        before = self.store.read(self.lease)
+        expected = {"schema": 2, "type": "operating-terminal", "operation": "run",
+                    "lease_id": self.lease, "receipt": self.outcome()}
+        encoded = engine_policy._canonical(expected)
+        terminal = struct.pack("!I", len(encoded)) + encoded
+
+        class CutTerminal(socket.socket):
+            attempts = 0
+
+            def send(self, data, flags=0):
+                if self.attempts:
+                    self.attempts += 1
+                    raise BrokenPipeError()
+                if data == terminal:
+                    self.attempts = 1
+                    return super().send(data[:7], flags)
+                return super().send(data, flags)
+
+        # Model admission and the already completed start/wait only. Dispatch,
+        # STOP readback, frame delivery and owner retention use production code.
+        worker = object()
+        nonce = "1" * 64
+        who = SimpleNamespace(valid_until=before["authorizations"][-1]["valid_until"])
+        admission = runtime_rpc.admission
+        sender, receiver = socket.socketpair()
+        with CutTerminal(fileno=sender.detach()) as server, receiver, ExitStack() as stack:
+            def patch(*args, **kwargs):
+                return stack.enter_context(mock.patch.object(*args, **kwargs))
+
+            stack.enter_context(self.retained_model())
+            patch(admission, "_worker", return_value=worker)
+            patch(admission, "_controls", return_value=((),))
+            patch(runtime_rpc, "_open_runtime_challenge", return_value=(self.store, {"nonce": nonce}))
+            patch(runtime_rpc, "_authentication", return_value={"nonce": nonce, "token": "", "api_token": ""})
+            patch(admission, "verify_runtime_native", return_value=SimpleNamespace(nonce=nonce))
+            patch(admission, "_require_native", return_value=(worker, who))
+            patch(self.store, "runtime_prepare", return_value=self.lease)
+            patch(self.store, "shutdown")
+            patch(runtime_entry, "_initial_effects_deadline")
+            patch(preparation, "_prepare_locked", return_value=self.engine.receipt)
+            patch(cell_contract, "prepare_cell", return_value=self.engine.prepared)
+            patch(engine_policy, "compile_engine_policy", return_value=self.engine.manifest)
+            patch(engine_executor, "_create_slice")
+            patch(network_fence, "create")
+            patch(network_fence, "renew")
+            patch(engine_executor, "_start_locked")
+            patch(engine_executor, "wait_for_exit")
+            patch(engine_executor, "_drained")
+            patch(network_fence, "verify_disabled")
+            retain = patch(rpc, "_retain_after_failure", wraps=rpc._retain_after_failure)
+            with self.assertRaisesRegex(Denied, "runtime-delivery-unknown"):
+                rpc._handle_selected(server, (SELECTOR, "run"))
+            retain.assert_called_once_with(self.store, self.lease, SELECTOR, self.engine.receipt)
+            self.assertEqual(server.attempts, 2)  # Prefix, broken remainder, no failure frame.
+            server.shutdown(socket.SHUT_WR)
+            receiver.settimeout(2)
+            for kind in ("challenge", "accepted"):
+                size, = struct.unpack("!I", receiver.recv(4, socket.MSG_WAITALL))
+                self.assertEqual(identity.decode_json(receiver.recv(size, socket.MSG_WAITALL))["type"], kind)
+            self.assertEqual(receiver.recv(8, socket.MSG_WAITALL), terminal[:7])
+        self.assertEqual(self.store.read(self.lease), before)
+        self.assertEqual(sum(r[:2] == ("PUT", url) for r in self.server.requests), 1)
 
     def test_wrong_uuid_or_devices_or_foreign_inventory_never_writes_ack(self):
         self.launch()
