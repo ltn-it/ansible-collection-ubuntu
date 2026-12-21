@@ -72,6 +72,33 @@ def receive(connected):
 
 
 class RuntimeGuardTests(unittest.TestCase):
+    def test_observer_operation_matches_the_selected_cell_before_dispatch(self):
+        from incus_lease_issuer import run_factory
+
+        rpc = runtime_rpc.BootstrapRuntimeRPC("/private/bootstrap", "5" * 64)
+        cells = {"profile": {"kind": "business"}, "approved": {"kind": "operating"}}
+        bootstrap = SimpleNamespace(value={"cells": cells, "operating_continuation": {
+            "schema": 57, "closed_operating_result": {"sha256": "f" * 64}}})
+        with (mock.patch.object(runtime_rpc.admission, "_socket"),
+              mock.patch.object(runtime_rpc, "_read") as read,
+              mock.patch.object(runtime_rpc, "_write"),
+              mock.patch.object(run_factory, "load_bootstrap", return_value=bootstrap),
+              mock.patch.object(rpc, "_observe", return_value={"dispatched": True}) as observe):
+            for cell in ("approved", "profile", "unknown"):
+                for operation in ("observe-profile", "observe-operating"):
+                    for fields in ({}, {"closure_handoff": True}, {"closure_lease_id": "a" * 32}):
+                        with self.subTest(cell=cell, operation=operation, fields=fields):
+                            read.return_value = {"schema": 2, "cell": cell, "operation": operation, **fields}
+                            observe.reset_mock()
+                            reply = rpc.handle(object())
+                            if ((cell == "profile" and operation == "observe-profile")
+                                    or (cell == "approved" and operation == "observe-operating" and fields)):
+                                self.assertEqual(reply, {"dispatched": True})
+                                observe.assert_called_once()
+                            else:
+                                self.assertEqual(reply["disposition"], "denied-before-intent")
+                                observe.assert_not_called()
+
     def test_root_no_caller_registry_transport_or_claim_hooks(self):
         with mock.patch.object(os, "geteuid", return_value=2101):
             with self.assertRaisesRegex(Denied, "runtime-root-required"):
@@ -246,7 +273,8 @@ class RootRuntimeTests(unittest.TestCase):
                 # The watchdog can bind the original success and remove the fence
                 # during the first catalogue lookup. Only the second connection
                 # may return evidence, after a fresh full check on the closed cell.
-                next_bootstrap = SimpleNamespace(value=bootstrap.value | {"operating_continuation": {
+                next_bootstrap = SimpleNamespace(value=bootstrap.value | {
+                    "cells": {"approved": {"kind": "operating"}}, "operating_continuation": {
                     "schema": 57, "closed_operating_result": {"sha256": "f" * 64}}})
                 unsplit = {"schema": 2, "cell": "approved", "operation": "observe-operating"}
                 with (mock.patch.object(runtime_rpc.admission, "_socket"),

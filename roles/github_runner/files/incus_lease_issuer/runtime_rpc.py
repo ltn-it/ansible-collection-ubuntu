@@ -1082,6 +1082,11 @@ class BootstrapRuntimeRPC:
                 self._check_anchor()
             if operation in OBSERVER_OPERATIONS:
                 require("configuration" not in message, "runtime-observer-no-admission-locator")
+                # Choose the observer from the validated cell before issuing a challenge.
+                cell = bootstrap.value["cells"].get(selector)
+                require(cell is not None, "bootstrap-selector")
+                require((cell["kind"], operation) in {("business", "observe-profile"),
+                                                      ("operating", "observe-operating")}, "bootstrap-cell-kind")
                 if _watchdog_only_observer(bootstrap, operation):
                     require(closure_handoff or closure_after_handoff, "runtime-observer-closure-binding")
                 staging = True  # Native terminal readback may be durably recorded.

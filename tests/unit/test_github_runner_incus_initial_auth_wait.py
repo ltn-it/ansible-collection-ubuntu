@@ -293,9 +293,8 @@ class InitialChallengeTests(unittest.TestCase):
         self.addCleanup(peer.close)
 
         def measured_readiness(readable, writable, exceptional, timeout):
-            # Six retained-history scans plus the controller reads can pass
-            # the former 180-second client ceiling while the Root proof is live.
-            return (readable, writable, exceptional) if timeout > 192 else ([], [], [])
+            # Native result verification can outlast the separate 240 s suite wait.
+            return (readable, writable, exceptional) if timeout > 240 else ([], [], [])
 
         for observe, arguments in ((client.observe_profile, ("heavy", "keycloak-heavy", "ubuntu-24.04")),
                                    (client.observe_operating, ("failure",))):
@@ -307,7 +306,7 @@ class InitialChallengeTests(unittest.TestCase):
                 with self.assertRaises(client.ClientDenied):
                     observe(*arguments)
             self.assertEqual(authenticate.call_count, 1)
-            self.assertEqual(wait.call_args.args[-1], 240)
+            self.assertEqual(wait.call_args.args[-1], 300)
             read_frame.assert_called_once_with(connection)
             self.assertEqual(client.FRAME_SECONDS, 5)
 
