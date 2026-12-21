@@ -809,6 +809,12 @@ def _operating_closed_receipt(configuration, registry, selector, store, lease_id
         return receipt | {"state": "closed"}
 
 
+def _watchdog_only_observer(bootstrap, operation):
+    continuation = bootstrap.value.get("operating_continuation", {})
+    return (operation == "observe-operating" and continuation.get("schema") == 57
+            and "closed_operating_result" in continuation)
+
+
 class BootstrapRuntimeRPC:
     """Repeatable native Main intake, then separately fresh actual admission.
 
@@ -894,12 +900,16 @@ class BootstrapRuntimeRPC:
         proof = run_factory.verify_bootstrap_native(connected, bootstrap, selector, request["nonce"],
             request["token"], request["api_token"], purpose="observer",
             observer_expires_at=challenge.get("expires_at") if wait_for_ledger else None, observer_request=observer_request)
+        continuation = bootstrap.value.get("operating_continuation", {})
+        # The watchdog owns terminal binding for this successor. While it
+        # withdraws the fence the first socket can only report pending. The
+        # second socket checks the closed cell and full origin before reply.
+        pending_only = _watchdog_only_observer(bootstrap, operation) and closure_lease_id is None
         configuration = run_factory.find_existing_configuration(
-            bootstrap, selector, proof, closure_read_only=closure_lease_id is not None)
+            bootstrap, selector, proof, closure_read_only=pending_only or closure_lease_id is not None)
         # Recheck the observer identity before reading the original lease.
         # Only the normal path can bind a terminal; it checks the host before
         # touching the ledger. Both paths check the full host before signing.
-        continuation = bootstrap.value.get("operating_continuation", {})
         require_reader = (run_factory.require_bootstrap_observer_reader if continuation.get("schema") in {26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57}
                           else run_factory.require_bootstrap_native)
         _, who, remaining = require_reader(proof, connected, proof.policy, request["token"], request["api_token"])
@@ -928,7 +938,7 @@ class BootstrapRuntimeRPC:
             lease_id = matches[0]
             if closure_lease_id is not None:
                 require(closure_lease_id == lease_id, "runtime-observer-original-lease")
-            else:
+            elif not pending_only:
                 while "native_terminal" not in read_ledger(lambda: store.read(lease_id)):
                     terminal = read_ledger(lambda: operating_custody.observe_native_terminal(
                         runtime._registry, selector, store, lease_id, api_token=request["api_token"]))
@@ -946,22 +956,24 @@ class BootstrapRuntimeRPC:
                         time.sleep(min(0.05, max(0, end - time.monotonic())))
                     else:
                         break
-            if not wait_for_ledger or (operation == "observe-operating" and closure_lease_id is None):
+            if not wait_for_ledger or (operation == "observe-operating" and closure_lease_id is None and not pending_only):
                 end = time.monotonic() + min(120, remaining)
             while True:
                 require(time.monotonic() < end, "runtime-observer-wait-held")
                 record = read_ledger(lambda: store.read(lease_id))
                 if operation == "observe-operating" and (allow_closure_handoff or closure_lease_id is not None):
-                    # Only the first socket can bind the original terminal. A
-                    # pending frame is not a receipt. The second socket must
-                    # find the same successful execution on its own and check
-                    # the closed record and the full host before replying.
+                    if pending_only:
+                        require(not any(row["state"] == "unknown" for row in record["effects"].values()),
+                                "runtime-observer-cleanup-unknown")
+                        if "native_terminal" not in record:
+                            time.sleep(min(1, max(0, end - time.monotonic())))
+                            continue
                     eligible = (continuation.get("schema") == 57
                                 and record.get("native_terminal", {}).get("conclusion") == "success"
                                 and read_ledger(lambda: store.read_policy(record["policy_sha256"]))["retention_seconds"] == 0)
-                    if closure_lease_id is not None:
+                    if closure_lease_id is not None or pending_only:
                         require(eligible, "runtime-observer-closure-binding")
-                    elif eligible:
+                    if closure_lease_id is None and eligible:
                         require_reader(proof, connected, proof.policy, request["token"], request["api_token"])
                         del request["token"], request["api_token"]
                         outcome = {"schema": 2, "type": "observer-pending", "operation": operation,
@@ -1070,6 +1082,13 @@ class BootstrapRuntimeRPC:
                 self._check_anchor()
             if operation in OBSERVER_OPERATIONS:
                 require("configuration" not in message, "runtime-observer-no-admission-locator")
+                # Choose the observer from the validated cell before issuing a challenge.
+                cell = bootstrap.value["cells"].get(selector)
+                require(cell is not None, "bootstrap-selector")
+                require((cell["kind"], operation) in {("business", "observe-profile"),
+                                                      ("operating", "observe-operating")}, "bootstrap-cell-kind")
+                if _watchdog_only_observer(bootstrap, operation):
+                    require(closure_handoff or closure_after_handoff, "runtime-observer-closure-binding")
                 staging = True  # Native terminal readback may be durably recorded.
                 return self._observe(connected, bootstrap, selector, operation, allow_closure_handoff=closure_handoff,
                                      closure_lease_id=message.get("closure_lease_id"), challenge_deadline=challenge_deadline)

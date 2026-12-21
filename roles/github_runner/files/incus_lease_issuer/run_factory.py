@@ -314,7 +314,8 @@ def _controls(bootstrap, *, observer_until=None):
         for field in ("closed_vm", "closed_renewal", "closed_heartbeat", "successful_heavy", "closed_acceptance",
                       "closed_acceptance_renewal", "closed_acceptance_pre_engine", "closed_acceptance_capture",
                       "closed_acceptance_upload", "closed_acceptance_observer", "successful_acceptance",
-                      "closed_operating_failure", "closed_operating_observer", "closed_operating_stop"):
+                      "closed_operating_failure", "closed_operating_observer", "closed_operating_stop",
+                      "closed_operating_result"):
             if field in qualified[0]:
                 closed, closed_stamp = _c60_closed_vm_receipt(qualified[0], field)
                 controls["operating_continuation"].update({f"{field}_sha256": ledger.digest(closed),
@@ -423,7 +424,8 @@ def _continuation_receipt(value):
         for field in ("closed_vm", "closed_renewal", "closed_heartbeat", "successful_heavy", "closed_acceptance",
                       "closed_acceptance_renewal", "closed_acceptance_pre_engine", "closed_acceptance_capture",
                       "closed_acceptance_upload", "closed_acceptance_observer", "successful_acceptance",
-                      "closed_operating_failure", "closed_operating_observer", "closed_operating_stop"):
+                      "closed_operating_failure", "closed_operating_observer", "closed_operating_stop",
+                      "closed_operating_result"):
             if field in descriptor:
                 _c60_closed_vm_receipt(descriptor, field)
         if "unsealed_intake" in descriptor:
@@ -616,6 +618,8 @@ def _c60_closed_vm_receipt(descriptor, field="closed_vm"):
         return operating_cells.validate_c60_acceptance_final_observer(value), stamp
     if field == "closed_acceptance_pre_engine":
         return operating_cells.validate_c60_closed_acceptance_pre_engine(value), stamp
+    if field == "closed_operating_result":
+        return operating_cells.validate_c60_operating_result(value), stamp
     if field == "closed_operating_stop":
         return operating_cells.validate_c60_operating_stop(value), stamp
     if field == "closed_operating_observer":
@@ -796,6 +800,8 @@ def _fifty_seventh_retired_catalogues(descriptor, receipt):
         intake[entry["name"]] = entry["inventory_sha256"]
     if "closed_operating_stop" in descriptor:
         extend_closed_catalogues("closed_operating_stop")
+    if "closed_operating_result" in descriptor:
+        extend_closed_catalogues("closed_operating_result")
     return extended
 
 
@@ -1441,10 +1447,16 @@ def _continuation_origin_observations(bootstrap, qualified):
                 reason="continuation-c60-operating-preseal")
         # The newest withdrawal owns the retained common host gate. Each
         # older lease still has its original archive and absence verified.
+        if "closed_operating_result" in descriptor:
+            closed, _ = _c60_closed_vm_receipt(descriptor, "closed_operating_result")
+            current_successor = _revalidate_closed_vm(
+                closed["retirement"], receipt, bootstrap.value["ledger_path"], raw_successor,
+                native_cleanup=True, latest_closed=closed,
+            )
         if "closed_operating_stop" in descriptor:
             closed, _ = _c60_closed_vm_receipt(descriptor, "closed_operating_stop")
             current_successor = _revalidate_closed_vm(
-                closed["retirement"], receipt, bootstrap.value["ledger_path"], raw_successor,
+                closed["retirement"], receipt, bootstrap.value["ledger_path"], current_successor or raw_successor,
                 native_cleanup=True, latest_closed=closed,
             )
         if "closed_operating_observer" in descriptor:
@@ -1878,7 +1890,18 @@ def _revalidate_closed_vm(retirement, previous, successor_bank, successor, *,
     operating_failure = latest_closed is not None and "previous_operating_unsealed_intake_sha256" in latest_closed
     operating_observer = latest_closed is not None and "previous_operating_closed_failure_sha256" in latest_closed
     operating_stop = latest_closed is not None and "previous_operating_preseal_sha256" in latest_closed
-    if operating_stop:
+    operating_result = latest_closed is not None and "previous_operating_stop_sha256" in latest_closed
+    if operating_result:
+        operating_cells.validate_c60_operating_result(latest_closed)
+        require(native_cleanup and previous["schema"] == 57 and retirement == latest_closed["retirement"],
+                "continuation-c60-operating-result-history")
+        generation, reusable = 57, constants.C60_OPERATING_STOP_SUCCESSOR_REUSABLE
+        bootstrap_sha = constants.C60_OPERATING_RESULT_BOOTSTRAP
+        source, run_id, job = (constants.C60_OPERATING_RESULT_MAIN, constants.C60_OPERATING_RESULT_RUN,
+                               constants.C60_OPERATING_RESULT_CHECKS[0])
+        lease_id, native_terminal_sha = latest_closed["lease_id"], latest_closed["native_terminal_sha256"]
+        archive_sha = latest_closed["private_archive"]["sha256"]
+    elif operating_stop:
         operating_cells.validate_c60_operating_stop(latest_closed)
         require(native_cleanup and previous["schema"] == 57 and retirement == latest_closed["retirement"],
                 "continuation-c60-operating-stop-history")
@@ -2080,7 +2103,7 @@ def _revalidate_closed_vm(retirement, previous, successor_bank, successor, *,
                                                          revalidating=True)
     registry = policy_registry.load_registry(configuration.registry_path, configuration.registry_sha256)
     selector = sealed["invocation"]["selector"]
-    if operating_failure or operating_observer or operating_stop:
+    if operating_failure or operating_observer or operating_stop or operating_result:
         require(selector == operating_cells.selector("failure"), "continuation-c60-operating-closed-selector")
     config, _, _ = preparation._config(configuration.preparation_config_path, configuration.preparation_config_sha256)
     closure = None
@@ -2103,7 +2126,8 @@ def _revalidate_closed_vm(retirement, previous, successor_bank, successor, *,
         record = store.read(lease_id)
         terminal = record["native_terminal"]
         require(ledger.digest(record) == retirement["closed_record_sha256"] and record["state"] == "closed"
-                and terminal["conclusion"] == ("success" if execution_succeeded or operating_observer else "failure"),
+                and terminal["conclusion"] == ("success" if execution_succeeded or operating_observer or operating_result
+                                                 else "failure"),
                 "continuation-closed-vm-record")
         if final_observer_failed:
             from . import operating_custody
@@ -2140,7 +2164,7 @@ def _revalidate_closed_vm(retirement, previous, successor_bank, successor, *,
         else:
             require(record["owned_instance"]["uuid"] == record["custody"]["instance_uuid"],
                     "continuation-closed-vm-record")
-            if operating_failure or operating_observer or operating_stop:
+            if operating_failure or operating_observer or operating_stop or operating_result:
                 require(record["owned_instance"]["uuid"] == latest_closed["instance_uuid"],
                         "continuation-c60-operating-closed-uuid")
         if closure is None:
@@ -5015,6 +5039,10 @@ def _continuation_native_histories(get, descriptor, receipt, *, allow_resume=Non
             failed, _ = _c60_closed_vm_receipt(descriptor, "closed_operating_stop")
             families.append((_continuation_c60_operating_stop_native, {}, failed["native"],
                              "continuation-c60-operating-stop-native-drift"))
+        if "closed_operating_result" in descriptor:
+            failed, _ = _c60_closed_vm_receipt(descriptor, "closed_operating_result")
+            families.append((_continuation_c60_operating_result_native, {}, failed["native"],
+                             "continuation-c60-operating-result-native-drift"))
     retry_lock = threading.Lock()
     retry_workers = {}
     retry_total = 0
@@ -6869,3 +6897,9 @@ def _continuation_c60_operating_stop_native(get):
     return _terminal_family(get, operating_cells.C60_OPERATING_STOP_RUN,
                             operating_cells.C60_OPERATING_STOP_CHECKS,
                             operating_cells.c60_operating_stop_native_projection)
+
+
+def _continuation_c60_operating_result_native(get):
+    return _terminal_family(get, operating_cells.C60_OPERATING_RESULT_RUN,
+                            operating_cells.C60_OPERATING_RESULT_CHECKS,
+                            operating_cells.c60_operating_result_native_projection)
