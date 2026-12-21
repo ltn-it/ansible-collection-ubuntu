@@ -172,6 +172,7 @@ class RootRuntimeTests(unittest.TestCase):
                               check_run_id=origin["check_run_id"] + 1, caller_sha=origin["source_sha"],
                               reusable_sha=origin["reusable_sha"])
         bootstrap = SimpleNamespace(value={"runtime": {"authentication_timeout_seconds": 5},
+                                           "cells": {"approved": {"kind": "operating"}},
                                            "operating_continuation": {"schema": 57}})
         proof = SimpleNamespace(policy=object())
         config = SimpleNamespace(runtime_config_path=str(self.config), runtime_config_sha256=self.sha)
@@ -274,8 +275,7 @@ class RootRuntimeTests(unittest.TestCase):
                 # during the first catalogue lookup. Only the second connection
                 # may return evidence, after a fresh full check on the closed cell.
                 next_bootstrap = SimpleNamespace(value=bootstrap.value | {
-                    "cells": {"approved": {"kind": "operating"}}, "operating_continuation": {
-                    "schema": 57, "closed_operating_result": {"sha256": "f" * 64}}})
+                    "operating_continuation": {"schema": 57, "closed_operating_result": {"sha256": "f" * 64}}})
                 unsplit = {"schema": 2, "cell": "approved", "operation": "observe-operating"}
                 with (mock.patch.object(runtime_rpc.admission, "_socket"),
                       mock.patch.object(runtime_rpc, "_read", return_value=unsplit),
