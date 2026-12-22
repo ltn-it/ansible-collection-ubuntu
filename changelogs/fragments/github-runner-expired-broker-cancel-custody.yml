@@ -1,0 +1,6 @@
+---
+bugfixes:
+  - >-
+    github_runner - Allow cleanup of a retained broker-cancel VM after verified
+    authorization expiry and engine exit 137 while preserving the original failure
+    and private archive.

@@ -675,7 +675,7 @@ def tick_runtime(root_config_path, expected_sha256, snapshot_manifest_sha256, *,
 @identity._diagnostic_step("operating-outcome")
 def operating_outcome(root_config_path, expected_sha256, registry, selector, store, lease_id, *, retained=False, session=None):
     """Closed-case negative proof, never a business quality/PASS receipt."""
-    from . import cell_contract, incus_admin, incus_mutation, network_fence, operating_cells, preparation, root_session
+    from . import cell_contract, operating_cells, preparation, root_session
     from contextlib import nullcontext
     require(type(retained) is bool, "operating-outcome-purpose")
     reference = _preparation_reference(root_config_path, expected_sha256)
@@ -711,28 +711,7 @@ def operating_outcome(root_config_path, expected_sha256, registry, selector, sto
                     and store._now() >= record["authorization_expired_at"]
                     and (actual["signal"] is not None or actual["exit_code"] != 0),
                     "operating-outcome-not-real-expiry")
-        require("owned_instance" in record, "operating-outcome-ready-not-bound")
-        observed_owner = record["owned_instance"]
-        validate_instance_record(observed_owner, record, lease_id)
-        ready_frame = {"schema": 1, "state": "operating-ready", "case": case, "lease_id": lease_id,
-                       "instance_uuid": observed_owner["uuid"]}
-        require(any(row["operation"] == "operating-ready" and row["target"] == "operating:" + lease_id
-                    and row["state"] == "verified" and row.get("evidence_sha256") == ledger.digest(ready_frame)
-                    for row in record["effects"].values()), "operating-outcome-root-ready-required")
-        target = owner.incus
-        fingerprint = owner.creator_targets["certificate-create"].removeprefix("certificate:")
-        client = incus_admin.RootIncusAdmin(incus_admin.AdminTarget(config.incus_socket_path, target["project"],
-            target["network"], "default", target["pool"], (fingerprint,), target["instance"]))
-        cleanup = incus_mutation.RootIncusCleanup(client, owner, store)
-        native = cleanup.stop_inventory(include_uuid=True, completed_record=record)
-        require(native["state"] == "stopped_observed" and cleanup.certificates_absent()
-                and client.instance().get("config", {}).get("volatile.uuid") == observed_owner["uuid"],
-                "operating-outcome-unsafe")
-        network_fence.verify_disabled(owner, store, ledger.Worker(**record["worker"]), config)
-        for operation, target_name in (("engine-stop", "engine:lit-lease-" + lease_id),
-                                      ("fence-disable", "fence:" + lease_id)):
-            require(any(row["operation"] == operation and row["target"] == target_name and row["state"] == "verified"
-                        for row in record["effects"].values()), "operating-outcome-withdrawal")
+        _require_stopped_operating_resources(config, owner, store, record, lease_id, case)
         custody = record.get("custody")
         if retained:
             require(record["state"] == "retained" and custody is not None, "operating-outcome-not-retained")
@@ -741,6 +720,33 @@ def operating_outcome(root_config_path, expected_sha256, registry, selector, sto
             require(record["state"] in {"prepared", "cancelled", "retained"}, "operating-outcome-closed")
         return _operating_receipt(record, lease_id, selector, case, actual,
                                   store.read_policy(record["policy_sha256"]), retained=retained)
+
+
+def _require_stopped_operating_resources(config, owner, store, record, lease_id, case):
+    """Observe the original stopped VM, Root readiness and withdrawn access."""
+    from . import incus_admin, incus_mutation, network_fence
+    require("owned_instance" in record, "operating-outcome-ready-not-bound")
+    observed_owner = record["owned_instance"]
+    validate_instance_record(observed_owner, record, lease_id)
+    ready_frame = {"schema": 1, "state": "operating-ready", "case": case, "lease_id": lease_id,
+                   "instance_uuid": observed_owner["uuid"]}
+    require(any(row["operation"] == "operating-ready" and row["target"] == "operating:" + lease_id
+                and row["state"] == "verified" and row.get("evidence_sha256") == ledger.digest(ready_frame)
+                for row in record["effects"].values()), "operating-outcome-root-ready-required")
+    target = owner.incus
+    fingerprint = owner.creator_targets["certificate-create"].removeprefix("certificate:")
+    client = incus_admin.RootIncusAdmin(incus_admin.AdminTarget(config.incus_socket_path, target["project"],
+        target["network"], "default", target["pool"], (fingerprint,), target["instance"]))
+    cleanup = incus_mutation.RootIncusCleanup(client, owner, store)
+    native = cleanup.stop_inventory(include_uuid=True, completed_record=record)
+    require(native["state"] == "stopped_observed" and native["instance_uuid"] == observed_owner["uuid"]
+            and cleanup.certificates_absent() and client.instance().get("config", {}).get("volatile.uuid") == observed_owner["uuid"],
+            "operating-outcome-unsafe")
+    network_fence.verify_disabled(owner, store, ledger.Worker(**record["worker"]), config)
+    for operation, target_name in (("engine-stop", "engine:lit-lease-" + lease_id),
+                                  ("fence-disable", "fence:" + lease_id)):
+        require(any(row["operation"] == operation and row["target"] == target_name and row["state"] == "verified"
+                    for row in record["effects"].values()), "operating-outcome-withdrawal")
 
 
 def _operating_receipt(record, lease_id, selector, case, actual, policy, *, retained):
