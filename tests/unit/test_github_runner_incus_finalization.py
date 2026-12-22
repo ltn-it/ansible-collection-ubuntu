@@ -457,13 +457,8 @@ class RootOperatingFinalizationTests(unittest.TestCase):
         self.assertEqual(helper.store.read(helper.lease)["state"],"retained")
         self.assertFalse(any(row[0]=="DELETE" for row in io.server.requests[len(before):]))
 
-    def test_zero_wait_seals_stop_before_cleanup_and_reads_it_after_closure(self):
-        from contextlib import nullcontext
-        import hashlib
-        import shutil
-
+    def _immediate_helper(self):
         import test_github_runner_incus_engine_graph_prune as fixtures
-        from incus_lease_issuer import evidence_export, identity, ledger, operating_custody, runtime_rpc, startup_retirement
 
         helper = fixtures.RootGraphPruneTests()
         self.addCleanup(helper.doCleanups)
@@ -482,6 +477,81 @@ class RootOperatingFinalizationTests(unittest.TestCase):
         (helper.spool / "preserved.bin").unlink()
         helper.spool.rmdir()
         helper.raw.unlink()
+        return helper
+
+    def test_expired_broker_closes_only_as_a_physical_failure(self):
+        from contextlib import nullcontext
+
+        import test_github_runner_incus_engine_graph_prune as fixtures
+        from incus_lease_issuer import evidence_export, operating_cells, runtime_rpc, startup_retirement
+
+        ready = fixtures.ready_fixtures
+        case = "broker-cancel"
+        selector = operating_cells.selector(case)
+        bind = fixtures.RootGraphPruneTests.bind_terminal
+
+        def launch(io):
+            io.supervisor.program("from pathlib import Path; import sys; "
+                "ack=Path(" + repr(str(io.control / "root-operating-ready.json")) + "); "
+                "exec('while not ack.exists():\\n time.sleep(0.01)'); sys.exit(137)")
+            io.owned = io.supervisor.launch()
+
+        def bind_then_expire(helper):
+            bind(helper)
+            record = helper.store.read(helper.lease)
+            deadline = min(record["expires_at"], record["authorizations"][-1]["valid_until"])
+            self.enterContext(mock.patch.object(helper.store, "_now", return_value=deadline))
+            helper.store.expire_authorization(helper.lease)
+
+        self.enterContext(mock.patch.object(ready, "CASE", case))
+        self.enterContext(mock.patch.object(ready, "SELECTOR", selector))
+        with mock.patch.object(ready.RootOperatingReadyCustodyTests, "launch", launch), \
+             mock.patch.object(fixtures.RootGraphPruneTests, "bind_terminal", bind_then_expire):
+            helper = self._immediate_helper()
+        record = helper.store.read(helper.lease)
+        with self.assertRaisesRegex(Denied, "operating-outcome-not-broker-cancel"):
+            helper.io.outcome()
+        runtime = runtime_rpc._configuration(str(helper.io.runtime), helper.io.runtime_sha)
+        archive = helper.spool.with_suffix(".private")
+        with helper.model(), helper.session() as (owner, _, session), \
+             mock.patch.object(evidence_export, "_quota", side_effect=lambda *_: nullcontext()), \
+             mock.patch.object(startup_retirement, "_post_engine_archive_path", return_value=archive), \
+             mock.patch.object(startup_retirement, "_post_engine_evidence_quota", side_effect=lambda *_: nullcontext()):
+            inputs = (runtime, helper.registry, selector, helper.store, owner)
+            observe = finalization._operating_evidence
+            actual_uuid = record["owned_instance"]["uuid"]
+            helper.io.vm["config"]["volatile.uuid"] = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+            with self.assertRaisesRegex(Denied, "operating-outcome-unsafe"):
+                observe(*inputs, record, session=session, released=False)
+            self.assertFalse(helper.spool.exists())
+            helper.io.vm["config"]["volatile.uuid"] = actual_uuid
+            digest = observe(*inputs, record, session=session, released=False)
+            path = helper.spool / "operating-finalization.json"
+            evidence = identity.decode_json(path.read_bytes())
+            self.assertEqual(digest, ledger.digest(evidence))
+            self.assertEqual(evidence["diagnostic"]["root_engine_exit"]["exit_code"], 137)
+            self.assertFalse(evidence["quality_pass"])
+            self.assertNotIn("stopped_receipt", evidence)
+            self.assertEqual((archive / "original.json").read_bytes(), ledger.canonical(record))
+            closed = dict(record, state="closed", closed_at=helper.store._now())
+            with mock.patch.object(helper.store, "read", return_value=closed):
+                self.assertEqual(observe(*inputs, closed, session=session, released=True), digest)
+                with self.assertRaisesRegex(Denied, "finalization-operating-stopped-receipt-missing"):
+                    observe(*inputs, closed, session=session, released=True, observation=True)
+                evidence["stopped_receipt"] = {"case": case, "state": "retained"}
+                path.write_bytes(ledger.canonical(evidence))
+                with self.assertRaisesRegex(Denied, "finalization-operating-stopped-receipt-drift"):
+                    observe(*inputs, closed, session=session, released=True, observation=True)
+
+    def test_zero_wait_seals_stop_before_cleanup_and_reads_it_after_closure(self):
+        from contextlib import nullcontext
+        import hashlib
+        import shutil
+
+        import test_github_runner_incus_engine_graph_prune as fixtures
+        from incus_lease_issuer import evidence_export, operating_custody, runtime_rpc, startup_retirement
+
+        helper = self._immediate_helper()
         runtime = runtime_rpc._configuration(str(helper.io.runtime), helper.io.runtime_sha)
         record = helper.store.read(helper.lease)
         self.assertEqual(record["custody"]["terminal_at"], record["custody"]["retain_until"])

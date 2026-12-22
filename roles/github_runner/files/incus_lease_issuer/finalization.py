@@ -57,6 +57,14 @@ def _operating_evidence(runtime, registry, selector, store, owner, record, *, se
     ledger._validate_engine_exit(actual, start)
     unexpected_failure = (env["QUALITY_OPERATING_CASE"] == "failure" and terminal["conclusion"] == "failure"
         and (actual["exit_code"] != 23 or actual["signal"] is not None or record.get("cancel_reason") is not None))
+    expired_broker = (immediate and env["QUALITY_OPERATING_CASE"] == "broker-cancel"
+        and selector == operating_cells.selector("broker-cancel") and terminal["conclusion"] == "failure"
+        and record.get("cancel_reason") == "authorization_expired"
+        and actual["exit_code"] == 137 and actual["signal"] is None
+        and record.get("authorization_expired_at") == record.get("cancelled_at") ==
+            min(record["expires_at"], record["authorizations"][-1]["valid_until"])
+        and store._now() >= record["authorization_expired_at"]
+        and record["custody"]["instance_uuid"] == record["owned_instance"]["uuid"])
     require(actual["manifest_sha256"] == owner.engine_policy_sha256
             and all(actual[name + "_state"] == "complete" for name in ("stdout", "stderr")),
             "finalization-operating-original-exit")
@@ -93,7 +101,13 @@ def _operating_evidence(runtime, registry, selector, store, owner, record, *, se
                 record["identity"]["reusable_sha"], owner.incus["instance"], record["owned_instance"]["uuid"])
             diagnostic = operating_export.normalize_operating(raw, expected, actual)
             stopped = None
-            if immediate:
+            if expired_broker:
+                from . import root_session
+
+                require(record["state"] == "retained", "finalization-operating-expired-broker-custody")
+                operating_custody._require_stopped_operating_resources(
+                    root_session._require_session(session), owner, store, record, owner.lease_id, "broker-cancel")
+            elif immediate:
                 try:
                     stopped = operating_custody.operating_outcome(runtime.path, runtime.sha256, registry, selector,
                         store, owner.lease_id, retained=True, session=session)
@@ -131,11 +145,11 @@ def _operating_evidence(runtime, registry, selector, store, owner, record, *, se
             if immediate:
                 if "stopped_receipt" in value:
                     fields.add("stopped_receipt")
-                    require(value["stopped_receipt"] == operating_custody._operating_receipt(record, owner.lease_id,
+                    require(not expired_broker and value["stopped_receipt"] == operating_custody._operating_receipt(record, owner.lease_id,
                         selector, env["QUALITY_OPERATING_CASE"], actual, policy, retained=True),
                         "finalization-operating-stopped-receipt-drift")
                 else:
-                    require(not observation and unexpected_failure,
+                    require(not observation and (unexpected_failure or expired_broker),
                             "finalization-operating-stopped-receipt-missing")
             require(set(value) == fields
                     and type(value["schema"]) is int and value["schema"] == 1
