@@ -5561,6 +5561,15 @@ C60_OPERATING_RESULT_BOOTSTRAP = "3d4316103744516548e12e73ae179d85119c5e8835124e
 C60_OPERATING_RESULT_REASON = "terminal-operating-push-with-failed-result"
 C60_OPERATING_RESULT_SUCCESSOR_REUSABLE = "17b9a62a8aa6dfd4de0511b32fadec50c2a6cfb8"
 C60_OPERATING_RESULT_SUCCESSOR_WORKFLOW = "0d91e3b24c0ab0b81fab0c6bd74698e36039392cf974b2458c9f129e00e52aeb"
+C60_BROKER_TIMEOUT_MAIN = "556cd873dbbd60a529de58f3bce8c35c6d822e7f"
+C60_BROKER_TIMEOUT_RUN = 51020609111
+C60_BROKER_TIMEOUT_CHECKS = (157525673909, 157549545965, 157551811417, 157551814382)
+C60_BROKER_TIMEOUT_GRAPH = "c32d9c8a28625e7592f0bdeb36450b3279533d075a9ebda89feac2a57b6cc95b"
+C60_BROKER_TIMEOUT_BOOTSTRAP = "d39ab7e06875e28d83c209418b5b9b8e70cffdc0db99af12b559df6d983fc4d4"
+C60_BROKER_TIMEOUT_REASON = "terminal-operating-push-with-expired-broker-cancel"
+C60_BROKER_TIMEOUT_PROOF = "3c860d9970a5ccdb65c8f4d6284e8b0567dbbc709823fa3af26881dd40f77198"
+C60_BROKER_TIMEOUT_SUCCESSOR_REUSABLE = "a25bf35b5826eafb307fa02b27c9c1eb65d41f6f"
+C60_BROKER_TIMEOUT_SUCCESSOR_WORKFLOW = "bccba2df3e6f1f6544007d8a46769db89d66d0867a3828bd975679859234329f"
 
 
 def c60_tiny_failure_native_projection(run, inventory, checks):
@@ -5971,6 +5980,37 @@ def validate_c60_operating_result(value):
     return value
 
 
+def c60_broker_timeout_native_projection(run, inventory, checks):
+    graph = _terminal_native_projection(
+        run, inventory, checks, C60_OPERATING_RESULT_SUCCESSOR_REUSABLE,
+        C60_BROKER_TIMEOUT_GRAPH, C60_BROKER_TIMEOUT_CHECKS, C60_BROKER_TIMEOUT_MAIN)
+    terminal = graph["run"]
+    jobs = {row["id"]: row for row in graph["jobs"]}
+    require((terminal["id"], terminal["run_attempt"], terminal["head_sha"], terminal["event"],
+             terminal["head_branch"], terminal["status"], terminal["conclusion"])
+            == (C60_BROKER_TIMEOUT_RUN, 1, C60_BROKER_TIMEOUT_MAIN, "push", "main", "completed", "failure")
+            and {key for key, row in jobs.items() if row["runner_id"] == 78 or row["runner_group_id"] == 8}
+            == set(C60_BROKER_TIMEOUT_CHECKS[:2])
+            and [jobs[key]["conclusion"] for key in C60_BROKER_TIMEOUT_CHECKS]
+            == ["failure", "failure", "skipped", "skipped"]
+            and all(row["status"] == "completed" for row in jobs.values()),
+            "continuation-c60-broker-timeout-native")
+    return graph
+
+
+def validate_c60_broker_timeout(value):
+    engine_policy._keys(value, {"schema", "state", "native", "previous_operating_result_sha256",
+        "retirement", "catalogues", "private_archive", "lease_id", "native_terminal_sha256",
+        "instance_uuid", "host_ifindex"})
+    require(type(value["schema"]) is int and value["schema"] == 1
+            and value["state"] == C60_BROKER_TIMEOUT_REASON
+            and value["previous_operating_result_sha256"] == C60_OPERATING_RESULT_PROOF
+            and ledger.digest(value) == C60_BROKER_TIMEOUT_PROOF
+            and ledger.digest(value["native"]) == C60_BROKER_TIMEOUT_GRAPH,
+            "continuation-c60-broker-timeout-evidence")
+    return value
+
+
 def fifty_seventh_native_projection(run, inventory, checks):
     return _terminal_native_projection(
         run, inventory, checks, FIFTY_SEVENTH_REUSABLE,
@@ -6010,6 +6050,7 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
     preseal = operating_observer and "operating_preseal" in value
     stopped = preseal and "closed_operating_stop" in value
     failed_result = stopped and "closed_operating_result" in value
+    broker_timeout = failed_result and "closed_broker_timeout" in value
     if followup:
         fields.add("failed_delivery")
     if before_intake:
@@ -6058,6 +6099,8 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         fields.add("closed_operating_stop")
     if failed_result:
         fields.add("closed_operating_result")
+    if broker_timeout:
+        fields.add("closed_broker_timeout")
     engine_policy._keys(value, fields)
     ref = engine_policy._keys(value["qualification"], {"path", "sha256"})
     engine_policy._path(ref["path"])
@@ -6104,6 +6147,8 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         reason = C60_OPERATING_STOP_REASON
     if failed_result:
         reason = C60_OPERATING_RESULT_REASON
+    if broker_timeout:
+        reason = C60_BROKER_TIMEOUT_REASON
     require(type(value["schema"]) is int and value["schema"] == 57
             and value["reason"] == reason
             and ref["sha256"] == FIFTY_SEVENTH_QUALIFICATION,
@@ -6312,6 +6357,17 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         first_parent, previous_run, expected_workflow = (
             C60_OPERATING_RESULT_MAIN, C60_OPERATING_RESULT_RUN,
             engine_policy._hash(C60_OPERATING_RESULT_SUCCESSOR_WORKFLOW))
+    if broker_timeout:
+        result = engine_policy._keys(value["closed_broker_timeout"], {"path", "sha256"})
+        engine_policy._path(result["path"])
+        require(type(C60_BROKER_TIMEOUT_PROOF) is str and result["sha256"] == C60_BROKER_TIMEOUT_PROOF, "continuation-c60-broker-timeout-proof")
+        require(type(C60_BROKER_TIMEOUT_SUCCESSOR_REUSABLE) is str
+                and type(C60_BROKER_TIMEOUT_SUCCESSOR_WORKFLOW) is str,
+                "continuation-c60-broker-timeout-unpublished")
+        expected_reusable = cell_contract._commit(C60_BROKER_TIMEOUT_SUCCESSOR_REUSABLE)
+        first_parent, previous_run, expected_workflow = (
+            C60_BROKER_TIMEOUT_MAIN, C60_BROKER_TIMEOUT_RUN,
+            engine_policy._hash(C60_BROKER_TIMEOUT_SUCCESSOR_WORKFLOW))
     _validate_pinned_operating_successor(
         successor, workflow_sha256, reusable_sha,
         first_parent=first_parent,

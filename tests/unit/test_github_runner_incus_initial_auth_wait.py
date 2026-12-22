@@ -17,7 +17,7 @@ client = fixture.client
 
 
 class InitialChallengeTests(unittest.TestCase):
-    def exchange(self, operation, delay, *, derived=False, renewal_lead=None):
+    def exchange(self, operation, delay, *, derived=False, renewal_lead=None, selector="registered-cell"):
         connected, server = socket.socketpair()
         self.addCleanup(connected.close)
         self.addCleanup(server.close)
@@ -37,14 +37,17 @@ class InitialChallengeTests(unittest.TestCase):
         authentication = SimpleNamespace(AUDIENCE="urn:test:", _secret=lambda value: value,
                                           _oidc=lambda audience: fixture.TOKEN)
         connection = (connected, (None, None, None, False), None, None, None)
-        configurations = {"registered-cell": "a" * 64} if derived else {}
-        renewals = {"registered-cell": renewal_lead} if renewal_lead else {}
+        configurations = {selector: "a" * 64} if derived else {}
+        renewals = {selector: renewal_lead} if renewal_lead else {}
         original_select = client.select.select
         observed, expected_idle = {
             ("record-upload", None): (117.0, 180),
             ("heartbeat", 150): (92.119, 120),
             ("heartbeat", 200): (125.323, 150),
         }.get((operation, renewal_lead), (62.514, 90))
+
+        if operation == "cancel" and selector == client.operating_selector("broker-cancel"):
+            observed, expected_idle = 155.818, 180
 
         def wait_for_challenge(readable, writable, exceptional, timeout):
             # Model C23's observed 62.514-second pre-challenge work without
@@ -62,7 +65,7 @@ class InitialChallengeTests(unittest.TestCase):
                 patch.dict(client._CONFIGURATIONS, configurations, clear=True), \
                 patch.dict(client._RENEWAL_LEADS, renewals, clear=True):
             artifact = {"id": 101, "digest_sha256": "d" * 64, "size_in_bytes": 4096} if operation == "record-upload" else None
-            result = client._authenticate("registered-cell", operation, fixture.LEASE if operation == "heartbeat" else None,
+            result = client._authenticate(selector, operation, fixture.LEASE if operation in {"heartbeat", "cancel", "status"} else None,
                                           artifact=artifact)
         thread.join(timeout=2)
         self.assertIs(result, connection)
@@ -84,6 +87,13 @@ class InitialChallengeTests(unittest.TestCase):
             with self.subTest(lead=lead):
                 self.exchange("heartbeat", 0.01, derived=True, renewal_lead=lead)
                 self.exchange("run", 0.01, derived=True, renewal_lead=lead)
+
+    def test_broker_cancel_waits_for_its_challenge_only_on_its_own_locator(self):
+        for operation, selector in (("cancel", "operating-broker-cancel"),
+                                    ("cancel", "operating-failure"),
+                                    ("status", "operating-broker-cancel")):
+            with self.subTest(operation=operation, selector=selector):
+                self.exchange(operation, 0.01, derived=True, selector=selector)
 
     def test_record_upload_waits_for_the_locator_origin_check_before_minting_oidc(self):
         self.exchange("record-upload", 0.01, derived=True)

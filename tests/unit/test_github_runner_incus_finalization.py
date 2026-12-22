@@ -500,7 +500,11 @@ class RootOperatingFinalizationTests(unittest.TestCase):
             bind(helper)
             record = helper.store.read(helper.lease)
             deadline = min(record["expires_at"], record["authorizations"][-1]["valid_until"])
-            self.enterContext(mock.patch.object(helper.store, "_now", return_value=deadline))
+            with mock.patch.object(helper.store, "_now", return_value=deadline - 1):
+                with self.assertRaisesRegex(Denied, "authorization-not-expired"):
+                    helper.store.expire_authorization(helper.lease)
+            self.assertEqual(helper.store.read(helper.lease), record)
+            self.enterContext(mock.patch.object(helper.store, "_now", return_value=deadline + 1))
             helper.store.expire_authorization(helper.lease)
 
         self.enterContext(mock.patch.object(ready, "CASE", case))
@@ -519,6 +523,13 @@ class RootOperatingFinalizationTests(unittest.TestCase):
              mock.patch.object(startup_retirement, "_post_engine_evidence_quota", side_effect=lambda *_: nullcontext()):
             inputs = (runtime, helper.registry, selector, helper.store, owner)
             observe = finalization._operating_evidence
+            deadline = min(record["expires_at"], record["authorizations"][-1]["valid_until"])
+            self.assertEqual(record["authorization_expired_at"], deadline)
+            self.assertEqual(record["cancelled_at"], deadline + 1)
+            with mock.patch.object(helper.store, "_now", return_value=deadline):
+                with self.assertRaisesRegex(Denied, "operating-outcome-not-broker-cancel"):
+                    observe(*inputs, record, session=session, released=False)
+            self.assertFalse(helper.spool.exists())
             actual_uuid = record["owned_instance"]["uuid"]
             helper.io.vm["config"]["volatile.uuid"] = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
             with self.assertRaisesRegex(Denied, "operating-outcome-unsafe"):

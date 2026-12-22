@@ -53,6 +53,7 @@ MAX_EVIDENCE_TOTAL_BYTES = 512 * 1024 ** 2
 FRAME_SECONDS = 5
 AUTHENTICATION_IDLE_SECONDS = 60
 DERIVED_PRE_CHALLENGE_SECONDS = 90
+BROKER_CANCEL_PRE_CHALLENGE_SECONDS = 180
 RECORD_UPLOAD_PRE_CHALLENGE_SECONDS = 180
 RECORD_UPLOAD_RESULT_SECONDS = 900
 FINAL_OBSERVATION_IDLE_SECONDS = 240
@@ -320,6 +321,8 @@ def _authenticate(selector, operation, lease_id=None, *, artifact=None, snapshot
             idle_seconds = DERIVED_PRE_CHALLENGE_SECONDS
             if operation == "record-upload":
                 idle_seconds = RECORD_UPLOAD_PRE_CHALLENGE_SECONDS
+            elif operation == "cancel" and selector == operating_selector("broker-cancel"):
+                idle_seconds = BROKER_CANCEL_PRE_CHALLENGE_SECONDS
             elif operation == "heartbeat" and selector in _RENEWAL_LEADS:
                 idle_seconds = (CONTINUOUS_FENCE_PRE_CHALLENGE_SECONDS
                                 if _RENEWAL_LEADS[selector] == CONTINUOUS_FENCE_RENEWAL_LEAD_SECONDS
