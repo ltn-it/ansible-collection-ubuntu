@@ -1027,6 +1027,30 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
             with self.assertRaises(Denied):
                 pins.validate_c60_operating_stop(proof | change)
 
+    def test_broker_timeout_preserves_failed_execution_and_observer(self):
+        pins = operating_cells
+        files = Path(__file__).with_name("fixtures")
+        raw = (files / "g06-c60-broker-cancel-timeout.json").read_bytes()
+        proof = json.loads(raw)
+        self.assertEqual(raw, ledger.canonical(proof))
+        self.assertIs(pins.validate_c60_broker_timeout(proof), proof)
+        self.assertEqual(proof["retirement"]["original_bootstrap"]["sha256"], pins.C60_BROKER_TIMEOUT_BOOTSTRAP)
+        previous = json.loads((files / "g06-c60-operating-result.json").read_bytes())
+        self.assertEqual(proof["previous_operating_result_sha256"], ledger.digest(previous))
+        for kind, role in (("native_intake_catalogue", "intake"), ("native_run_configuration_catalogue", "configuration")):
+            entry = proof["retirement"]["entries"][role]
+            self.assertNotIn(entry["name"], previous["catalogues"][kind])
+            self.assertEqual(proof["catalogues"][kind], previous["catalogues"][kind] | {
+                entry["name"]: entry["inventory_sha256"]})
+        self.assertEqual(proof["native"], json.loads((files / "g06-broker-cancel-timeout-native.json").read_bytes()))
+        self._assert_acceptance_native_graph(
+            proof, pins.C60_BROKER_TIMEOUT_CHECKS,
+            pins.c60_broker_timeout_native_projection, run_factory._continuation_c60_broker_timeout_native,
+            reusable=pins.C60_OPERATING_RESULT_SUCCESSOR_REUSABLE, check_drift=True,
+        )
+        with self.assertRaises(Denied):
+            pins.validate_c60_broker_timeout(proof | {"private_archive": previous["private_archive"]})
+
     def test_failed_result_binds_successful_execution_and_original_stop(self):
         pins = operating_cells
         raw = (Path(__file__).with_name("fixtures") / "g06-c60-operating-result.json").read_bytes()
@@ -1290,6 +1314,24 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
             result | {"successor": selected | {"run_attempt": 2}},
             result | {"closed_operating_result": stopped["closed_operating_stop"]},
             {key: value for key, value in result.items() if key != "closed_operating_stop"},
+        ):
+            with self.assertRaises(Denied):
+                pins.validate_continuation_descriptor(invalid, workflow, reusable)
+
+        workflow = pins.C60_BROKER_TIMEOUT_SUCCESSOR_WORKFLOW
+        reusable = pins.C60_BROKER_TIMEOUT_SUCCESSOR_REUSABLE
+        selected = current | {"first_parent": pins.C60_BROKER_TIMEOUT_MAIN,
+            "run_id": pins.C60_BROKER_TIMEOUT_RUN + 1,
+            "source_workflow_sha256": workflow, "reusable_sha": reusable}
+        broker = result | {"reason": pins.C60_BROKER_TIMEOUT_REASON, "successor": selected,
+            "closed_broker_timeout": {"path": "/previous/broker-cancel-timeout.json",
+                                     "sha256": pins.C60_BROKER_TIMEOUT_PROOF}}
+        pins.validate_continuation_descriptor(broker, workflow, reusable)
+        for invalid in (
+            broker | {"closed_broker_timeout": result["closed_operating_result"]},
+            broker | {"successor": selected | {"first_parent": pins.C60_OPERATING_RESULT_MAIN}},
+            broker | {"successor": selected | {"reusable_sha": pins.C60_OPERATING_RESULT_SUCCESSOR_REUSABLE}},
+            broker | {"successor": selected | {"source_workflow_sha256": pins.C60_OPERATING_RESULT_SUCCESSOR_WORKFLOW}},
         ):
             with self.assertRaises(Denied):
                 pins.validate_continuation_descriptor(invalid, workflow, reusable)

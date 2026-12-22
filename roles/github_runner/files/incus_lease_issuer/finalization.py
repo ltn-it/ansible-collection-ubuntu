@@ -61,9 +61,9 @@ def _operating_evidence(runtime, registry, selector, store, owner, record, *, se
         and selector == operating_cells.selector("broker-cancel") and terminal["conclusion"] == "failure"
         and record.get("cancel_reason") == "authorization_expired"
         and actual["exit_code"] == 137 and actual["signal"] is None
-        and record.get("authorization_expired_at") == record.get("cancelled_at") ==
-            min(record["expires_at"], record["authorizations"][-1]["valid_until"])
-        and store._now() >= record["authorization_expired_at"]
+        and record.get("authorization_expired_at") == min(record["expires_at"], record["authorizations"][-1]["valid_until"])
+        and type(record.get("cancelled_at")) is int
+        and record["authorization_expired_at"] <= record["cancelled_at"] <= store._now()
         and record["custody"]["instance_uuid"] == record["owned_instance"]["uuid"])
     require(actual["manifest_sha256"] == owner.engine_policy_sha256
             and all(actual[name + "_state"] == "complete" for name in ("stdout", "stderr")),
