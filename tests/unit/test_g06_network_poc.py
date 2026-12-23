@@ -1,6 +1,7 @@
 """Regression tests for the one-use G06 network acceptance contract."""
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+import fcntl
 import json
 from pathlib import Path
 import re
@@ -9,6 +10,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -24,12 +26,58 @@ import poc_native_root as broker
 import poc_policy_contract as contract
 import poc_vm_guest as guest
 import poc_vm_job as worker
+from incus_lease_issuer import preparation
 
 
 LEASE = "412d8c93e9a23cde7776a4e43579bf37"
 
 
 class TestNetworkPOC(unittest.TestCase):
+    def test_native_claim_waits_for_the_existing_preparation_lock(self):
+        reached_claim = RuntimeError("claim boundary")
+        active = SimpleNamespace(path=Path("/sealed/bootstrap/bank.json"))
+        refs = SimpleNamespace(preparation_config_path="root.json", preparation_config_sha256="f" * 64)
+        config = {"run_id": 11, "job_id": 12, "caller_sha": "1" * 40, "files": {"poc_vm_guest.py": "2" * 64}}
+        probe = Mock(spec=worker)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "preparation.lock"
+            path.touch(mode=0o600)
+
+            @contextmanager
+            def real_lock(_path, _digest, *, wait_seconds=0):
+                with path.open("rb") as watchdog, path.open("rb") as broker_lock:
+                    fcntl.flock(watchdog, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    released = threading.Timer(0.15, fcntl.flock, args=(watchdog, fcntl.LOCK_UN))
+                    released.start()
+                    try:
+                        preparation._acquire_lock(broker_lock.fileno(), wait_seconds=wait_seconds)
+                        yield object()
+                    finally:
+                        released.join()
+
+            with (patch.object(broker, "configuration", return_value=(config, "3" * 64)),
+                  patch.object(broker, "verified_origin", return_value=(object(), active, refs)),
+                  patch.object(broker, "authorization") as authorization,
+                  patch.object(broker, "bank", return_value="4" * 64),
+                  patch.object(broker, "worker", return_value=probe),
+                  patch.object(broker, "bound_file", return_value=b"guest"),
+                  patch.object(broker.time, "time", return_value=1000),
+                  patch.object(broker.root_session, "_session", side_effect=real_lock),
+                  patch.object(broker.generation_publisher, "_mkdir", side_effect=reached_claim) as claim):
+                authorization.return_value = SimpleNamespace(valid_until=1149)
+                with self.assertRaisesRegex(broker.identity.Denied, "g06-network-poc-admission-expired"):
+                    broker.execute(object())
+                probe.assert_exclusive.assert_not_called()
+                claim.assert_not_called()
+
+                authorization.return_value = SimpleNamespace(valid_until=1150)
+                with self.assertRaisesRegex(RuntimeError, "claim boundary"):
+                    broker.execute(object())
+                lease, path = broker.operation_location(active, config)
+                probe.assert_exclusive.assert_called_once_with(lease)
+                claim.assert_called_once_with(path)
+
     def test_native_oidc_requires_the_immutable_repository_subject(self):
         test = identity_fixture.CurrentJobIdentityTests()
         test.setUpClass()
