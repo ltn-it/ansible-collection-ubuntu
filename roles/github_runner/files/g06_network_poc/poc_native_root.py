@@ -187,7 +187,9 @@ def execute(peer):
     guest = bound_file(PACKAGE / "poc_vm_guest.py", config["files"]["poc_vm_guest.py"]).decode()
     lease, directory = operation_location(active, config)
 
-    with root_session._session(refs.preparation_config_path, refs.preparation_config_sha256) as session:
+    # A running custody tick can briefly own the preparation lock. Wait
+    # before the first claim, then recheck the bank and remaining grant.
+    with root_session._session(refs.preparation_config_path, refs.preparation_config_sha256, wait_seconds=15) as session:
         before = bank(active, pointer, session)
         identity.require(assignment.valid_until - time.time() >= 150, "g06-network-poc-admission-expired")
         probe.assert_exclusive(lease)
