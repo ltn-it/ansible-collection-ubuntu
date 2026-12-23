@@ -31,6 +31,9 @@ sys.path.insert(0, RUNTIME)
 from incus_lease_issuer import admission, collector, generation_publisher, host_api_fence, identity, installation
 from incus_lease_issuer import kernel, ledger, root_session, run_factory, runtime_entry, runtime_rpc
 
+sys.path.insert(0, str(PACKAGE))
+import poc_policy_contract
+
 
 def bound_file(path, digest, maximum=65536):
     proof, raw, _ = installation._file(str(path), maximum, private=True, keep=True)
@@ -40,21 +43,7 @@ def bound_file(path, digest, maximum=65536):
 
 def configuration():
     proof, raw, _ = installation._file(CONFIG, 16384, private=True, keep=True)
-    data = identity.decode_json(raw)
-    identity.require(set(data) == {"schema", "caller_sha", "caller_workflow_sha256", "reusable_sha", "workflow_id",
-                                  "run_id", "job_id", "anchor_sha256", "bootstrap_sha256", "files"}
-                     and type(data["schema"]) is int and data["schema"] == 1, "g06-network-poc-policy-fields")
-    for key in ("workflow_id", "run_id", "job_id"):
-        identity.require(type(data[key]) is int and 0 < data[key] < 2 ** 63, "g06-network-poc-policy-id")
-    for key in ("anchor_sha256", "bootstrap_sha256", "caller_workflow_sha256"):
-        identity.require(ledger.HEX.fullmatch(data[key]), "g06-network-poc-policy-digest")
-    identity.require(identity.SHA.fullmatch(data["caller_sha"]) and identity.SHA.fullmatch(data["reusable_sha"]),
-                     "g06-network-poc-policy-revision")
-    files = data["files"]
-    identity.require(type(files) is dict and set(files) == {"poc_bridge_policy.py", "poc_vm_guest.py", "poc_vm_job.py"}
-                     and all(ledger.HEX.fullmatch(digest) for digest in files.values()),
-                     "g06-network-poc-policy-package")
-    return data, proof.sha256
+    return poc_policy_contract.validate(identity.decode_json(raw)), proof.sha256
 
 
 def verified_origin(config):
@@ -133,7 +122,6 @@ def execute(peer):
     guest = bound_file(PACKAGE / "poc_vm_guest.py", config["files"]["poc_vm_guest.py"]).decode()
     for name in ("poc_bridge_policy.py", "poc_vm_job.py"):
         bound_file(PACKAGE / name, config["files"][name])
-    sys.path.insert(0, str(PACKAGE))
     import poc_vm_job as probe
 
     lease = ledger.digest({"domain": "g06-network-poc-native-v1", "run_id": assignment.run_id,

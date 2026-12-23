@@ -2,12 +2,16 @@
 
 import sys
 from pathlib import Path
+import re
 import unittest
+from unittest.mock import Mock
 
 
 FILES = Path(__file__).resolve().parents[2] / "roles/github_runner/files/g06_network_poc"
 sys.path.insert(0, str(FILES))
 import poc_bridge_policy as policy
+import poc_native_client as client
+import poc_policy_contract as contract
 import poc_vm_job as worker
 
 
@@ -48,6 +52,39 @@ class TestNetworkPOC(unittest.TestCase):
             worker.require_results(valid | {"deny6": {"connected": True, "reply": "deny6"}}, allow=True)
         with self.assertRaises(RuntimeError):
             worker.require_results({"allow6": denied}, allow=False)
+
+    def test_passive_receipt_wait_accepts_late_close_without_resending(self):
+        unit = (FILES / "g06-network-poc@.service").read_text()
+        lifetime = int(re.search(r"^RuntimeMaxSec=(\d+)$", unit, re.MULTILINE).group(1))
+        response = {"schema": 1, "state": "network-poc-closed", "runner_id": 78,
+                    "run_id": 11, "job_id": 12, "result_sha256": "a" * 64}
+        peer = object()
+
+        def delayed(received_peer, *, idle_seconds):
+            self.assertIs(received_peer, peer)
+            if idle_seconds <= lifetime - 9:
+                raise TimeoutError("closed receipt arrived after the passive wait")
+            self.assertGreater(idle_seconds, lifetime)
+            return response
+
+        transport = Mock()
+        transport._authenticated_reply.side_effect = delayed
+        self.assertEqual(client.closed_receipt(transport, peer, "11"), response)
+        transport._authenticated_reply.assert_called_once_with(peer, idle_seconds=client.RECEIPT_IDLE_SECONDS)
+
+    def test_full_policy_validation_rejects_malformed_install_inputs(self):
+        valid = {"schema": 1, "caller_sha": "1" * 40, "reusable_sha": "2" * 40, "workflow_id": 8,
+                 "run_id": 11, "job_id": 12, "caller_workflow_sha256": "3" * 64,
+                 "bootstrap_sha256": "4" * 64, "anchor_sha256": "5" * 64,
+                 "files": {name: "a" * 64 for name in contract.FILES}}
+        self.assertEqual(contract.validate(valid), valid)
+        for field in ("workflow_id", "caller_workflow_sha256", "anchor_sha256", "bootstrap_sha256", "files"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                contract.validate({key: value for key, value in valid.items() if key != field})
+        for invalid in ({"workflow_id": "8"}, {"run_id": True}, {"bootstrap_sha256": "bad"},
+                        {"files": {**valid["files"], "foreign.py": "f" * 64}}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                contract.validate(valid | invalid)
 
 
 if __name__ == "__main__":

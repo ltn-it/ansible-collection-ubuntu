@@ -15,6 +15,9 @@ import sys
 SOCKET = "/run/lightning-it/g06-network-poc.sock"
 AUDIENCE = "urn:lightning-it:g06:network-poc:"
 BASE_CLIENT = "/usr/libexec/lightning-it/incus-runtime-client"
+# Passive wait only. The broker still has a 340-second unit lifetime, and the
+# authenticated grant keeps the earlier OIDC deadline and its safety margin.
+RECEIPT_IDLE_SECONDS = 350
 
 
 def load_installed_client():
@@ -26,6 +29,17 @@ def load_installed_client():
     module = importlib.util.module_from_spec(spec)
     loader.exec_module(module)
     return module
+
+
+def closed_receipt(client, peer, run_id):
+    result = client._authenticated_reply(peer, idle_seconds=RECEIPT_IDLE_SECONDS)
+    keys = {"schema", "run_id", "job_id", "runner_id", "result_sha256", "state"}
+    if (set(result) != keys or result["schema"] != 1 or result["state"] != "network-poc-closed"
+            or result["runner_id"] != 78 or str(result["run_id"]) != run_id
+            or type(result["job_id"]) is not int or result["job_id"] <= 0
+            or not re.fullmatch("[0-9a-f]{64}", result["result_sha256"] or "")):
+        raise ValueError("The exact Root POC closure receipt is missing")
+    return result
 
 
 def run():
@@ -52,13 +66,7 @@ def run():
             peer.sendall(client._frame({"schema": 1, "nonce": nonce, "token": token,
                                        "api_token": auth._secret(os.environ.get("GITHUB_TOKEN"))}, 32768))
             del token
-            result = client._authenticated_reply(peer, idle_seconds=260)
-        keys = {"schema", "run_id", "job_id", "runner_id", "result_sha256", "state"}
-        if (set(result) != keys or result["schema"] != 1 or result["state"] != "network-poc-closed"
-                or result["runner_id"] != 78 or str(result["run_id"]) != os.environ.get("GITHUB_RUN_ID")
-                or type(result["job_id"]) is not int or result["job_id"] <= 0
-                or not re.fullmatch("[0-9a-f]{64}", result["result_sha256"] or "")):
-            raise ValueError("The exact Root POC closure receipt is missing")
+            result = closed_receipt(client, peer, os.environ.get("GITHUB_RUN_ID"))
         print(json.dumps(result, sort_keys=True))
     finally:
         os.close(parent)
