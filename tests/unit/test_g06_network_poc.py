@@ -12,6 +12,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+import test_github_runner_incus_identity as identity_fixture
 
 
 FILES = Path(__file__).resolve().parents[2] / "roles/github_runner/files/g06_network_poc"
@@ -29,6 +30,25 @@ LEASE = "412d8c93e9a23cde7776a4e43579bf37"
 
 
 class TestNetworkPOC(unittest.TestCase):
+    def test_native_oidc_requires_the_immutable_repository_subject(self):
+        test = identity_fixture.CurrentJobIdentityTests()
+        test.setUpClass()
+        test.setUp()
+        source = broker.source_policy({"caller_sha": "a" * 40, "workflow_id": 214182490,
+                                       "reusable_sha": "b" * 40}, 995)
+        expected = "repo:ltn-it@54334171/ansible-collection-supplementary@1103407173:environment:heavy-isolated-pilot"
+        claims = test.claims | {"sub": expected, "job_workflow_ref": f"{broker.REUSABLE}/{broker.REUSABLE_PATH}@{'b' * 40}"}
+        self.assertEqual(source.subject, expected)
+        self.assertEqual(broker.identity.verify_claims(test.token(claims), test.jwks, source,
+                                                       identity_fixture.AUDIENCE, identity_fixture.NOW)["sub"],
+                         expected)
+        for invalid in ("repo:ltn-it/ansible-collection-supplementary:environment:heavy-isolated-pilot",
+                        expected.replace("@1103407173", "@1103407174"),
+                        expected.replace("heavy-isolated-pilot", "production")):
+            with self.subTest(subject=invalid), self.assertRaisesRegex(broker.identity.Denied, "claim-policy-mismatch"):
+                broker.identity.verify_claims(test.token(claims | {"sub": invalid}), test.jwks, source,
+                                              identity_fixture.AUDIENCE, identity_fixture.NOW)
+
     def test_create_deny_only_tables_with_empty_grants(self):
         candidate = policy.rules(LEASE, expires_at=1005, now=1000, admitted=False)
         self.assertIn("type ipv4_addr . inet_service;", candidate)
