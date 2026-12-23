@@ -228,6 +228,14 @@ def _pre_capture_reconciliation(lease_id, original, inventory):
     return {"schema": 1, "lease_id": lease_id, "effect_id": effect_id, "original": original, "inventory": inventory}
 
 
+def _read_pre_capture_reconciliation(path, lease_id):
+    proof, raw, _ = installation._file(str(path), MAX_ARCHIVE_MEMBER, private=True, keep=True)
+    value = identity.decode_json(raw)
+    require(raw == ledger.canonical(_pre_capture_reconciliation(lease_id, value["original"], value["inventory"])),
+            "startup-retirement-pre-capture-reconciliation-drift")
+    return value, proof.sha256
+
+
 def publish_pre_capture_reconciliation(store, lease_id, original, inventory):
     """Preserve the exact unknown start and its bounded Root observations before reconciliation."""
     path = _pre_capture_reconciliation_path(store, lease_id)
@@ -236,6 +244,12 @@ def publish_pre_capture_reconciliation(store, lease_id, original, inventory):
     require(ledger.G06_NO_WAIT_MARKER in policy and policy["retention_seconds"] == 0
             and store.read(lease_id) == original and 0 <= store._now() - inventory["observed_at"] <= MAX_OBSERVATION_AGE,
             "startup-retirement-pre-capture-stale")
+    if os.path.lexists(path):
+        existing, digest = _read_pre_capture_reconciliation(path, lease_id)
+        require(existing["original"] == original
+                and all(existing["inventory"][k] == inventory[k] for k in inventory if k != "observed_at"),
+                "startup-retirement-pre-capture-reconciliation-drift")
+        return existing["effect_id"], digest
     _publish_record(path, value)
     return value["effect_id"], ledger.digest(value)
 
@@ -244,12 +258,9 @@ def verify_pre_capture_reconciliation(store, lease_id, record):
     """Re-open the preserved original rather than trusting a not-applied flag alone."""
     start = ledger._reconciled_pre_capture_start(record)
     require(start is not None, "startup-retirement-pre-capture-not-reconciled")
-    path = _pre_capture_reconciliation_path(store, lease_id)
-    proof, raw, _ = installation._file(str(path), MAX_ARCHIVE_MEMBER, private=True, keep=True)
-    value = identity.decode_json(raw)
+    value, digest = _read_pre_capture_reconciliation(_pre_capture_reconciliation_path(store, lease_id), lease_id)
     original = value["original"]
-    require(proof.sha256 == start["evidence_sha256"]
-            and raw == ledger.canonical(_pre_capture_reconciliation(lease_id, original, value["inventory"]))
+    require(digest == start["evidence_sha256"]
             and record["effects"].get(value["effect_id"]) is start
             and all(record[k] == original[k] for k in ("identity", "worker", "cell_sha256", "policy_sha256",
                                                        "expires_at", "native_terminal"))

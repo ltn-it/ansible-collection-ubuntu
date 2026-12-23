@@ -432,6 +432,11 @@ class PublishedZeroWaitRecoveryTests(unittest.TestCase):
                 effect_id, reconciliation = startup_retirement.publish_pre_capture_reconciliation(
                     store, lease, original, inventory)
                 self.assertEqual(effect_id, start)
+                self.assertEqual(startup_retirement.publish_pre_capture_reconciliation(store, lease, original, inventory),
+                                 (effect_id, reconciliation))
+                with self.assertRaisesRegex(Denied, "startup-retirement-pre-capture-reconciliation-drift"):
+                    startup_retirement.publish_pre_capture_reconciliation(
+                        store, lease, original, inventory | {"scope_sha256": "4" * 64})
                 store.reconcile(lease, start, "not_applied", evidence_sha256=reconciliation)
                 proof = startup_retirement._pre_capture_reconciliation_path(store, lease)
                 moved = proof.with_suffix(".held")
