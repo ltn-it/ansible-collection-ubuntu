@@ -715,6 +715,13 @@ def _partial_preparation_owner(registry, selector, store, lease_id, *, allow_cer
                        "project-delete", "network-delete", "fence-disable", "fence-remove", "slice-remove"}
     effects = list(record["effects"].values())
     unresolved_slice = ledger._unresolved_pre_fence_slice(lease_id, effects) if allow_certificate_withdrawal else None
+    reconciled_start = ledger._reconciled_pre_capture_start(record)
+    if reconciled_start is not None:
+        from . import startup_retirement
+        policy = store.read_policy(record["policy_sha256"])
+        require(ledger.G06_NO_WAIT_MARKER in policy and policy["retention_seconds"] == 0,
+                "partial-preparation-pre-capture-policy")
+        startup_retirement.verify_pre_capture_reconciliation(store, lease_id, record)
     if unresolved_slice is not None:
         allowed_cleanup = {"certificate-revoke"}
     fence_renewals = []
@@ -722,7 +729,7 @@ def _partial_preparation_owner(registry, selector, store, lease_id, *, allow_cer
             "partial-preparation-not-VM-owner")
     for identifier, effect in record["effects"].items():
         operation = effect["operation"]
-        if effect is unresolved_slice:
+        if effect is unresolved_slice or effect is reconciled_start:
             continue
         if operation == "fence-renew":
             require(effect["state"] == "verified" and not fence_renewals

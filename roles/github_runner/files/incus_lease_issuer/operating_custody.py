@@ -546,7 +546,9 @@ def tick_runtime(root_config_path, expected_sha256, snapshot_manifest_sha256, *,
                         except Exception:
                             alarm("cleanup-unknown", lease_id, {"state": "startup-retirement-readback-held"})
                         continue
-                    starts = [row for row in record["effects"].values() if row["operation"] == "engine-start"]
+                    reconciled_start = ledger._reconciled_pre_capture_start(record)
+                    starts = [row for row in record["effects"].values()
+                              if row["operation"] == "engine-start" and row is not reconciled_start]
                     actual_exit = starts[0].get("engine_exit") if len(starts) == 1 else None
                     if not starts:
                         # A published cell can legitimately wait for its original
@@ -922,7 +924,9 @@ def _partial_custody_record(value, record, policy):
             and value["kind"] == "failed-partial-preparation" and "owned_instance" not in record
             and "custody" not in record and "native_terminal" in record,
             "partial-custody-shape")
-    require(not any(e["operation"] == "engine-start"
+    reconciled_start = (ledger._reconciled_pre_capture_start(record)
+                        if ledger.G06_NO_WAIT_MARKER in policy else None)
+    require(not any(e["operation"] == "engine-start" and e is not reconciled_start
                     or e["operation"] == "context-publish" and e["state"] != "verified"
                     for e in record["effects"].values()), "partial-custody-entered")
     creators = {k: ledger.digest(e) for k, e in record["effects"].items()
@@ -980,7 +984,9 @@ def _retain_partial_preparation(registry, selector, store, lease_id, *, pre_vm=N
     from . import cell_contract
     owner = cell_contract.partial_preparation_owner(registry, selector, store, lease_id)
     record = store.read(lease_id)
-    require("native_terminal" in record and not any(e["state"] != "verified" for e in record["effects"].values()),
+    reconciled_start = ledger._reconciled_pre_capture_start(record)
+    require("native_terminal" in record and all(e["state"] == "verified" or e is reconciled_start
+                                                 for e in record["effects"].values()),
             "partial-custody-terminal-or-unknown")
     if "partial_preparation_custody" in record:
         require(pre_vm is None, "partial-custody-must-preserve-existing")
@@ -1011,7 +1017,12 @@ def _retain_partial_preparation(registry, selector, store, lease_id, *, pre_vm=N
 def require_partial_cleanup_allowed(store, lease_id):
     record = store.read(lease_id)
     store.require_cleanup_postchecks(lease_id)
-    require(not any(e["state"] != "verified" for e in record["effects"].values()), "partial-cleanup-unresolved")
+    reconciled_start = ledger._reconciled_pre_capture_start(record)
+    require(all(e["state"] == "verified" or e is reconciled_start for e in record["effects"].values()),
+            "partial-cleanup-unresolved")
+    if reconciled_start is not None:
+        from . import startup_retirement
+        startup_retirement.verify_pre_capture_reconciliation(store, lease_id, record)
     value = _partial_custody_record(record.get("partial_preparation_custody"), record,
                                     store.read_policy(record["policy_sha256"]))
     require(store._now() >= value["retain_until"], "partial-retention-not-elapsed")

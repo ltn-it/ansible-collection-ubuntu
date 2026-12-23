@@ -1204,7 +1204,9 @@ def _cleanup_engine_drained(owner, store, record):
     if type(owner) is cell_contract.PartialPreparationOwner:
         from . import engine_executor, operating_custody
         operating_custody.require_partial_cleanup_allowed(store, owner.lease_id)
-        require(not any(row["operation"] == "engine-start" for row in record["effects"].values()),
+        reconciled = ledger._reconciled_pre_capture_start(record)
+        require(not any(row["operation"] == "engine-start" and row is not reconciled
+                        for row in record["effects"].values()),
                 "partial-fence-engine-started")
         creator = engine_executor._slice_creator(record)
         if creator is None:
