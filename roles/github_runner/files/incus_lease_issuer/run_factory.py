@@ -315,7 +315,7 @@ def _controls(bootstrap, *, observer_until=None):
                       "closed_acceptance_renewal", "closed_acceptance_pre_engine", "closed_acceptance_capture",
                       "closed_acceptance_upload", "closed_acceptance_observer", "successful_acceptance",
                       "closed_operating_failure", "closed_operating_observer", "closed_operating_stop",
-                      "closed_operating_result", "closed_broker_timeout"):
+                      "closed_operating_result", "closed_broker_timeout", "closed_broker_and_expiry"):
             if field in qualified[0]:
                 closed, closed_stamp = _c60_closed_vm_receipt(qualified[0], field)
                 controls["operating_continuation"].update({f"{field}_sha256": ledger.digest(closed),
@@ -425,7 +425,7 @@ def _continuation_receipt(value):
                       "closed_acceptance_renewal", "closed_acceptance_pre_engine", "closed_acceptance_capture",
                       "closed_acceptance_upload", "closed_acceptance_observer", "successful_acceptance",
                       "closed_operating_failure", "closed_operating_observer", "closed_operating_stop",
-                      "closed_operating_result", "closed_broker_timeout"):
+                      "closed_operating_result", "closed_broker_timeout", "closed_broker_and_expiry"):
             if field in descriptor:
                 _c60_closed_vm_receipt(descriptor, field)
         if "unsealed_intake" in descriptor:
@@ -620,6 +620,8 @@ def _c60_closed_vm_receipt(descriptor, field="closed_vm"):
         return operating_cells.validate_c60_closed_acceptance_pre_engine(value), stamp
     if field == "closed_broker_timeout":
         return operating_cells.validate_c60_broker_timeout(value), stamp
+    if field == "closed_broker_and_expiry":
+        return operating_cells.validate_c60_broker_and_expiry(value), stamp
     if field == "closed_operating_result":
         return operating_cells.validate_c60_operating_result(value), stamp
     if field == "closed_operating_stop":
@@ -806,6 +808,17 @@ def _fifty_seventh_retired_catalogues(descriptor, receipt):
         extend_closed_catalogues("closed_operating_result")
     if "closed_broker_timeout" in descriptor:
         extend_closed_catalogues("closed_broker_timeout")
+    if "closed_broker_and_expiry" in descriptor:
+        closed, _ = _c60_closed_vm_receipt(descriptor, "closed_broker_and_expiry")
+        origin = closed["origin"]
+        broker, expiry = (origin["entries"][case] for case in ("broker-cancel", "expiry-controller-loss"))
+        require(broker["intake"] == expiry["intake"], "continuation-c60-broker-and-expiry-shared-intake")
+        for kind, entry in (("native_intake_catalogue", broker["intake"]),
+                            ("native_run_configuration_catalogue", broker["configuration"]),
+                            ("native_run_configuration_catalogue", expiry["configuration"])):
+            require(entry["name"] not in extended[kind], "continuation-c60-broker-and-expiry-entry-replay")
+            extended[kind][entry["name"]] = entry["inventory_sha256"]
+        require(extended == origin["catalogues"], "continuation-c60-broker-and-expiry-catalogues")
     return extended
 
 
@@ -1451,10 +1464,14 @@ def _continuation_origin_observations(bootstrap, qualified):
                 reason="continuation-c60-operating-preseal")
         # The newest withdrawal owns the retained common host gate. Each
         # older lease still has its original archive and absence verified.
+        if "closed_broker_and_expiry" in descriptor:
+            closed, _ = _c60_closed_vm_receipt(descriptor, "closed_broker_and_expiry")
+            current_successor = _revalidate_closed_broker_and_expiry(
+                closed["origin"], receipt, bootstrap.value["ledger_path"], raw_successor)
         if "closed_broker_timeout" in descriptor:
             closed, _ = _c60_closed_vm_receipt(descriptor, "closed_broker_timeout")
             current_successor = _revalidate_closed_vm(
-                closed["retirement"], receipt, bootstrap.value["ledger_path"], raw_successor,
+                closed["retirement"], receipt, bootstrap.value["ledger_path"], current_successor or raw_successor,
                 native_cleanup=True, latest_closed=closed,
             )
         if "closed_operating_result" in descriptor:
@@ -2262,6 +2279,117 @@ def _revalidate_closed_vm(retirement, previous, successor_bank, successor, *,
 def _require_pre_engine_volume_absence(admin, project):
     require(all(type(row.get("project")) is str and row["project"] != project for row in admin.pool_volumes()),
             "continuation-c60-acceptance-pre-engine-volumes")
+
+
+def _revalidate_closed_broker_and_expiry(origin, previous, successor_bank, successor):
+    """Revalidate both closed leases and the shared original run snapshot."""
+    from . import cleanup_storage, engine_executor, finalization, incus_admin, incus_mutation
+    from . import network_fence, startup_retirement
+
+    ref, bank = origin["original_bootstrap"], origin["original_bank"]
+    old = load_bootstrap(ref["path"], ref["sha256"])
+    descriptor, qualification, _, _ = _continuation_receipt(old.value)
+    original = descriptor["successor"]
+    run = operating_cells.C60_BROKER_AND_EXPIRY_RUN
+    source = operating_cells.C60_BROKER_AND_EXPIRY_MAIN
+    reusable = operating_cells.C60_BROKER_TIMEOUT_SUCCESSOR_REUSABLE
+    broker_job, _, expiry_job, _, _ = operating_cells.C60_BROKER_AND_EXPIRY_CHECKS
+    reason = "continuation-c60-broker-and-expiry"
+    require(old.sha256 == operating_cells.C60_BROKER_AND_EXPIRY_BOOTSTRAP
+            and old.file_stamp[:2] == (ref["device"], ref["inode"]) and descriptor["schema"] == 57
+            and ledger.digest(descriptor) == origin["previous_descriptor_sha256"] and qualification == previous
+            and (original["run_id"], original["source_sha"], original["reusable_sha"]) == (run, source, reusable)
+            and old.value["ledger_path"] == bank["path"] != successor_bank, reason + "-origin")
+    broker, expiry = (origin["cases"][case] for case in ("broker-cancel", "expiry-controller-loss"))
+    require(origin["entries"]["broker-cancel"]["intake"] == origin["entries"]["expiry-controller-loss"]["intake"],
+            reason + "-shared-intake")
+    with ledger._observe_historical_bank(bank["path"], bank["device"], bank["inode"]), ledger.Ledger(
+            bank["path"], clock=time.time) as store:
+        target_fd = installation._open_directory(successor_bank)
+        try:
+            target_bank = os.fstat(target_fd)
+            require((target_bank.st_dev, target_bank.st_ino) != (bank["device"], bank["inode"]), reason + "-bank-alias")
+        finally:
+            os.close(target_fd)
+        path = str(store.path / "state.json")
+        before, _, stamp = installation._file(path, MAX_POLICY, private=True)
+        require((before.sha256, *stamp[:2]) == (bank["state_file_sha256"], bank["state_file_device"],
+                bank["state_file_inode"]) and set(store.lease_ids()) == {broker["lease"], expiry["lease"]},
+                reason + "-bank")
+        records = {}
+        current = successor
+        # The newer expiry grant was withdrawn last and owns the common zero-allow marker.
+        for case, job, pinned, result in (("expiry-controller-loss", expiry_job, expiry, "failure"),
+                                            ("broker-cancel", broker_job, broker, "success")):
+            _, configuration, sealed = _retired_original_entries(
+                old, origin["entries"][case], source, reusable, run, job, revalidating=True, intake_job_id=broker_job)
+            registry = policy_registry.load_registry(configuration.registry_path, configuration.registry_sha256)
+            selector = operating_cells.selector(case)
+            require(sealed["invocation"]["selector"] == selector and registry.select(selector).ledger_path == bank["path"],
+                    reason + "-cell")
+            config, _, _ = preparation._config(configuration.preparation_config_path,
+                                                configuration.preparation_config_sha256)
+            lease_id = pinned["lease"]
+            record = records[lease_id] = store.read(lease_id)
+            terminal = record["native_terminal"]
+            policy = store.read_policy(record["policy_sha256"])
+            require(record["state"] == "closed" and ledger.digest(record) == pinned["record_sha256"]
+                    and ledger.G06_NO_WAIT_MARKER in policy and policy["retention_seconds"] == 0
+                    and (terminal["run_id"], terminal["job_id"], terminal["check_run_id"], terminal["source_sha"],
+                         terminal["controller_sha"], terminal["run_attempt"], terminal["conclusion"])
+                    == (run, job, job, source, reusable, 1, result), reason + "-terminal")
+            ledger.Ledger._cleanup_complete(list(record["effects"].values()))
+            if case == "expiry-controller-loss":
+                startup_retirement.published_pre_engine_failure(record)
+                archive = finalization.RootFinalizer._pre_vm_archive(store, lease_id, record)
+                require(archive == (pinned["archive_path"], pinned["archive_sha256"])
+                        and startup_retirement.readback_confirmed(
+                            archive[0], lease_id, record, record["partial_preparation_custody"]["pre_vm_retirement"]),
+                        reason + "-expiry-archive")
+                owner = cell_contract.partial_preparation_owner(registry, selector, store, lease_id)
+            else:
+                require(record["owned_instance"]["uuid"] == record["custody"]["instance_uuid"]
+                        and record["cancel_reason"] == "cancelled", reason + "-broker-cancellation")
+                ledger.Ledger._owned_instance_deleted(record)
+                owner = cell_contract.owned_cell_for_cleanup(registry, selector, store, lease_id)
+                archive = startup_retirement._post_engine_archive_path(owner)
+                with startup_retirement._post_engine_evidence_quota(config, archive):
+                    _, raw, _ = installation._file(str(archive / "manifest.json"), 32768, private=True, keep=True)
+                    manifest = identity.decode_json(raw)
+                    require((manifest["lease_id"], manifest["kind"]) == (lease_id, "custody-failure"),
+                            reason + "-broker-archive")
+                    startup_retirement._verify_post_engine_archive(archive, manifest, pinned["archive_sha256"])
+            target = owner.incus
+            fingerprint = owner.creator_targets["certificate-create"].removeprefix("certificate:")
+            admin = incus_admin.RootIncusAdmin(incus_admin.AdminTarget(config.incus_socket_path, target["project"],
+                target["network"], "default", target["pool"], (fingerprint,), target.get("instance")))
+            net_policy = network_fence._bound_policy(config.network_fence_policy_path,
+                                                     config.network_fence_policy_sha256, config)
+            ifindex = network_fence._removed_observed(net_policy, owner, record)["host_ifindex"]
+            if case == "expiry-controller-loss":
+                current = _BoundSuccessor(ledger.canonical(successor), _RetainedHostGate(
+                    canonical_record=ledger.canonical(record), source_identity=(run, source, reusable),
+                    lease_id=lease_id, host_ifindex=ifindex))
+            for _ in range(2):
+                if case == "expiry-controller-loss":
+                    _closed_preparation_absence(configuration, owner, store)
+                else:
+                    cleanup = incus_mutation.RootIncusCleanup(admin, owner, store)
+                    observed = cleanup.closed_absence_snapshot()
+                    require(set(observed) == {"project", "bridge", "profile"}
+                            and all(row["state"] == "absent_observed" for row in observed.values()),
+                            reason + "-broker-absence")
+                    data = identity.decode_json(owner.engine_descriptor_bytes)
+                    cleanup_storage._absent([data["engine"]["storage_root"], data["engine"]["runroot"],
+                                             data["output_path"], data["context_path"]])
+                _require_pre_engine_volume_absence(admin, target["project"])
+                require(network_fence._removed_observed(net_policy, owner, record)["host_ifindex"] == ifindex,
+                        reason + "-removed-veth-drift")
+                engine_executor._slice_inactive(lease_id)
+                _twelfth_host_fence(config, ifindex, successor_bank, current, original_lease=lease_id)
+        require(installation._file(path, MAX_POLICY, private=True)[::2] == (before, stamp)
+                and all(store.read(lease) == record for lease, record in records.items()), reason + "-drift")
+    return current
 
 
 def _revalidate_closed_acceptance_pre_engine(closed, previous, successor_bank, successor):
@@ -5070,6 +5198,10 @@ def _continuation_native_histories(get, descriptor, receipt, *, allow_resume=Non
             failed, _ = _c60_closed_vm_receipt(descriptor, "closed_broker_timeout")
             families.append((_continuation_c60_broker_timeout_native, {}, failed["native"],
                              "continuation-c60-broker-timeout-native-drift"))
+        if "closed_broker_and_expiry" in descriptor:
+            closed, _ = _c60_closed_vm_receipt(descriptor, "closed_broker_and_expiry")
+            families.append((_continuation_c60_broker_and_expiry_native, {}, closed["native"],
+                             "continuation-c60-broker-and-expiry-native-drift"))
     retry_lock = threading.Lock()
     retry_workers = {}
     retry_total = 0
@@ -6168,9 +6300,11 @@ def _ninth_original_entries(old, *, revalidating=False):
         operating_cells.NINTH_JOB, revalidating=revalidating)
 
 
-def _retired_original_entries(old, pinned, source_sha, reusable_sha, run_id, job_id, *, revalidating):
+def _retired_original_entries(old, pinned, source_sha, reusable_sha, run_id, job_id, *, revalidating,
+                              intake_job_id=None):
     """Verify the original config and intake and return the verified config read."""
     require(type(revalidating) is bool, "continuation-ninth-entry-mode")
+    intake_job_id = job_id if intake_job_id is None else intake_job_id
     old_value = old.value
     entries = {}
     for kind, parent, name, marker, fixed in (
@@ -6211,7 +6345,7 @@ def _retired_original_entries(old, pinned, source_sha, reusable_sha, run_id, job
                         and proven.artifact.run_id == run_id
                         and type(proven.artifact.run_attempt) is int and proven.artifact.run_attempt == 1
                         and who["run_id"] == run_id
-                        and who["job_id"] == who["check_run_id"] == job_id,
+                        and who["job_id"] == who["check_run_id"] == intake_job_id,
                         "continuation-ninth-intake-origin")
                 fds = []
                 try:
@@ -6930,6 +7064,12 @@ def _continuation_c60_broker_timeout_native(get):
     return _terminal_family(get, operating_cells.C60_BROKER_TIMEOUT_RUN,
                             operating_cells.C60_BROKER_TIMEOUT_CHECKS,
                             operating_cells.c60_broker_timeout_native_projection)
+
+
+def _continuation_c60_broker_and_expiry_native(get):
+    return _terminal_family(get, operating_cells.C60_BROKER_AND_EXPIRY_RUN,
+                            operating_cells.C60_BROKER_AND_EXPIRY_CHECKS,
+                            operating_cells.c60_broker_and_expiry_native_projection)
 
 
 def _continuation_c60_operating_result_native(get):

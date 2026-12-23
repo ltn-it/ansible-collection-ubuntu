@@ -1051,6 +1051,201 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
         with self.assertRaises(Denied):
             pins.validate_c60_broker_timeout(proof | {"private_archive": previous["private_archive"]})
 
+    def test_completed_broker_and_closed_expiry_share_only_the_original_intake(self):
+        pins = operating_cells
+        files = Path(__file__).with_name("fixtures")
+        raw = (files / "g06-c60-closed-broker-and-expiry.json").read_bytes()
+        proof = json.loads(raw)
+        self.assertEqual(raw, ledger.canonical(proof))
+        self.assertIs(pins.validate_c60_broker_and_expiry(proof), proof)
+        previous = json.loads((files / "g06-c60-broker-cancel-timeout.json").read_bytes())
+        self.assertEqual(proof["previous_broker_timeout_sha256"], ledger.digest(previous))
+        origin = proof["origin"]
+        broker, expiry = (origin["entries"][case] for case in ("broker-cancel", "expiry-controller-loss"))
+        self.assertEqual(broker["intake"], expiry["intake"])
+        self.assertNotEqual(broker["configuration"], expiry["configuration"])
+        intake = broker["intake"]
+        self.assertEqual(origin["catalogues"]["native_intake_catalogue"],
+                         previous["catalogues"]["native_intake_catalogue"] | {intake["name"]: intake["inventory_sha256"]})
+        self.assertEqual(origin["catalogues"]["native_run_configuration_catalogue"],
+                         previous["catalogues"]["native_run_configuration_catalogue"] | {
+                             case["configuration"]["name"]: case["configuration"]["inventory_sha256"]
+                             for case in (broker, expiry)})
+        self._assert_acceptance_native_graph(
+            proof, pins.C60_BROKER_AND_EXPIRY_CHECKS,
+            pins.c60_broker_and_expiry_native_projection, run_factory._continuation_c60_broker_and_expiry_native,
+            reusable=pins.C60_BROKER_TIMEOUT_SUCCESSOR_REUSABLE, check_drift=True,
+        )
+        with self.assertRaises(Denied):
+            pins.validate_c60_broker_and_expiry(proof | {"origin": origin | {"cases": {"broker-cancel": {}}}})
+
+    def test_completed_broker_and_expiry_revalidates_both_closed_leases(self):
+        from incus_lease_issuer import finalization
+
+        pins = operating_cells
+        proof = json.loads((Path(__file__).with_name("fixtures") / "g06-c60-closed-broker-and-expiry.json").read_bytes())
+        origin = proof["origin"]
+        bank, ref = origin["original_bank"], origin["original_bootstrap"]
+        broker_case, expiry_case = "broker-cancel", "expiry-controller-loss"
+        broker, expiry = (origin["cases"][case] for case in (broker_case, expiry_case))
+        broker_job, _, expiry_job, _, _ = pins.C60_BROKER_AND_EXPIRY_CHECKS
+        run, source = pins.C60_BROKER_AND_EXPIRY_RUN, pins.C60_BROKER_AND_EXPIRY_MAIN
+        reusable = pins.C60_BROKER_TIMEOUT_SUCCESSOR_REUSABLE
+        previous = {"schema": 57}
+        descriptor = previous | {"successor": {"run_id": run, "source_sha": source, "reusable_sha": reusable}}
+        origin["previous_descriptor_sha256"] = ledger.digest(descriptor)
+        old = SimpleNamespace(sha256=ref["sha256"], file_stamp=(ref["device"], ref["inode"]),
+                              value={"ledger_path": bank["path"]})
+        baseline = {"baseline_sha256": "d" * 64, "policy_sha256": "e" * 64, "nft_table_handle": 111}
+        deadline = 100
+        records, owners, ifindexes = {}, {}, {}
+        cases = ((broker_case, broker, broker_job, 21, "success"), (expiry_case, expiry, expiry_job, 22, "failure"))
+        for case, pinned, job, ifindex, conclusion in cases:
+            lease = pinned["lease"]
+            target = "fence:" + lease
+            auth = {"token_id_sha256": "c" * 64}
+            operations = ("fence-create", "fence-renew", "fence-disable", "fence-remove")
+            effects = {name: {"operation": name, "target": target, "state": "verified", "at": time}
+                       for time, name in enumerate(operations)}
+            effects["fence-create"].update(host_api=baseline, fence={"host_ifindex": ifindex})
+            effects["fence-renew"].update(target=target + ":" + auth["token_id_sha256"], host_api_authorization={
+                "baseline_sha256": baseline["baseline_sha256"], "host_ifindex": ifindex, "issued_boot_ns": 1,
+                "allow_expires_at": deadline, "authorization_sha256": ledger.digest(auth)})
+            effects["fence-disable"]["host_api_withdrawal"] = {"baseline_sha256": baseline["baseline_sha256"]}
+            record = {"state": "closed", "native_terminal": {"run_id": run, "job_id": job, "check_run_id": job,
+                          "source_sha": source, "controller_sha": reusable, "run_attempt": 1, "conclusion": conclusion},
+                      "effects": effects, "authorizations": [auth], "policy_sha256": "f" * 64,
+                      "identity": {"run_id": run, "caller_sha": source, "reusable_sha": reusable}}
+            if case == expiry_case:
+                record["partial_preparation_custody"] = {"pre_vm_retirement": {"archive_sha256": expiry["archive_sha256"]}}
+            else:
+                record.update(owned_instance={"uuid": "broker-instance"}, custody={"instance_uuid": "broker-instance"},
+                              cancel_reason="cancelled")
+            pinned["record_sha256"] = ledger.digest(record)
+            records[lease], ifindexes[case] = record, ifindex
+            owners[case] = SimpleNamespace(case=case, incus={"project": case, "network": "bridge", "pool": "pool"},
+                creator_targets={"certificate-create": "certificate:original"}, engine_descriptor_bytes=ledger.canonical({
+                    "engine": {"storage_root": "/broker/storage", "runroot": "/broker/run"},
+                    "context_path": "/broker/context", "output_path": "/broker/output"}))
+
+        old_store, new_store = mock.Mock(), mock.Mock()
+        old_store.path = Path(bank["path"])
+        old_store.lease_ids.return_value = tuple(records)
+        old_store.read.side_effect = records.__getitem__
+        old_store.read_policy.return_value = {"retention_seconds": 0, ledger.G06_NO_WAIT_MARKER: True}
+        new_store.lease_ids.return_value = new_store.host_api_claimants.return_value = ()
+        config, registry, admin, cleanup = mock.Mock(), mock.Mock(), mock.Mock(), mock.Mock()
+        registry.select.return_value.ledger_path = bank["path"]
+        admin.pool_volumes.return_value = []
+        state = SimpleNamespace(sha256=bank["state_file_sha256"])
+        state_stamp = (bank["state_file_device"], bank["state_file_inode"])
+        archive = Path("/broker/private/archive")
+        manifest = {"lease_id": broker["lease"], "kind": "custody-failure"}
+        successor = _descriptor()["successor"]
+        new_bank = "/new/ledger"
+
+        def retired(boot, entries, caller, controller, run_id, job, *, revalidating, intake_job_id):
+            self.assertEqual((boot, caller, controller, run_id, revalidating, intake_job_id),
+                             (old, source, reusable, run, True, broker_job))
+            case = {broker_job: broker_case, expiry_job: expiry_case}[job]
+            self.assertEqual(entries, origin["entries"][case])
+            return entries, config, {"invocation": {"selector": pins.selector(case)}}
+
+        with ExitStack() as stack:
+            for patch in (
+                mock.patch.object(run_factory, "load_bootstrap", return_value=old),
+                mock.patch.object(run_factory, "_continuation_receipt", return_value=(descriptor, previous, {}, None)),
+                mock.patch.object(run_factory, "_retired_original_entries", side_effect=retired),
+                mock.patch.object(policy_registry, "load_registry", return_value=registry),
+                mock.patch.object(run_factory.preparation, "_config", return_value=(config, None, None)),
+                mock.patch.object(ledger, "_observe_historical_bank", return_value=nullcontext()),
+                mock.patch.object(ledger, "Ledger", side_effect=lambda path, **_:
+                                  nullcontext(old_store if path == bank["path"] else new_store)),
+                mock.patch.object(run_factory.installation, "_open_directory", return_value=42),
+                mock.patch.object(run_factory.os, "close"),
+                mock.patch.object(run_factory.cell_contract, "partial_preparation_owner", return_value=owners[expiry_case]),
+                mock.patch.object(run_factory.cell_contract, "owned_cell_for_cleanup", return_value=owners[broker_case]),
+                mock.patch.object(startup_retirement, "published_pre_engine_failure"),
+                mock.patch.object(finalization.RootFinalizer, "_pre_vm_archive",
+                                  return_value=(expiry["archive_path"], expiry["archive_sha256"])),
+                mock.patch.object(startup_retirement, "_post_engine_archive_path", return_value=archive),
+                mock.patch.object(startup_retirement, "_post_engine_evidence_quota", return_value=nullcontext()),
+                mock.patch.object(incus_admin, "RootIncusAdmin", return_value=admin),
+                mock.patch.object(incus_mutation, "RootIncusCleanup", return_value=cleanup),
+                mock.patch.object(network_fence, "_bound_policy"),
+                mock.patch.object(network_fence, "_removed_observed", side_effect=lambda _, owner, record:
+                                  {"host_ifindex": ifindexes[owner.case]}),
+                mock.patch.object(cleanup_storage, "_absent"),
+                mock.patch.object(engine_executor, "_slice_inactive"),
+                mock.patch.object(host_api_fence, "_bound", return_value=SimpleNamespace(sha256=baseline["policy_sha256"])),
+                mock.patch.object(host_api_fence, "_baseline", return_value=baseline),
+                mock.patch.object(host_api_fence, "_host", side_effect=lambda _: nullcontext()),
+            ):
+                stack.enter_context(patch)
+            for fault, error in (
+                (None, None), ("bank-alias", "c60-broker-and-expiry-bank-alias"),
+                ("bank-drift", "c60-broker-and-expiry-drift"), ("expiry-archive", "c60-broker-and-expiry-expiry-archive"),
+                ("broker-archive", "test-broker-archive"), ("broker-presence", "c60-broker-and-expiry-broker-absence"),
+                ("expiry-presence", "c60-acceptance-pre-engine-volumes"),
+                ("expiry-gate", "twelfth-host-fence-withdrawn"), ("broker-gate", "twelfth-host-fence-withdrawn"),
+            ):
+                with self.subTest(fault=fault):
+                    inode = bank["inode"] + (fault != "bank-alias")
+                    after = state if fault != "bank-drift" else SimpleNamespace(sha256="0" * 64)
+                    cleanup.closed_absence_snapshot.return_value = {
+                        name: {"state": "present" if fault == "broker-presence" else "absent_observed"}
+                        for name in ("project", "bridge", "profile")}
+                    admin.pool_volumes.return_value = [{"project": expiry_case}] if fault == "expiry-presence" else []
+                    marks = [deadline + (fault == "expiry-gate")] * 2 + [deadline + (fault == "broker-gate")] * 2
+                    expected = nullcontext() if error is None else self.assertRaisesRegex(Denied, error)
+                    with (
+                        mock.patch.object(run_factory.os, "fstat", return_value=SimpleNamespace(
+                            st_dev=bank["device"], st_ino=inode)),
+                        mock.patch.object(run_factory.installation, "_file", side_effect=[
+                            (state, b"", state_stamp), (None, ledger.canonical(manifest), ()), (after, b"", state_stamp)]),
+                        mock.patch.object(startup_retirement, "readback_confirmed", return_value=fault != "expiry-archive") as expiry_check,
+                        mock.patch.object(startup_retirement, "_verify_post_engine_archive",
+                                          side_effect=Denied("test-broker-archive") if fault == "broker-archive" else None) as broker_check,
+                        mock.patch.object(run_factory, "_closed_preparation_absence") as expiry_absence,
+                        mock.patch.object(host_api_fence, "_readback", side_effect=[(111, 3, 0, mark) for mark in marks]),
+                        expected,
+                    ):
+                        cleanup.closed_absence_snapshot.reset_mock()
+                        bound = run_factory._revalidate_closed_broker_and_expiry(origin, previous, new_bank, successor)
+                        self.assertEqual(bound.retained_host_gate.lease_id, expiry["lease"])
+                        self.assertEqual(bound.retained_host_gate.host_ifindex, ifindexes[expiry_case])
+                        self.assertEqual(bound.retained_host_gate.canonical_record, ledger.canonical(records[expiry["lease"]]))
+                        self.assertEqual(expiry_absence.call_count, 2)
+                        self.assertEqual(cleanup.closed_absence_snapshot.call_count, 2)
+                        expiry_check.assert_called_once()
+                        broker_check.assert_called_once_with(archive, manifest, broker["archive_sha256"])
+
+    def test_expiry_retained_gate_is_passed_through_broker_and_older_history(self):
+        class ReachedOlderHistory(Exception):
+            pass
+
+        raw = _descriptor()["successor"]
+        bank = "/new/ledger"
+        boot = SimpleNamespace(value={"ledger_path": bank})
+        previous = {"schema": 56}
+        receipt = {"previous_qualification": previous}
+        descriptor = {"schema": 57, "successor": raw, "closed_broker_and_expiry": {}, "closed_broker_timeout": {}}
+        bound = run_factory._BoundSuccessor(ledger.canonical(raw), mock.sentinel.expiry_gate)
+        newest, older = {"origin": mock.sentinel.shared_origin}, {"retirement": mock.sentinel.retirement}
+        with (
+            mock.patch.object(run_factory, "_revalidate_fifty_seventh_prelease"),
+            mock.patch.object(run_factory, "_c60_closed_vm_receipt", side_effect=[(newest, None), (older, None)]),
+            mock.patch.object(run_factory, "_revalidate_closed_broker_and_expiry", return_value=bound) as both,
+            mock.patch.object(run_factory, "_revalidate_closed_vm", return_value=bound) as broker,
+            mock.patch.object(run_factory, "_fifty_seventh_retired_catalogues"),
+            mock.patch.object(run_factory, "_revalidate_fifty_sixth_prelease", side_effect=ReachedOlderHistory) as sixth,
+            self.assertRaises(ReachedOlderHistory),
+        ):
+            run_factory._continuation_origin_observations(boot, (descriptor, receipt, {}, None))
+        both.assert_called_once_with(newest["origin"], receipt, bank, raw)
+        broker.assert_called_once_with(older["retirement"], receipt, bank, bound, native_cleanup=True, latest_closed=older)
+        sixth.assert_called_once_with(previous, bank, raw, current_successor=bound)
+
     def test_failed_result_binds_successful_execution_and_original_stop(self):
         pins = operating_cells
         raw = (Path(__file__).with_name("fixtures") / "g06-c60-operating-result.json").read_bytes()
@@ -1332,6 +1527,34 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
             broker | {"successor": selected | {"first_parent": pins.C60_OPERATING_RESULT_MAIN}},
             broker | {"successor": selected | {"reusable_sha": pins.C60_OPERATING_RESULT_SUCCESSOR_REUSABLE}},
             broker | {"successor": selected | {"source_workflow_sha256": pins.C60_OPERATING_RESULT_SUCCESSOR_WORKFLOW}},
+        ):
+            with self.assertRaises(Denied):
+                pins.validate_continuation_descriptor(invalid, workflow, reusable)
+
+        workflow = pins.C60_BROKER_AND_EXPIRY_SUCCESSOR_WORKFLOW
+        original_reusable = reusable
+        reusable = pins.C60_BROKER_AND_EXPIRY_SUCCESSOR_REUSABLE
+        successor = selected | {"first_parent": pins.C60_BROKER_AND_EXPIRY_MAIN,
+                                "run_id": pins.C60_BROKER_AND_EXPIRY_RUN + 1,
+                                "source_workflow_sha256": workflow, "reusable_sha": reusable}
+        remaining = broker | {
+            "reason": pins.C60_BROKER_AND_EXPIRY_REASON,
+            "successor": successor,
+            "closed_broker_and_expiry": {"path": "/previous/broker-and-expiry.json",
+                                        "sha256": pins.C60_BROKER_AND_EXPIRY_PROOF},
+        }
+        pins.validate_continuation_descriptor(remaining, workflow, reusable)
+        pins.validate_continuation_commit(
+            {"sha": successor["source_sha"], "parents": [{"sha": pins.C60_BROKER_AND_EXPIRY_MAIN}]},
+            remaining, successor["source_sha"], successor["run_id"], reusable)
+        with self.assertRaises(Denied):
+            pins.validate_continuation_descriptor(remaining | {"successor": successor | {"reusable_sha": original_reusable}},
+                                                 workflow, original_reusable)
+        for invalid in (
+            remaining | {"closed_broker_and_expiry": broker["closed_broker_timeout"]},
+            remaining | {"successor": successor | {"first_parent": pins.C60_BROKER_TIMEOUT_MAIN}},
+            remaining | {"successor": successor | {"run_id": pins.C60_BROKER_AND_EXPIRY_RUN}},
+            remaining | {"successor": successor | {"run_attempt": 2}},
         ):
             with self.assertRaises(Denied):
                 pins.validate_continuation_descriptor(invalid, workflow, reusable)
