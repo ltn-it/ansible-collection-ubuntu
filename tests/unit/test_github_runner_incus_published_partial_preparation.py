@@ -333,7 +333,10 @@ class PublishedZeroWaitRecoveryTests(unittest.TestCase):
     def test_withdrawn_failure_before_first_renewal_archives_and_closes(self):
         self._archive_and_close(renewed=False)
 
-    def _archive_and_close(self, *, renewed):
+    def test_preserved_pre_capture_abort_retires_without_running_an_engine(self):
+        self._archive_and_close(renewed=True, pre_capture_abort=True)
+
+    def _archive_and_close(self, *, renewed, pre_capture_abort=False):
         scope, baseline = "7" * 64, "c" * 64
         archive_policy = ledger.Ledger.archive_policy
 
@@ -391,6 +394,9 @@ class PublishedZeroWaitRecoveryTests(unittest.TestCase):
         self.assertIsNone(startup_retirement.private_archive_locator(store, lease))
         with self.assertRaises(Denied):
             fixture.finalizer.archive_before_vm_authority(fixture.registry, selector, store, lease)
+        if pre_capture_abort:
+            start = store.begin_engine_start(lease)
+            store.record(lease, start, "unknown", evidence_sha256=ledger.digest({"stage": "engine-start"}))
         fixture.terminal(selector)
 
         def withdraw(_path, _digest, owner, opened, _worker, _config):
@@ -413,6 +419,28 @@ class PublishedZeroWaitRecoveryTests(unittest.TestCase):
              mock.patch.object(cleanup_storage, "_cleanup_limits", return_value=(100000, 30)), \
              mock.patch.object(cleanup_storage.storage_quota, "acquire_existing_evidence_quota",
                                side_effect=lambda *args: nullcontext()):
+            if pre_capture_abort:
+                # The isolated test marks the already verified fence cut; the
+                # production reader establishes kernel and Incus observations.
+                network_fence.disable(None, None, None, store, None, None)
+                original = store.read(lease)
+                fixture.now = original["native_terminal"]["observed_at"]
+                with self.assertRaises(Denied):
+                    fixture.finalizer.archive_before_vm_authority(fixture.registry, selector, store, lease)
+                inventory = {"observed_at": fixture.now, "scope_sha256": "1" * 64,
+                             "engine_cgroup_sha256": "2" * 64, "private_capture_sha256": "3" * 64}
+                effect_id, reconciliation = startup_retirement.publish_pre_capture_reconciliation(
+                    store, lease, original, inventory)
+                self.assertEqual(effect_id, start)
+                store.reconcile(lease, start, "not_applied", evidence_sha256=reconciliation)
+                proof = startup_retirement._pre_capture_reconciliation_path(store, lease)
+                moved = proof.with_suffix(".held")
+                proof.rename(moved)
+                try:
+                    with self.assertRaises((Denied, FileNotFoundError)):
+                        cell_contract.partial_preparation_owner(fixture.registry, selector, store, lease)
+                finally:
+                    moved.rename(proof)
             fixture.finalizer.withdraw_partial_preparation(fixture.registry, selector, store, lease)
             withdrawn = store.read(lease)
             if renewed:
@@ -443,6 +471,11 @@ class PublishedZeroWaitRecoveryTests(unittest.TestCase):
         self.assertFalse(result["native_acceptance"])
         self.assertEqual(closed["state"], "closed")
         self.assertNotIn("owned_instance", closed)
-        self.assertFalse(any(row["operation"] == "engine-start" for row in closed["effects"].values()))
+        if pre_capture_abort:
+            self.assertEqual(ledger._reconciled_pre_capture_start(closed), closed["effects"][start])
+            self.assertEqual(closed["effects"][start]["evidence_sha256"], reconciliation)
+            self.assertNotIn("engine_process", closed["effects"][start])
+        else:
+            self.assertFalse(any(row["operation"] == "engine-start" for row in closed["effects"].values()))
         self.assertTrue(startup_retirement.readback_confirmed(archive, lease, closed,
                         closed["partial_preparation_custody"]["pre_vm_retirement"]))

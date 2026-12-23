@@ -22,6 +22,7 @@ from . import engine_policy as engine, identity, installation, ledger
 from .identity import Denied, require
 
 CHUNK = 65536
+MAX_REUSED_CAPTURE_INODES = 32
 
 
 @dataclass(frozen=True)
@@ -48,10 +49,11 @@ class Capture:
         self.streams = {}
         self.receipt_safe = True
         limits = self.details["capture"]
+        discarded = []
         try:
+            reserved = store.reserved_engine_capture_files(lease_id, effect_id)
             for name in ("stdout", "stderr"):
-                fd = os.open(name + ".log", os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
-                             0o600, dir_fd=self.parent)
+                fd = self._open_stream(name + ".log", reserved, discarded)
                 try:
                     os.fchmod(fd, 0o600)
                     info = os.fstat(fd)
@@ -72,6 +74,28 @@ class Capture:
         except BaseException:
             self.close()
             raise
+        finally:
+            for fd in discarded:
+                os.close(fd)
+
+    def _open_stream(self, name, reserved, discarded):
+        while True:
+            fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         0o600, dir_fd=self.parent)
+            try:
+                info = os.fstat(fd)
+                if (info.st_dev, info.st_ino) not in reserved:
+                    return fd
+                require(len(discarded) < MAX_REUSED_CAPTURE_INODES, "supervision-capture-inode-exhausted")
+                named = os.stat(name, dir_fd=self.parent, follow_symlinks=False)
+                require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
+                        and info.st_size == 0 and os.path.samestat(info, named), "supervision-private-log")
+                os.unlink(name, dir_fd=self.parent)
+            except BaseException:
+                os.close(fd)
+                raise
+            # Keep each unlinked inode allocated until both new streams are bound.
+            discarded.append(fd)
 
     def _owned(self):
         require(os.geteuid() == 0 and os.getpid() == self.owner_pid, "supervision-original-owner")

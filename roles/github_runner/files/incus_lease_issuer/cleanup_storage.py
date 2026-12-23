@@ -936,7 +936,10 @@ def _reconcile_verified_postchecks(session, owner, store, config, cleanup, *, re
             targets = _consumer_mount_targets(rows, pinned)
             require([list(row) for row in targets] == metadata["targets"], "cleanup-reconciliation-mount")
             _absent(expected)
-            start = next((e for e in record["effects"].values() if e["operation"] == "engine-start"), None)
+            reconciled = (ledger._reconciled_pre_capture_start(record)
+                          if type(owner) is cell_contract.PartialPreparationOwner else None)
+            start = next((e for e in record["effects"].values()
+                          if e["operation"] == "engine-start" and e is not reconciled), None)
             process = None
             if start is not None:
                 ledger._validate_engine_exit(start["engine_exit"], start)

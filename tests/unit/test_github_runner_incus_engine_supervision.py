@@ -17,6 +17,7 @@ import test_github_runner_incus_engine_executor as fixtures
 
 executor, engine, identity = fixtures.executor, fixtures.engine, fixtures.identity
 from incus_lease_issuer import engine_supervision as supervision
+from incus_lease_issuer import ledger
 from incus_lease_issuer.identity import Denied
 
 
@@ -82,6 +83,37 @@ class RootSupervisionTests(unittest.TestCase):
         self.assertEqual(owned.record_exit(), receipt)
         executor._reap_finished()
         self.assertIs(executor._PROCESSES[owned.proc.pid], owned)  # No discarded exit status.
+
+    def test_reallocated_capture_inodes_are_excluded_before_spawn(self):
+        effect = self.store.begin(self.lease, "engine-start", "engine:" + self.fixture.details["runtime"]["name"])
+        device, inode = executor._start_cgroup(self.fixture.details, self.store, self.lease)
+        reserved = set()
+        attempted = {}
+        real_open = os.open
+
+        def reallocated_open(path, flags, *args, **kwargs):
+            fd = real_open(path, flags, *args, **kwargs)
+            if path in {"stdout.log", "stderr.log"} and flags & os.O_EXCL:
+                info = os.fstat(fd)
+                key = (info.st_dev, info.st_ino)
+                if path not in attempted:
+                    reserved.add(key)
+                attempted.setdefault(path, []).append(key)
+            return fd
+
+        with (mock.patch.object(ledger.Ledger, "reserved_engine_capture_files", return_value=reserved),
+              mock.patch.object(supervision.os, "open", side_effect=reallocated_open)):
+            original = supervision.Capture(self.fixture.manifest, self.store, self.lease, effect, device, inode)
+        self.addCleanup(original.close)
+        start = self.store.read(self.lease)["effects"][effect]
+        self.assertEqual(start["state"], "intent")
+        self.assertNotIn("engine_process", start)
+        capture = start["engine_capture"]
+        for stream in ("stdout", "stderr"):
+            initial, bound = attempted[stream + ".log"]
+            self.assertIn(initial, reserved)
+            self.assertNotIn(bound, reserved)
+            self.assertEqual(bound, (capture[stream + "_device"], capture[stream + "_inode"]))
 
     def test_owner_allocation_failure_keeps_original_child_unknown_no_replay(self):
         self.program("time.sleep(30)")

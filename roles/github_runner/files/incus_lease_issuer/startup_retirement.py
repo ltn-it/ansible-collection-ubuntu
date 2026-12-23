@@ -189,8 +189,77 @@ def pre_vm_archive_enabled(policy):
     return policy.get("startup_retirement") == POLICY or ledger.G06_NO_WAIT_MARKER in policy
 
 
+def _pre_capture_reconciliation_path(store, lease_id):
+    require(os.geteuid() == 0 and type(store) is ledger.Ledger and store.owner_uid == 0
+            and ledger.ID.fullmatch(lease_id), "startup-retirement-root-reconciliation")
+    return Path(store.path).parent / ("pre-capture-reconciliation-" + lease_id + ".json")
+
+
+def _pre_capture_original(record, lease_id):
+    from . import operating_custody
+
+    terminal = record["native_terminal"]
+    operating_custody._terminal_record(terminal, record)
+    starts = [(key, effect) for key, effect in record["effects"].items() if effect["operation"] == "engine-start"]
+    require(len(starts) == 1 and terminal["conclusion"] in {"failure", "cancelled", "timed_out"}
+            and not {"owned_instance", "custody", "partial_preparation_custody"} & record.keys(),
+            "startup-retirement-original-pre-capture")
+    key, start = starts[0]
+    require(set(start) == {"operation", "target", "state", "at", "observed_at", "evidence_sha256"}
+            and start["state"] == "unknown" and start["target"] == "engine:lit-lease-" + lease_id
+            and start["at"] <= start["observed_at"] <= terminal["completed_at"]
+            and start["evidence_sha256"] == ledger.digest({"stage": "engine-start"})
+            and all(effect["state"] == "verified" or effect is start for effect in record["effects"].values()),
+            "startup-retirement-original-pre-capture")
+    require(len(operating_custody._partial_fence_withdrawal(record)) == 1,
+            "startup-retirement-original-pre-capture")
+    return key, start
+
+
+def _pre_capture_reconciliation(lease_id, original, inventory):
+    effect_id, _ = _pre_capture_original(original, lease_id)
+    require(type(inventory) is dict and set(inventory) == {"observed_at", "scope_sha256",
+            "engine_cgroup_sha256", "private_capture_sha256"}
+            and type(inventory["observed_at"]) is int
+            and original["native_terminal"]["observed_at"] <= inventory["observed_at"]
+            and all(type(inventory[k]) is str and ledger.HEX.fullmatch(inventory[k])
+                    for k in ("scope_sha256", "engine_cgroup_sha256", "private_capture_sha256")),
+            "startup-retirement-pre-capture-inventory")
+    return {"schema": 1, "lease_id": lease_id, "effect_id": effect_id, "original": original, "inventory": inventory}
+
+
+def publish_pre_capture_reconciliation(store, lease_id, original, inventory):
+    """Preserve the exact unknown start and its bounded Root observations before reconciliation."""
+    path = _pre_capture_reconciliation_path(store, lease_id)
+    value = _pre_capture_reconciliation(lease_id, original, inventory)
+    policy = store.read_policy(original["policy_sha256"])
+    require(ledger.G06_NO_WAIT_MARKER in policy and policy["retention_seconds"] == 0
+            and store.read(lease_id) == original and 0 <= store._now() - inventory["observed_at"] <= MAX_OBSERVATION_AGE,
+            "startup-retirement-pre-capture-stale")
+    _publish_record(path, value)
+    return value["effect_id"], ledger.digest(value)
+
+
+def verify_pre_capture_reconciliation(store, lease_id, record):
+    """Re-open the preserved original rather than trusting a not-applied flag alone."""
+    start = ledger._reconciled_pre_capture_start(record)
+    require(start is not None, "startup-retirement-pre-capture-not-reconciled")
+    path = _pre_capture_reconciliation_path(store, lease_id)
+    proof, raw, _ = installation._file(str(path), MAX_ARCHIVE_MEMBER, private=True, keep=True)
+    value = identity.decode_json(raw)
+    original = value["original"]
+    require(proof.sha256 == start["evidence_sha256"]
+            and raw == ledger.canonical(_pre_capture_reconciliation(lease_id, original, value["inventory"]))
+            and record["effects"].get(value["effect_id"]) is start
+            and all(record[k] == original[k] for k in ("identity", "worker", "cell_sha256", "policy_sha256",
+                                                       "expires_at", "native_terminal"))
+            and all(record["effects"].get(key) == effect for key, effect in original["effects"].items()
+                    if key != value["effect_id"]),
+            "startup-retirement-pre-capture-reconciliation-drift")
+
+
 def published_pre_engine_failure(record):
-    """Bind the actual ended lease after withdrawal and before any start intent."""
+    """Bind the ended, withdrawn lease that never obtained engine capture."""
     from . import operating_custody
 
     terminal = record["native_terminal"]
@@ -204,13 +273,16 @@ def published_pre_engine_failure(record):
             and record["state"] in {"prepared", "cancelled", "closed"}
             and not {"owned_instance", "custody", "upload_verification", "uploaded_evidence"} & record.keys()
             and originals <= operations
-            and "engine-start" not in operations
+            and ("engine-start" not in operations or ledger._reconciled_pre_capture_start(record) is not None)
             and all(effect["state"] == "verified" for effect in effects if effect["operation"] in verified),
             "startup-retirement-published-without-engine")
     fence = operating_custody._partial_fence_withdrawal(record)
     require(len(fence) == 1, "startup-retirement-published-withdrawal")
-    return {"schema": 1, "boundary": PUBLISHED_START_BOUNDARY,
-            "native_terminal_sha256": ledger.digest(terminal), **fence}
+    result = {"schema": 1, "boundary": PUBLISHED_START_BOUNDARY,
+              "native_terminal_sha256": ledger.digest(terminal), **fence}
+    if "engine-start" in operations:
+        result["reconciled_start_sha256"] = ledger.digest(ledger._reconciled_pre_capture_start(record))
+    return result
 
 
 def pre_vm_cell_matches(policy, selector, profile, scenario, target):
@@ -321,9 +393,11 @@ def observe_published_without_engine(owner, store, config, *, closed=False):
             "startup-retirement-root-owner")
     record = store.read(owner.lease_id)
     policy = store.read_policy(record["policy_sha256"])
+    reconciled_start = ledger._reconciled_pre_capture_start(record)
     require(ledger.G06_NO_WAIT_MARKER in policy and policy["retention_seconds"] == 0
             and (record["state"] == "closed") is closed
-            and all(effect["state"] == "verified" for effect in record["effects"].values()),
+            and all(effect["state"] == "verified" or effect is reconciled_start
+                    for effect in record["effects"].values()),
             "startup-retirement-published-policy")
     published_pre_engine_failure(record)
     target = owner.incus
