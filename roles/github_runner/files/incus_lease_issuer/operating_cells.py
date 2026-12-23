@@ -5570,6 +5570,14 @@ C60_BROKER_TIMEOUT_REASON = "terminal-operating-push-with-expired-broker-cancel"
 C60_BROKER_TIMEOUT_PROOF = "3c860d9970a5ccdb65c8f4d6284e8b0567dbbc709823fa3af26881dd40f77198"
 C60_BROKER_TIMEOUT_SUCCESSOR_REUSABLE = "a25bf35b5826eafb307fa02b27c9c1eb65d41f6f"
 C60_BROKER_TIMEOUT_SUCCESSOR_WORKFLOW = "bccba2df3e6f1f6544007d8a46769db89d66d0867a3828bd975679859234329f"
+C60_BROKER_AND_EXPIRY_MAIN = "3863a280471c47aeddde0db9c495221c6c43cc35"
+C60_BROKER_AND_EXPIRY_RUN = 51188041652
+C60_BROKER_AND_EXPIRY_CHECKS = (158105495171, 158133277477, 158136502435, 158142498534, 158143443824)
+C60_BROKER_AND_EXPIRY_GRAPH = "7b3da569abaed4d9d00e448b47d3835ed0078189cf42d05c28cdb30b2393e02c"
+C60_BROKER_AND_EXPIRY_BOOTSTRAP = "c2f48070a023452cb68c044b3afb861450ec13c398b312842b07c0231be5b027"
+C60_BROKER_AND_EXPIRY_PROOF = "8bf9356f9645662b480bba392f0ba31ae75aaf85ddfd88c53cd7d1b872261893"
+C60_BROKER_AND_EXPIRY_REASON = "terminal-operating-push-with-broker-success-and-closed-expiry"
+C60_BROKER_AND_EXPIRY_SUCCESSOR_WORKFLOW = "b37a11c926752852b307d4d2b71565dbf4a3f3c4cab553cc698923cc3aeeb2e2"
 
 
 def c60_tiny_failure_native_projection(run, inventory, checks):
@@ -6011,6 +6019,35 @@ def validate_c60_broker_timeout(value):
     return value
 
 
+def c60_broker_and_expiry_native_projection(run, inventory, checks):
+    graph = _terminal_native_projection(
+        run, inventory, checks, C60_BROKER_TIMEOUT_SUCCESSOR_REUSABLE, C60_BROKER_AND_EXPIRY_GRAPH,
+        C60_BROKER_AND_EXPIRY_CHECKS, C60_BROKER_AND_EXPIRY_MAIN, job_count=28)
+    original = graph["run"]
+    jobs = {row["id"]: row for row in graph["jobs"]}
+    require((original["id"], original["run_attempt"], original["head_sha"], original["event"],
+             original["head_branch"], original["status"], original["conclusion"])
+            == (C60_BROKER_AND_EXPIRY_RUN, 1, C60_BROKER_AND_EXPIRY_MAIN, "push", "main", "completed", "failure")
+            and {key for key, row in jobs.items() if row["runner_id"] == 78 or row["runner_group_id"] == 8}
+            == set(C60_BROKER_AND_EXPIRY_CHECKS[:4])
+            and [jobs[key]["conclusion"] for key in C60_BROKER_AND_EXPIRY_CHECKS]
+            == ["success", "success", "failure", "failure", "skipped"]
+            and all(row["status"] == "completed" for row in jobs.values()),
+            "continuation-c60-broker-and-expiry-native")
+    return graph
+
+
+def validate_c60_broker_and_expiry(value):
+    engine_policy._keys(value, {"schema", "state", "native", "previous_broker_timeout_sha256", "origin"})
+    require(type(value["schema"]) is int and value["schema"] == 1
+            and value["state"] == C60_BROKER_AND_EXPIRY_REASON
+            and value["previous_broker_timeout_sha256"] == C60_BROKER_TIMEOUT_PROOF
+            and ledger.digest(value) == C60_BROKER_AND_EXPIRY_PROOF
+            and ledger.digest(value["native"]) == C60_BROKER_AND_EXPIRY_GRAPH,
+            "continuation-c60-broker-and-expiry-evidence")
+    return value
+
+
 def fifty_seventh_native_projection(run, inventory, checks):
     return _terminal_native_projection(
         run, inventory, checks, FIFTY_SEVENTH_REUSABLE,
@@ -6051,6 +6088,7 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
     stopped = preseal and "closed_operating_stop" in value
     failed_result = stopped and "closed_operating_result" in value
     broker_timeout = failed_result and "closed_broker_timeout" in value
+    broker_and_expiry = broker_timeout and "closed_broker_and_expiry" in value
     if followup:
         fields.add("failed_delivery")
     if before_intake:
@@ -6101,6 +6139,8 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         fields.add("closed_operating_result")
     if broker_timeout:
         fields.add("closed_broker_timeout")
+    if broker_and_expiry:
+        fields.add("closed_broker_and_expiry")
     engine_policy._keys(value, fields)
     ref = engine_policy._keys(value["qualification"], {"path", "sha256"})
     engine_policy._path(ref["path"])
@@ -6149,6 +6189,8 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         reason = C60_OPERATING_RESULT_REASON
     if broker_timeout:
         reason = C60_BROKER_TIMEOUT_REASON
+    if broker_and_expiry:
+        reason = C60_BROKER_AND_EXPIRY_REASON
     require(type(value["schema"]) is int and value["schema"] == 57
             and value["reason"] == reason
             and ref["sha256"] == FIFTY_SEVENTH_QUALIFICATION,
@@ -6368,6 +6410,13 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         first_parent, previous_run, expected_workflow = (
             C60_BROKER_TIMEOUT_MAIN, C60_BROKER_TIMEOUT_RUN,
             engine_policy._hash(C60_BROKER_TIMEOUT_SUCCESSOR_WORKFLOW))
+    if broker_and_expiry:
+        closed = engine_policy._keys(value["closed_broker_and_expiry"], {"path", "sha256"})
+        engine_policy._path(closed["path"])
+        require(closed["sha256"] == C60_BROKER_AND_EXPIRY_PROOF, "continuation-c60-broker-and-expiry-proof")
+        first_parent, previous_run, expected_workflow = (
+            C60_BROKER_AND_EXPIRY_MAIN, C60_BROKER_AND_EXPIRY_RUN,
+            engine_policy._hash(C60_BROKER_AND_EXPIRY_SUCCESSOR_WORKFLOW))
     _validate_pinned_operating_successor(
         successor, workflow_sha256, reusable_sha,
         first_parent=first_parent,

@@ -1051,6 +1051,34 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
         with self.assertRaises(Denied):
             pins.validate_c60_broker_timeout(proof | {"private_archive": previous["private_archive"]})
 
+    def test_completed_broker_and_closed_expiry_share_only_the_original_intake(self):
+        pins = operating_cells
+        files = Path(__file__).with_name("fixtures")
+        raw = (files / "g06-c60-closed-broker-and-expiry.json").read_bytes()
+        proof = json.loads(raw)
+        self.assertEqual(raw, ledger.canonical(proof))
+        self.assertIs(pins.validate_c60_broker_and_expiry(proof), proof)
+        previous = json.loads((files / "g06-c60-broker-cancel-timeout.json").read_bytes())
+        self.assertEqual(proof["previous_broker_timeout_sha256"], ledger.digest(previous))
+        origin = proof["origin"]
+        broker, expiry = (origin["entries"][case] for case in ("broker-cancel", "expiry-controller-loss"))
+        self.assertEqual(broker["intake"], expiry["intake"])
+        self.assertNotEqual(broker["configuration"], expiry["configuration"])
+        intake = broker["intake"]
+        self.assertEqual(origin["catalogues"]["native_intake_catalogue"],
+                         previous["catalogues"]["native_intake_catalogue"] | {intake["name"]: intake["inventory_sha256"]})
+        self.assertEqual(origin["catalogues"]["native_run_configuration_catalogue"],
+                         previous["catalogues"]["native_run_configuration_catalogue"] | {
+                             case["configuration"]["name"]: case["configuration"]["inventory_sha256"]
+                             for case in (broker, expiry)})
+        self._assert_acceptance_native_graph(
+            proof, pins.C60_BROKER_AND_EXPIRY_CHECKS,
+            pins.c60_broker_and_expiry_native_projection, run_factory._continuation_c60_broker_and_expiry_native,
+            reusable=pins.C60_BROKER_TIMEOUT_SUCCESSOR_REUSABLE, check_drift=True,
+        )
+        with self.assertRaises(Denied):
+            pins.validate_c60_broker_and_expiry(proof | {"origin": origin | {"cases": {"broker-cancel": {}}}})
+
     def test_failed_result_binds_successful_execution_and_original_stop(self):
         pins = operating_cells
         raw = (Path(__file__).with_name("fixtures") / "g06-c60-operating-result.json").read_bytes()
@@ -1332,6 +1360,29 @@ class Schema57SuccessfulHeavyTests(unittest.TestCase):
             broker | {"successor": selected | {"first_parent": pins.C60_OPERATING_RESULT_MAIN}},
             broker | {"successor": selected | {"reusable_sha": pins.C60_OPERATING_RESULT_SUCCESSOR_REUSABLE}},
             broker | {"successor": selected | {"source_workflow_sha256": pins.C60_OPERATING_RESULT_SUCCESSOR_WORKFLOW}},
+        ):
+            with self.assertRaises(Denied):
+                pins.validate_continuation_descriptor(invalid, workflow, reusable)
+
+        workflow = pins.C60_BROKER_AND_EXPIRY_SUCCESSOR_WORKFLOW
+        successor = selected | {"first_parent": pins.C60_BROKER_AND_EXPIRY_MAIN,
+                                "run_id": pins.C60_BROKER_AND_EXPIRY_RUN + 1,
+                                "source_workflow_sha256": workflow}
+        remaining = broker | {
+            "reason": pins.C60_BROKER_AND_EXPIRY_REASON,
+            "successor": successor,
+            "closed_broker_and_expiry": {"path": "/previous/broker-and-expiry.json",
+                                        "sha256": pins.C60_BROKER_AND_EXPIRY_PROOF},
+        }
+        pins.validate_continuation_descriptor(remaining, workflow, reusable)
+        pins.validate_continuation_commit(
+            {"sha": successor["source_sha"], "parents": [{"sha": pins.C60_BROKER_AND_EXPIRY_MAIN}]},
+            remaining, successor["source_sha"], successor["run_id"], reusable)
+        for invalid in (
+            remaining | {"closed_broker_and_expiry": broker["closed_broker_timeout"]},
+            remaining | {"successor": successor | {"first_parent": pins.C60_BROKER_TIMEOUT_MAIN}},
+            remaining | {"successor": successor | {"run_id": pins.C60_BROKER_AND_EXPIRY_RUN}},
+            remaining | {"successor": successor | {"run_attempt": 2}},
         ):
             with self.assertRaises(Denied):
                 pins.validate_continuation_descriptor(invalid, workflow, reusable)
