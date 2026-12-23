@@ -16,6 +16,9 @@ RUNTIME = "/usr/local/lib/lit-incus-runtime-v2"
 CONFIG = "/etc/lit/incus-lease-issuer/g06-network-poc.json"
 AUDIENCE = "urn:lightning-it:g06:network-poc:"
 REPO = "ltn-it/ansible-collection-supplementary"
+REPO_ID = 1103407173
+OWNER_ID = 54334171
+ENVIRONMENT = "heavy-isolated-pilot"
 REUSABLE = "ltn-it/modulix-validation"
 CALLER_PATH = ".github/workflows/collection-ci.yml"
 REUSABLE_PATH = ".github/workflows/g06-network-poc.yml"
@@ -84,12 +87,17 @@ def send(peer, document):
     peer.sendall(struct.pack("!I", len(raw)) + raw)
 
 
+def source_policy(config, service_uid):
+    owner, repository = REPO.split("/")
+    subject = f"repo:{owner}@{OWNER_ID}/{repository}@{REPO_ID}:environment:{ENVIRONMENT}"
+    return identity.Policy(REPO, REPO_ID, OWNER_ID, config["caller_sha"], config["workflow_id"], CALLER_PATH,
+                           REUSABLE, REUSABLE_PATH, config["reusable_sha"], 78, "incus-runner-01", service_uid,
+                           frozenset({76040632, 247824904}), subject, required_native_job_name=JOB_NAME)
+
+
 def authorization(peer, config, active):
     uid = kernel.read_peer(peer).uid
-    native = identity.Policy(REPO, 1103407173, 54334171, config["caller_sha"], config["workflow_id"], CALLER_PATH,
-                             REUSABLE, REUSABLE_PATH, config["reusable_sha"], 78, "incus-runner-01", uid,
-                             frozenset({76040632, 247824904}),
-                             f"repo:{REPO}:environment:heavy-isolated-pilot", required_native_job_name=JOB_NAME)
+    native = source_policy(config, uid)
     worker, acquisition = collector.begin_worker_acquisition(peer, active.collector)
     try:
         nonce = secrets.token_hex(32)
@@ -169,6 +177,7 @@ def reconcile_after_exit():
             generation_publisher._json(directory / "stop-post-absence.json", observed)
 
 
+@identity._diagnostic_step("runtime-selected")
 def execute(peer):
     config, config_digest = configuration()
     pointer, active, refs = verified_origin(config)
@@ -223,7 +232,7 @@ if __name__ == "__main__":
         if sys.argv[1:] == ["reconcile"]:
             reconcile_after_exit()
         elif not sys.argv[1:]:
-            with socket.socket(fileno=os.dup(0)) as connected:
+            with socket.socket(fileno=os.dup(0)) as connected, identity._diagnostic_request():
                 send(connected, execute(connected))
         else:
             raise SystemExit(2)
