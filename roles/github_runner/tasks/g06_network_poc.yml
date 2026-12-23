@@ -1,0 +1,155 @@
+---
+- name: Read the held Runner01 and G06 intake states
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/systemctl
+      - show
+      - --value
+      - --property=ActiveState
+      - actions.runner.ltn-it.incus-runner-01.service
+      - lit-incus-runtime-v2.socket
+  register: github_runner_g06_network_poc_units
+  changed_when: false
+  check_mode: false
+
+- name: Require a held runner and an exact opt-in POC deployment
+  ansible.builtin.assert:
+    that:
+      - (github_runner_g06_network_poc_units.stdout_lines | reject('equalto', '') | list) == ['inactive', 'inactive']
+      - github_runner_g06_network_poc_policy is defined
+
+- name: Validate the complete broker policy before installing files
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - -I
+      - -B
+      - -c
+      - "{{ lookup('ansible.builtin.file', role_path ~ '/files/g06_network_poc/poc_policy_contract.py') }}"
+    stdin: "{{ github_runner_g06_network_poc_policy | to_json }}"
+  changed_when: false
+  check_mode: false
+
+- name: Read whether an earlier POC policy is already present
+  ansible.builtin.stat:
+    path: /etc/lit/incus-lease-issuer/g06-network-poc.json
+    follow: false
+  register: github_runner_g06_network_poc_existing
+
+- name: Validate the existing Root policy file type and owner
+  ansible.builtin.assert:
+    that:
+      - github_runner_g06_network_poc_existing.stat.isreg
+      - not github_runner_g06_network_poc_existing.stat.islnk
+      - github_runner_g06_network_poc_existing.stat.uid == 0
+      - github_runner_g06_network_poc_existing.stat.mode == '0600'
+  when: github_runner_g06_network_poc_existing.stat.exists
+
+- name: Read the already installed POC policy before package effects
+  ansible.builtin.slurp:
+    src: /etc/lit/incus-lease-issuer/g06-network-poc.json
+  register: github_runner_g06_network_poc_existing_policy
+  when: github_runner_g06_network_poc_existing.stat.exists
+
+- name: Reject replacing an already bound POC job
+  ansible.builtin.assert:
+    that:
+      - >-
+        (github_runner_g06_network_poc_existing_policy.content | b64decode | from_json)
+        == github_runner_g06_network_poc_policy
+  when: github_runner_g06_network_poc_existing.stat.exists
+
+- name: Create the dedicated Root POC package directory
+  ansible.builtin.file:
+    path: /usr/local/lib/lit-g06-network-poc
+    owner: root
+    group: root
+    mode: "0700"
+    state: directory
+
+- name: Install only the protected POC worker files
+  ansible.builtin.copy:
+    src: "g06_network_poc/{{ item }}"
+    dest: "/usr/local/lib/lit-g06-network-poc/{{ item }}"
+    owner: root
+    group: root
+    mode: "0600"
+  loop:
+    - poc_bridge_policy.py
+    - poc_vm_guest.py
+    - poc_vm_job.py
+    - poc_native_root.py
+    - poc_policy_contract.py
+
+- name: Install the unprivileged POC client
+  ansible.builtin.copy:
+    src: g06_network_poc/poc_native_client.py
+    dest: /usr/libexec/lightning-it/g06-network-poc-client
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install the dedicated POC socket and service
+  ansible.builtin.copy:
+    src: "g06_network_poc/{{ item }}"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - g06-network-poc.socket
+    - g06-network-poc@.service
+
+- name: Read the installed POC worker hashes
+  ansible.builtin.stat:
+    path: "/usr/local/lib/lit-g06-network-poc/{{ item }}"
+    follow: false
+    checksum_algorithm: sha256
+  loop:
+    - poc_bridge_policy.py
+    - poc_vm_guest.py
+    - poc_vm_job.py
+  register: github_runner_g06_network_poc_package
+  when: not ansible_check_mode
+
+- name: Verify the exact protected worker manifest before opening the socket
+  ansible.builtin.assert:
+    that:
+      - item.stat.isreg
+      - not item.stat.islnk
+      - item.stat.uid == 0
+      - item.stat.mode == '0600'
+      - item.stat.checksum == github_runner_g06_network_poc_policy.files[item.item]
+  loop: "{{ github_runner_g06_network_poc_package.results }}"
+  when: not ansible_check_mode
+
+- name: Write the exact current job's Root admission policy
+  ansible.builtin.copy:
+    content: "{{ github_runner_g06_network_poc_policy | to_json }}"
+    dest: /etc/lit/incus-lease-issuer/g06-network-poc.json
+    owner: root
+    group: root
+    mode: "0600"
+    force: false
+
+- name: Confirm the installed protected job policy before opening its socket
+  ansible.builtin.slurp:
+    src: /etc/lit/incus-lease-issuer/g06-network-poc.json
+  register: github_runner_g06_network_poc_installed_policy
+  when: not ansible_check_mode
+
+- name: Require the protected job policy readback
+  ansible.builtin.assert:
+    that:
+      - >-
+        (github_runner_g06_network_poc_installed_policy.content | b64decode | from_json)
+        == github_runner_g06_network_poc_policy
+  when: not ansible_check_mode
+
+- name: Open only the temporary authenticated POC socket
+  ansible.builtin.systemd_service:
+    name: g06-network-poc.socket
+    state: started
+    enabled: false
+    daemon_reload: true
+  when: not ansible_check_mode

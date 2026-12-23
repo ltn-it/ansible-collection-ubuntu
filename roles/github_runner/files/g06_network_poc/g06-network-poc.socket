@@ -1,0 +1,16 @@
+[Unit]
+Description=One-use G06 network POC authorization socket
+ConditionPathExists=/etc/lit/incus-lease-issuer/g06-network-poc.json
+
+[Socket]
+ListenStream=/run/lightning-it/g06-network-poc.sock
+Accept=yes
+SocketUser=root
+SocketGroup=gh-g06-runner01
+SocketMode=0660
+DirectoryMode=0710
+RemoveOnStop=yes
+MaxConnections=1
+
+[Install]
+WantedBy=sockets.target
