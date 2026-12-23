@@ -58,11 +58,12 @@ def guest_configure():
 
 def connect(name):
     try:
-        with socket.create_connection(ENDPOINTS[name], timeout=1.5) as conn:
-            reply = conn.makefile("rb").readline(128).decode("ascii").strip()
-            return name, {"connected": True, "reply": reply}
+        conn = socket.create_connection(ENDPOINTS[name], timeout=1.5)
     except TimeoutError:
         return name, {"connected": False, "error": "timeout"}
+    with conn, conn.makefile("rb") as response:
+        reply = response.readline(128).decode("ascii").strip()
+    return name, {"connected": True, "reply": reply}
 
 
 def measure(names):

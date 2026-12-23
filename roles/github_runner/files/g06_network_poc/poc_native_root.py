@@ -114,19 +114,69 @@ def authorization(peer, config, active):
         collector.discard_worker_acquisition(acquisition)
 
 
+def operation_location(active, config):
+    lease = ledger.digest({"domain": "g06-network-poc-native-v1", "run_id": config["run_id"],
+                           "job_id": config["job_id"], "caller_sha": config["caller_sha"]})[:32]
+    return lease, Path(active.path).parent.parent / ("g06-ipv6-poc-native-" + lease)
+
+
+def worker(config):
+    for name in ("poc_bridge_policy.py", "poc_vm_guest.py", "poc_vm_job.py"):
+        bound_file(PACKAGE / name, config["files"][name])
+    import poc_vm_job
+
+    return poc_vm_job
+
+
+def read_job_document(directory, name):
+    try:
+        _, raw, _ = installation._file(str(directory / name), 65536, private=True, keep=True)
+    except FileNotFoundError:
+        return None
+    document = identity.decode_json(raw)
+    identity.require(type(document) is dict and ledger.canonical(document) == raw,
+                     "g06-network-poc-job-document")
+    return document
+
+
+def reconcile_after_exit():
+    config, config_digest = configuration()
+    pointer, active, refs = verified_origin(config)
+    lease, directory = operation_location(active, config)
+    with root_session._session(refs.preparation_config_path, refs.preparation_config_sha256, wait_seconds=15) as session:
+        identity.require(configuration() == (config, config_digest), "g06-network-poc-policy-drift")
+        claim = read_job_document(directory, "claim.json")
+        intent = read_job_document(directory, "resource-intent.json")
+        if intent is None:
+            return
+        before = bank(active, pointer, session)
+        claim_binding = {"lease": lease, "run_id": config["run_id"], "job_id": config["job_id"], "runner_id": 78,
+                         "policy_sha256": config_digest, "bank_sha256": before}
+        identity.require(claim is not None and all(claim.get(key) == value for key, value in claim_binding.items()),
+                         "g06-network-poc-stop-post-claim-mismatch")
+        probe = worker(config)
+        scope = probe.resource_scope(lease, config["files"]["poc_vm_guest.py"])
+        identity.require(type(intent.get("valid_until")) is int and intent == scope | {"valid_until": intent["valid_until"]},
+                         "g06-network-poc-stop-post-intent-mismatch")
+        closed = read_job_document(directory, "resources-absent.json")
+        stop_post = read_job_document(directory, "stop-post-absence.json")
+        if closed is None and stop_post is None:
+            probe.reconcile(lease, lambda _event: None)
+        observed = probe.independent_readback(lease)
+        identity.require(all(previous is None or previous == observed for previous in (closed, stop_post))
+                         and bank(active, pointer, session) == before, "g06-network-poc-stop-post-readback-drift")
+        if stop_post is None:
+            generation_publisher._json(directory / "stop-post-absence.json", observed)
+
+
 def execute(peer):
     config, config_digest = configuration()
     pointer, active, refs = verified_origin(config)
     assignment = authorization(peer, config, active)
     identity.require(configuration() == (config, config_digest), "g06-network-poc-policy-drift")
+    probe = worker(config)
     guest = bound_file(PACKAGE / "poc_vm_guest.py", config["files"]["poc_vm_guest.py"]).decode()
-    for name in ("poc_bridge_policy.py", "poc_vm_job.py"):
-        bound_file(PACKAGE / name, config["files"][name])
-    import poc_vm_job as probe
-
-    lease = ledger.digest({"domain": "g06-network-poc-native-v1", "run_id": assignment.run_id,
-                           "job_id": assignment.job_id, "caller_sha": assignment.caller_sha})[:32]
-    directory = Path(active.path).parent.parent / ("g06-ipv6-poc-native-" + lease)
+    lease, directory = operation_location(active, config)
 
     with root_session._session(refs.preparation_config_path, refs.preparation_config_sha256) as session:
         before = bank(active, pointer, session)
@@ -169,8 +219,13 @@ def execute(peer):
 
 
 if __name__ == "__main__":
-    with socket.socket(fileno=os.dup(0)) as connected:
-        try:
-            send(connected, execute(connected))
-        except Exception:
-            raise SystemExit(1) from None
+    try:
+        if sys.argv[1:] == ["reconcile"]:
+            reconcile_after_exit()
+        elif not sys.argv[1:]:
+            with socket.socket(fileno=os.dup(0)) as connected:
+                send(connected, execute(connected))
+        else:
+            raise SystemExit(2)
+    except Exception:
+        raise SystemExit(1) from None

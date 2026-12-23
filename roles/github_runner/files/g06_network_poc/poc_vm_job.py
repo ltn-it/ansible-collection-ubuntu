@@ -27,6 +27,7 @@ VM = "network-poc"
 PATH = "/usr/sbin:/usr/bin"
 ENVIRONMENT = {"PATH": PATH, "LC_ALL": "C", "TZ": "UTC"}
 PEER_IF = "poc-peer"
+INCUS_SOCKET = "/var/lib/incus/unix.socket"
 
 
 def command(*args, deadline=12, data=None):
@@ -77,6 +78,25 @@ def project_names():
 
 def networks():
     return json.loads(incus("network", "list", "--project", "default", "--format=json"))
+
+
+def incus_operations(project):
+    from incus_lease_issuer.incus_admin import AdminTarget, RootIncusAdmin
+
+    return RootIncusAdmin(AdminTarget(INCUS_SOCKET, project, policy.BRIDGE, "default", POOL, instance=VM)).operations()
+
+
+def require_incus_quiet(project):
+    deadline = time.monotonic() + 15
+    idle_observations = 0
+    while time.monotonic() < deadline:
+        observations = incus_operations("default"), incus_operations(project)
+        idle = all(not any(groups.values()) for groups in observations)
+        idle_observations = idle_observations + 1 if idle else 0
+        if idle_observations == 2 and time.monotonic() < deadline:
+            return
+        time.sleep(0.25)
+    raise RuntimeError("Incus still has an unresolved POC operation")
 
 
 def bridge_members():
@@ -176,8 +196,7 @@ def target_namespace(source):
             if time.monotonic() >= end:
                 raise RuntimeError("The controlled target namespace did not start")
             time.sleep(0.02)
-        ip("link", "add", policy.TARGET_PORT, "type", "veth", "peer", "name", PEER_IF)
-        ip("link", "set", PEER_IF, "netns", str(keeper.pid))
+        ip("link", "add", policy.TARGET_PORT, "type", "veth", "peer", "name", PEER_IF, "netns", str(keeper.pid))
         ip("link", "set", policy.TARGET_PORT, "master", policy.BRIDGE)
         ip("link", "set", policy.TARGET_PORT, "up")
         bounded_peer(keeper.pid, "/usr/bin/ip", "link", "set", PEER_IF, "address", policy.TARGET_MAC, "up")
@@ -219,6 +238,11 @@ def packet_counters(lease):
     return {entry["counter"]["name"]: entry["counter"]["packets"] for entry in rows if "counter" in entry}
 
 
+def resource_scope(lease, guest_sha256):
+    return {"lease": lease, "image": IMAGE, "project": project_name(lease), "pool": POOL, "vm": VM,
+            "bridge": policy.BRIDGE, "guest_sha256": guest_sha256}
+
+
 def run(lease, valid_until, source, intent, record):
     """Use a Root-supplied one-use intent and stop explicitly on any ambiguous effect."""
     project = project_name(lease)
@@ -228,8 +252,7 @@ def run(lease, valid_until, source, intent, record):
         raise RuntimeError("The original native authorization lacks the required probe budget")
     if not isinstance(source, str) or not source or len(source.encode()) > 32768:
         raise RuntimeError("The sealed guest probe source is unavailable")
-    intent({"lease": lease, "image": IMAGE, "project": project, "pool": POOL, "vm": VM, "bridge": policy.BRIDGE,
-            "valid_until": valid_until, "guest_sha256": hashlib.sha256(source.encode()).hexdigest()})
+    intent(resource_scope(lease, hashlib.sha256(source.encode()).hexdigest()) | {"valid_until": valid_until})
     # The first installed ruleset is deny-only and covers even the initial VM NIC attachment.
     nft(policy.rules(lease, expires_at=now + 5, now=now, admitted=False))
     private_bridge(lease)
@@ -299,6 +322,7 @@ def reconcile(lease, record):
     project = project_name(lease)
     if firewall_present(lease):
         nft(policy.withdraw(lease))
+    require_incus_quiet(project)
     if project in project_names():
         owner = json_query(f"/1.0/projects/{project}")
         if owner["config"].get("user.g06-poc-lease") != lease:
@@ -330,6 +354,7 @@ def reconcile(lease, record):
 def independent_readback(lease):
     """Observe direct Linux/Incus inventory after the protected executor returns."""
     project = project_name(lease)
+    require_incus_quiet(project)
     clean = {"lease": lease, "links_absent": not links_present(), "firewall_absent": not firewall_present(lease),
              "project_absent": project not in project_names(),
              "incus_network_absent": not any(row.get("name") == policy.BRIDGE for row in networks())}
