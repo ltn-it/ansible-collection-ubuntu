@@ -5577,7 +5577,8 @@ C60_BROKER_AND_EXPIRY_GRAPH = "7b3da569abaed4d9d00e448b47d3835ed0078189cf42d05c2
 C60_BROKER_AND_EXPIRY_BOOTSTRAP = "c2f48070a023452cb68c044b3afb861450ec13c398b312842b07c0231be5b027"
 C60_BROKER_AND_EXPIRY_PROOF = "8bf9356f9645662b480bba392f0ba31ae75aaf85ddfd88c53cd7d1b872261893"
 C60_BROKER_AND_EXPIRY_REASON = "terminal-operating-push-with-broker-success-and-closed-expiry"
-C60_BROKER_AND_EXPIRY_SUCCESSOR_WORKFLOW = "b37a11c926752852b307d4d2b71565dbf4a3f3c4cab553cc698923cc3aeeb2e2"
+C60_BROKER_AND_EXPIRY_SUCCESSOR_REUSABLE = "dfb64c105845b97ee971636894744ea0c1575a0b"
+C60_BROKER_AND_EXPIRY_SUCCESSOR_WORKFLOW = "842008df48a702a861bf7c96ff50b92aa38f6fb4413470af550770569b4e6dea"
 
 
 def c60_tiny_failure_native_projection(run, inventory, checks):
@@ -6414,6 +6415,7 @@ def _validate_fifty_seventh_descriptor(value, workflow_sha256, reusable_sha):
         closed = engine_policy._keys(value["closed_broker_and_expiry"], {"path", "sha256"})
         engine_policy._path(closed["path"])
         require(closed["sha256"] == C60_BROKER_AND_EXPIRY_PROOF, "continuation-c60-broker-and-expiry-proof")
+        expected_reusable = cell_contract._commit(C60_BROKER_AND_EXPIRY_SUCCESSOR_REUSABLE)
         first_parent, previous_run, expected_workflow = (
             C60_BROKER_AND_EXPIRY_MAIN, C60_BROKER_AND_EXPIRY_RUN,
             engine_policy._hash(C60_BROKER_AND_EXPIRY_SUCCESSOR_WORKFLOW))
