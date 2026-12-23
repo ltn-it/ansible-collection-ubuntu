@@ -1,0 +1,18 @@
+[Unit]
+Description=Run one authorized G06 network isolation probe
+ConditionPathExists=/etc/lit/incus-lease-issuer/g06-network-poc.json
+
+[Service]
+Type=simple
+User=root
+Group=root
+UMask=0077
+StandardInput=socket
+StandardOutput=null
+StandardError=null
+NoNewPrivileges=yes
+RuntimeMaxSec=340
+TimeoutStopSec=180
+KillMode=control-group
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/lit-g06-network-poc/poc_native_root.py
+ExecStopPost=/usr/bin/python3 -I -B /usr/local/lib/lit-g06-network-poc/poc_native_root.py reconcile
