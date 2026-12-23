@@ -120,6 +120,20 @@ def _unresolved_pre_fence_slice(identifier, effects):
     return None
 
 
+def _reconciled_pre_capture_start(record):
+    """Only an independently reconciled, unbound intent from an ended failure."""
+    starts = [effect for effect in record["effects"].values() if effect["operation"] == "engine-start"]
+    terminal = record.get("native_terminal")
+    if len(starts) != 1 or terminal is None or terminal["conclusion"] not in {"failure", "cancelled", "timed_out"}:
+        return None
+    start = starts[0]
+    if (set(start) == {"operation", "target", "state", "at", "observed_at", "evidence_sha256", "reconciled"}
+            and start["state"] == "not_applied" and start["reconciled"] is True
+            and start["at"] <= terminal["completed_at"] <= terminal["observed_at"] <= start["observed_at"]):
+        return start
+    return None
+
+
 def _graph_prune_binding(value, effect, lease):
     fields = {"graph_device", "graph_inode", "diagnostics_sha256", "manifest_sha256", "exit_sha256"}
     require(type(value) is dict and set(value) == fields and effect["operation"] == "engine-graph-prune"
@@ -1717,6 +1731,21 @@ class Ledger:
                     and effect["operation"] == "slice-create" and effect["target"] == "slice:" + identifier
                     and effect["state"] == "intent" and "engine_slice" not in effect, "engine-slice-effect")
             effect["engine_slice"] = value
+
+    def reserved_engine_capture_files(self, identifier, effect_id):
+        """Return historical stream inodes for this boot before opening new capture files."""
+        with self._transaction(read_only=True) as state:
+            lease, effect = self._engine_observation(state, identifier, effect_id)
+            require(effect["state"] == "intent" and "engine_capture" not in effect
+                    and "engine_process" not in effect, "engine-capture-after-spawn")
+            return frozenset(
+                (capture[stream + "_device"], capture[stream + "_inode"])
+                for record in state["leases"].values()
+                if record["worker"]["boot_id"] == lease["worker"]["boot_id"]
+                for row in record["effects"].values()
+                if (capture := row.get("engine_capture")) is not None
+                for stream in ("stdout", "stderr")
+            )
 
     def bind_engine_capture(self, identifier, effect_id, *, manifest_sha256, cgroup_device, cgroup_inode,
                             stdout_device, stdout_inode, stderr_device, stderr_inode,
