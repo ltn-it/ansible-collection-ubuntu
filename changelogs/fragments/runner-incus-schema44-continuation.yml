@@ -1,6 +1,0 @@
----
-bugfixes:
-  - >-
-    github_runner - Admit the exact C44 successor only after the closed C43
-    native run, private archive, and independent cleanup evidence validate,
-    while preserving the original native tuple and observer boundaries.

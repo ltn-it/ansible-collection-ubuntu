@@ -1,6 +1,0 @@
----
-bugfixes:
-  - >-
-    github_runner binds the next protected Application Acceptance run to its
-    proven pre-engine predecessor, including the original failed checks,
-    private archive, and confirmed resource absence.

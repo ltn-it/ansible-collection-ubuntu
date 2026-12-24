@@ -1,6 +1,0 @@
----
-bugfixes:
-  - >-
-    github_runner - Qualify the protected G06 successor after the Tiny
-    prerequisite failed before Runner01 acquired a test lease. Preserve the
-    original run, bank and existing runtime catalogues.

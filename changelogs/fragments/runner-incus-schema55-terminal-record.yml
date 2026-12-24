@@ -1,6 +1,0 @@
----
-bugfixes:
-  - >-
-    github_runner - verify the complete immutable C55 terminal record when
-    continuing its failed delivery, while retaining the existing exact job,
-    source, controller, conclusion, and native-result checks.

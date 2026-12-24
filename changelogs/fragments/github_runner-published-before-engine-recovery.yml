@@ -1,9 +1,0 @@
----
-bugfixes:
-  - >-
-    github_runner archives a failed G06 lease after verified access withdrawal
-    and before any engine start intent, then uses the existing owned-resource
-    finalizer and independent absence check.
-  - >-
-    github_runner allows engine preflight to share ledger reads and briefly waits
-    for the one engine-start intent transaction before rechecking lease scope.

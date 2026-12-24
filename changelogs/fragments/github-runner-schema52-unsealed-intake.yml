@@ -1,6 +1,0 @@
----
-bugfixes:
-  - >-
-    Preserve the exact failed C52 unsealed intake prefix and empty lease bank
-    as immutable predecessor evidence for a protected successor without
-    adopting, repairing, sealing, or deleting that partial intake.

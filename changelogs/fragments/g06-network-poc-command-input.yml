@@ -1,3 +1,0 @@
----
-bugfixes:
-  - "Keep the G06 network POC client connection out of child command input so Incus can create the isolated bridge."

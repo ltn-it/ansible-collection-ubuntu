@@ -1,4 +1,0 @@
----
-bugfixes:
-  - Allow the operating broker cancellation client to wait up to 180 seconds for its first challenge.
-    Keep the challenge lifetime and the authorization deadline unchanged.

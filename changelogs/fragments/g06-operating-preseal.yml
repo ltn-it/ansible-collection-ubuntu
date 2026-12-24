@@ -1,4 +1,0 @@
----
-bugfixes:
-  - Recheck closed Incus resources between two ownership and certificate observations,
-    rotate saturated history digests and bind the unsealed operating intake to its original failed push.
