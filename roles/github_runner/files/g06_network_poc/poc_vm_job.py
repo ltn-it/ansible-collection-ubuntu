@@ -31,7 +31,9 @@ INCUS_SOCKET = "/var/lib/incus/unix.socket"
 
 
 def command(*args, deadline=12, data=None):
-    result = subprocess.run(args, timeout=deadline, input=data, capture_output=True, env=ENVIRONMENT)
+    # Deliver EOF to tools that read stdin, keeping the broker's socket private.
+    result = subprocess.run(args, timeout=deadline, input=b"" if data is None else data,
+                            capture_output=True, env=ENVIRONMENT)
     if result.returncode:
         # Child output is retained only by private custody, never returned as workflow logs.
         detail = result.stderr.decode(errors="replace").partition("\n")[0][:160]
