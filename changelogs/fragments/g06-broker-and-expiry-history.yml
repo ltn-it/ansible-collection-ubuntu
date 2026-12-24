@@ -1,6 +1,0 @@
----
-bugfixes:
-  - >-
-    Retain the successful G06 broker-cancel result and the independently
-    closed controller-loss failure when admitting the two remaining operating
-    drills from their shared original run snapshot.

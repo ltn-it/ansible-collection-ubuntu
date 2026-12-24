@@ -1,5 +1,0 @@
----
-bugfixes:
-  - >-
-    Bind the G06 network POC to GitHub's immutable repository subject and retain
-    failure diagnostics in the Root journal.

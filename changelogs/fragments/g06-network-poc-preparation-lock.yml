@@ -1,4 +1,0 @@
----
-bugfixes:
-  - The protected G06 network proof waits briefly for the existing preparation
-    lock before creating its claim and still checks the remaining authorization.

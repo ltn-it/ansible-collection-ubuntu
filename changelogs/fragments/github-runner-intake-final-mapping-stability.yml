@@ -1,6 +1,0 @@
----
-bugfixes:
-  - >-
-    github_runner - retain the original authenticated mapping-resample deadline
-    through the final worker acquisition boundary. Continue to require two
-    matching, fully verified observations and reject continued drift or expiry.

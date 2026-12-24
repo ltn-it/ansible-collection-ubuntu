@@ -1,3 +1,0 @@
----
-bugfixes:
-  - Reauthenticate operating result retrieval on the same lease before the final host check.

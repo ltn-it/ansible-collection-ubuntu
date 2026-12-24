@@ -1,3 +1,0 @@
----
-bugfixes:
-  - Allow a brief wait for a contended lease lock during a verified Incus heartbeat network renewal.

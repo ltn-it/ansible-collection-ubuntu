@@ -1,7 +1,0 @@
----
-bugfixes:
-  - >-
-    github_runner - allocate fresh capture files when the filesystem reuses
-    log inodes from an earlier lease in the same boot, and allow cleanup of a
-    terminal failed lease after its unbound start has been independently
-    reconciled and preserved.

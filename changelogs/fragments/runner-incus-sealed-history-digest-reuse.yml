@@ -1,6 +1,0 @@
----
-bugfixes:
-  - Reduce protected Incus intake time by reusing verified history digests within
-    one read-only observation. Each observation still reopens the inventory and
-    verifies its current identity. Bind the next Heavy run to the authenticated
-    failed run and its preserved unsealed intake.

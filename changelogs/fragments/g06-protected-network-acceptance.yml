@@ -1,3 +1,0 @@
----
-minor_changes:
-  - Add an opt-in Runner01 network acceptance job package with a separate Incus VM and scoped IPv4 and IPv6 probes.

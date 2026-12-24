@@ -1,5 +1,0 @@
----
-bugfixes:
-  - Allow a brief wait for the existing preparation lock after native heartbeat
-    authentication and before renewal effects. Keep the original challenge and
-    authorization deadlines.
