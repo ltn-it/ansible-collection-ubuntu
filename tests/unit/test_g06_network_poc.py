@@ -33,6 +33,23 @@ LEASE = "412d8c93e9a23cde7776a4e43579bf37"
 
 
 class TestNetworkPOC(unittest.TestCase):
+    def test_child_input_does_not_inherit_the_open_broker_connection(self):
+        source = """
+import sys
+import poc_vm_job as worker
+
+echo = (sys.executable, '-c', 'import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())')
+assert worker.command(*echo, deadline=2) == b''
+assert worker.command(*echo, deadline=2, data=b'configuration') == b'configuration'
+"""
+        broker_socket, peer = socket.socketpair()
+        with broker_socket, peer:
+            result = subprocess.run(
+                (sys.executable, "-B", "-c", source),
+                cwd=FILES, stdin=broker_socket, capture_output=True, timeout=8, check=True,
+            )
+        self.assertEqual(result.stdout, b"")
+
     def test_native_claim_waits_for_the_existing_preparation_lock(self):
         reached_claim = RuntimeError("claim boundary")
         active = SimpleNamespace(path=Path("/sealed/bootstrap/bank.json"))
